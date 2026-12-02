@@ -35,6 +35,7 @@ REQUEST_REQUIRED = "request_required"
 BANK_EXPENSE_CLASSES: tuple[str, ...] = (BANK_FEE, OWN_TRANSFER, REQUEST_REQUIRED)
 
 COUNTERPARTY_PREFIX_LENGTH = 5
+MIN_INN_DIGITS = 9
 BANK_FEE_PREFIXES: frozenset[str] = frozenset({"16401", "16413"})
 BANK_FEE_PREFIX_GROUP = "452"
 OWN_TRANSFER_PREFIXES: frozenset[str] = frozenset({"22613", "29896"})
@@ -71,7 +72,16 @@ def normalize_company_name(name: Any) -> str:
 
 
 def normalize_inn(value: Any) -> str:
-    return _NON_DIGIT_RE.sub("", str(value or ""))
+    """Digits of the INN, or "" for placeholders.
+
+    Imported vendors often carry "0" (or another short or one-digit-repeated stub) instead of a real
+    INN; such a value would match every other stub vendor and make strangers look like the own
+    company. A real INN has at least 9 digits (9 for a legal entity, 14 for a PINFL).
+    """
+    digits = _NON_DIGIT_RE.sub("", str(value or ""))
+    if len(digits) < MIN_INN_DIGITS or len(set(digits)) == 1:
+        return ""
+    return digits
 
 
 def counterparty_prefix(account_no: Any) -> str | None:

@@ -121,6 +121,12 @@ class NormalizationTests(TestCase):
     def test_inn_keeps_digits_only(self):
         self.assertEqual(normalize_inn(" 308-765 632 "), "308765632")
         self.assertEqual(normalize_inn(None), "")
+        self.assertEqual(normalize_inn("30180900712345"), "30180900712345")
+
+    def test_inn_placeholders_are_empty(self):
+        for raw in ("0", "000000000", "111111111", "0 0 0", "12345", "-"):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_inn(raw), "")
 
     def test_counterparty_prefix(self):
         self.assertEqual(counterparty_prefix("16401000505425326000"), "16401")
@@ -161,6 +167,19 @@ class OwnCompanyIdentityTests(_Base):
         self._vendor(name=LSG, inn=LSG_INN)
         renamed = self._vendor(name="LSG Toshkent filiali", inn="308 765 632")
         self.assertTrue(is_own_company_vendor(tenant=self.tenant, vendor=renamed))
+
+    def test_placeholder_inn_does_not_make_stranger_own(self):
+        # Regression: own company stored with INN "0" made every vendor with INN "0" own (neuron, kp).
+        self._rules([self._vendor_rule("ООО KOLBERG MEDICAL")])
+        self._vendor(name="ООО KOLBERG MEDICAL", inn="0")
+        self._vendor(name="ООО KOLBERG MEDICAL", inn="310809007")
+        stranger = self._vendor(prefix="20208", name='"GRAND PHARM TRADE" MCHJ', inn="0")
+        self.assertEqual(own_company_identity(self._fresh_tenant()).inns, frozenset({"310809007"}))
+        self.assertFalse(is_own_company_vendor(tenant=self._fresh_tenant(), vendor=stranger))
+        expense = self._expense(vendor=stranger)
+        self.assertEqual(
+            classify_bank_expense(tenant=self._fresh_tenant(), expense=self._fresh(expense)), REQUEST_REQUIRED
+        )
 
     def test_similar_name_is_not_own(self):
         self.assertFalse(is_own_company_vendor(tenant=self.tenant, vendor=self._vendor(name="Lemonfit Aqua")))
