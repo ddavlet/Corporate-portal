@@ -114,6 +114,7 @@
 ### `apps.modules.bank_expenses`
 
 - **`BankExpense`** / **`BankRevenue`** — строки выписки, контрагент, суммы, **`Wallet`**.
+- **Классификатор расходов банка**: [bank_expense_classifier.py](../backend_v2/apps/modules/requests/bank_expense_classifier.py) по первым 5 цифрам счёта получателя (`vendor.account_number`) относит строку к `bank_fee` (16401, 16413, 452xx), `own_transfer` (22613, 29896, 20208 своей компании) или `request_required`; первые два заявки не требуют, у третьего правила тенанта не применяются. Класс отдаёт API банка полем `expense_class`; комиссии без оплаченной заявки попадают в P&L строкой «Комиссии банка» ([bank_fee_scope.py](../backend_v2/apps/modules/reports/bank_fee_scope.py)). Сверка: `make bank-expense-classes-report TENANT=.. [DATE_FROM=..]` (только чтение). Подробности: `docs/superpowers/specs/2026-12-02-bank-expense-counterparty-classifier-design.md`.
 
 ### `apps.modules.corporate_card`
 

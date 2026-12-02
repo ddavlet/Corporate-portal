@@ -7,8 +7,10 @@ import {
   getBankAccountsOverview,
   getBankRevenues,
   type BankAccountOverviewDto,
+  type BankExpenseClass,
   type BankRevenue,
 } from '../../lib/api'
+import { BANK_EXPENSE_CLASS_LABELS } from '../expenseRequestStatus'
 import { AdminEditRecordButton } from '../admin/AdminEditRecordButton'
 import { tgHaptic } from './tgHaptic'
 
@@ -30,6 +32,7 @@ type BankExpenseRow = {
   has_paid_request?: boolean
   matched_request_id?: number | null
   request_required?: boolean
+  expense_class?: BankExpenseClass | null
 }
 
 function normalizeExpenses(payload: unknown): BankExpenseRow[] {
@@ -274,6 +277,9 @@ export function TgBankListPage({ mode, walletId }: { mode: TgBankListMode; walle
                   <span className="tg-request-row-amount">{formatMoney(row.debit_turnover, currency)}</span>
                   <span>Док. №{row.doc_no || '—'}</span>
                   <span>{formatDate(row.doc_date)}</span>
+                  {row.request_required === false && row.expense_class && BANK_EXPENSE_CLASS_LABELS[row.expense_class] ? (
+                    <Tag>{BANK_EXPENSE_CLASS_LABELS[row.expense_class]}</Tag>
+                  ) : null}
                   {row.matched_request_id ? <Tag color="blue">Заявка #{row.matched_request_id}</Tag> : null}
                 </div>
               </button>

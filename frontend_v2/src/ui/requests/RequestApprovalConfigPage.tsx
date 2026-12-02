@@ -18,6 +18,11 @@ import { tmeLinkForeignBot, tmeLinkPrefix } from '../../lib/telegramWebappLinks'
 import { labelBlockAboveField } from '../formSpacing'
 
 const PAYMENT_TYPES = REQUEST_PAYMENT_TYPES
+
+/** Типы оплаты, у которых банковские расходы классифицируются по счёту получателя. */
+const BANK_CLASSIFIED_PAYMENT_TYPES: readonly string[] = ['Перечисление', 'Пополнение', 'Инвест. перечисление']
+const OWN_COMPANY_RULE_WARNING =
+  'Не указывайте в правиле «Поставщик равно …» стороннего поставщика: он будет считаться вашей компанией, и переводы ему на расчётный счёт 20208 перестанут требовать заявку.'
 type PaymentType = (typeof PAYMENT_TYPES)[number]
 
 const STEP_TYPES: Array<{ value: string; label: string }> = [
@@ -416,6 +421,21 @@ export function RequestApprovalConfigPage() {
                         message="Управление исключениями доступно только admin."
                       />
                     )}
+                    {BANK_CLASSIFIED_PAYMENT_TYPES.includes(pt.payment_type) ? (
+                      <Alert
+                        type="info"
+                        showIcon
+                        message="Банковские расходы классифицируются по счёту получателя автоматически"
+                        description="Комиссии банка и переводы между своими счетами заявки не требуют, остальное требует. Правила «Поставщик равно …» здесь задают название своей компании для распознавания переводов; остальные правила к банковским строкам со счётом получателя не применяются."
+                      />
+                    ) : null}
+                    {BANK_CLASSIFIED_PAYMENT_TYPES.includes(pt.payment_type) ? (
+                      <Alert
+                        type="warning"
+                        showIcon
+                        message={OWN_COMPANY_RULE_WARNING}
+                      />
+                    ) : null}
                     {(pt.request_not_required_rules ?? []).length === 0 ? (
                       <Alert type="info" showIcon message="Исключения не настроены. По умолчанию заявка обязательна." />
                     ) : null}

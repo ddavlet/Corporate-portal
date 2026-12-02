@@ -5,7 +5,7 @@ import type { ColumnsType } from 'antd/es/table'
 import type { Dayjs } from 'dayjs'
 import { useNavigate } from 'react-router-dom'
 import { FileSearchOutlined, MessageOutlined } from '@ant-design/icons'
-import { apiFetch, getBankAccounts, getBankAccountsOverview, type BankAccountType, type BankRevenue } from '../lib/api'
+import { apiFetch, getBankAccounts, getBankAccountsOverview, type BankAccountType, type BankExpenseClass, type BankRevenue } from '../lib/api'
 import { useFinanceInfiniteScrollFooter } from '../lib/useFinanceInfiniteScrollFooter'
 import { useInfiniteList } from '../lib/useInfiniteList'
 import { ListInfiniteScrollFooter } from './ListInfiniteScrollFooter'
@@ -37,6 +37,7 @@ type BankExpenseRow = BankWalletAccountFields & {
   has_paid_request?: boolean
   matched_request_id?: number | null
   request_required?: boolean
+  expense_class?: BankExpenseClass | null
 }
 
 type BankRevenueRow = BankRevenue

@@ -6,8 +6,10 @@ from typing import Any
 
 from django.db.models import Count, Q, Sum
 
+from apps.modules.reports.bank_fee_scope import BANK_FEE_PNL_LABEL, BANK_FEE_PNL_SOURCE, report_bank_fee_expenses
 from apps.modules.reports.bank_revenue_scope import report_bank_revenues
 from apps.modules.cashier.models import CashRevenue
+from apps.modules.bank_expenses.models import BankExpense
 from apps.modules.investments.funding import INVESTOR_DEPOSIT_OPERATION
 from apps.modules.investments.models import InvestReturn
 from apps.modules.investments.services import clamp_rate_date_to_cbu_availability, usd_uzs_equivalents_for_read
@@ -96,6 +98,20 @@ def _invest_return_row(ir: InvestReturn, rate_memo: dict | None = None) -> dict[
         "purpose": label,
         "description": description,
         "source": "invest_return",
+    }
+
+
+def _bank_fee_line(be: BankExpense) -> dict[str, Any]:
+    """Bank fee without a paid request; the id is not numeric so it is never taken for a request id."""
+    return {
+        "id": f"{BANK_FEE_PNL_SOURCE}:{be.pk}",
+        "date": be.doc_date.isoformat(),
+        "amount": str(Decimal(be.debit_turnover)),
+        "category": BANK_FEE_PNL_LABEL,
+        "purpose": BANK_FEE_PNL_LABEL,
+        "description": str(be.payment_purpose or ""),
+        "vendor": str(getattr(be.vendor, "name", "") or ""),
+        "source": BANK_FEE_PNL_SOURCE,
     }
 
 
@@ -331,6 +347,12 @@ def build_pnl_payload_from_db(*, tenant, query_params: dict[str, Any]) -> dict[s
             other_expenses=other_expenses,
             invest_returns=invest_returns,
         )
+
+    # Bank fees follow «Перечисление» in the tenant's P&L payment types; category exclusions and
+    # purpose buckets do not apply to them.
+    if Request.PAYMENT_TYPE_TRANSFER in (pay_list or ()):
+        for be in report_bank_fee_expenses(tenant=tenant, start=start):
+            operational_expenses.append(_bank_fee_line(be))
 
     rate_memo: dict = {}
     for ir in (

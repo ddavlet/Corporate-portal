@@ -119,4 +119,17 @@ describe('TgBankListPage', () => {
     expect(getOverviewMock).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: 'Доходы' })).toBeNull()
   })
+
+  it('показывает «Комиссия банка» для bank_fee и ничего не добавляет строке без класса', async () => {
+    apiFetchMock.mockResolvedValue(
+      jsonResponse([
+        { ...EXPENSE, id: 8, request_required: false, expense_class: 'bank_fee' },
+        { ...EXPENSE, id: 9, debit_turnover: '300', request_required: false },
+      ]),
+    )
+    renderAt('/tg/bank/expenses')
+
+    expect(await screen.findByText('Комиссия банка')).toBeTruthy()
+    expect(screen.getAllByText('Комиссия банка')).toHaveLength(1)
+  })
 })

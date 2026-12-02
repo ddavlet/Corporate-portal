@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Alert, Button, Skeleton, Space, Typography } from 'antd'
 import { useNavigate, useParams } from 'react-router-dom'
-import { apiFetch } from '../../lib/api'
+import { apiFetch, type BankExpenseClass } from '../../lib/api'
 import { tgHaptic } from './tgHaptic'
 import { requestReturnState } from '../../lib/requestNavigation'
 import { NoteCreateModal } from '../NoteCreateModal'
@@ -21,6 +21,7 @@ type BankExpenseDetail = BankWalletAccountFields & {
   payment_purpose: string
   matched_request_id?: number | null
   request_required?: boolean
+  expense_class?: BankExpenseClass | null
 }
 
 const dateFormatter = new Intl.DateTimeFormat('ru-RU', {

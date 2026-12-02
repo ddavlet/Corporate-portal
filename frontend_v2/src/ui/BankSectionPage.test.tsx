@@ -156,6 +156,46 @@ describe('BankSectionPage', () => {
     await waitFor(() => expect(screen.queryByText('Без заявки (обязательна)')).toBeNull())
     expect(lastExpensesUrl()).toBe('/api/bank/expenses/?wallet=12')
   })
+
+  describe('метки классов банковских расходов', () => {
+    const baseRow = {
+      doc_date: '2026-10-01',
+      doc_no: '1',
+      account_no: '20208000000000000009',
+      mfo: '00001',
+      debit_turnover: '100',
+      payment_purpose: 'Оплата',
+    }
+
+    function renderWithRows(rows: unknown[]) {
+      useInfiniteListMock.mockImplementation((options: { url: string }) => ({
+        items: options.url.includes('/expenses/') ? rows : [],
+        loading: false,
+        loadingMore: false,
+        error: null,
+        hasMore: false,
+        loadMore: vi.fn(),
+        reload: vi.fn(),
+      }))
+      renderPage({ mode: 'expenses' })
+    }
+
+    it('bank_fee: «Комиссия банка» без подсветки строки', () => {
+      renderWithRows([{ ...baseRow, id: 1, request_required: false, has_paid_request: false, expense_class: 'bank_fee' }])
+      expect(screen.getByText('Комиссия банка')).toBeInTheDocument()
+      expect(document.querySelector('.bank-row-unmatched')).toBeNull()
+    })
+
+    it('own_transfer: «Перевод между своими»', () => {
+      renderWithRows([{ ...baseRow, id: 2, request_required: false, has_paid_request: false, expense_class: 'own_transfer' }])
+      expect(screen.getByText('Перевод между своими')).toBeInTheDocument()
+    })
+
+    it('строка без expense_class: «Заявка не обязательна»', () => {
+      renderWithRows([{ ...baseRow, id: 3, request_required: false, has_paid_request: false }])
+      expect(screen.getByText('Заявка не обязательна')).toBeInTheDocument()
+    })
+  })
 })
 
 /** URL of the most recent expenses list request made through useInfiniteList. */
