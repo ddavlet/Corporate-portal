@@ -193,6 +193,15 @@ class BankExpenseRequestRequiredApiTests(APITestCase):
             payment_purpose="P2",
             vendor=self.vendor,
         )
+        # Tenant rules apply only to bank rows the counterparty-account classifier cannot classify
+        # (requests.bank_expense_classifier), so this vendor has no account number.
+        vendor_without_account = Vendor.objects.create(
+            tenant=self.tenant,
+            kind=Vendor.KIND_TRANSFER,
+            name="Bank Vendor Without Account",
+            inn="123456780",
+            created_by=self.admin,
+        )
         optional_missing = BankExpense.objects.create(
             tenant=self.tenant,
             created_by=self.admin,
@@ -206,7 +215,7 @@ class BankExpenseRequestRequiredApiTests(APITestCase):
             doc_no="DOC-OPT-MISS",
             debit_turnover="30.00",
             payment_purpose="P3",
-            vendor=self.vendor,
+            vendor=vendor_without_account,
         )
         self.pt_cfg.request_not_required_rules = [{"field": "payment_purpose", "operator": "eq", "value": "P3"}]
         self.pt_cfg.save(update_fields=["request_not_required_rules"])

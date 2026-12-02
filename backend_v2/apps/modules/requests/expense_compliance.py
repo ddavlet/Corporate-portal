@@ -14,6 +14,7 @@ from apps.modules.corporate_card.models import CardExpense, CardRevenue
 from apps.modules.payroll.constants import MODULE_KEY as PAYROLL_MODULE_KEY
 from apps.modules.payroll.models import PayrollDocument, PayrollLine, PayrollPayout
 from apps.modules.requests.approval_workflow import min_pending_approval_step
+from apps.modules.requests.bank_expense_classifier import classify_bank_expense
 from apps.modules.requests.expense_refs import resolve_request_expense_ref
 from apps.modules.requests.models import Approval, Request
 from apps.modules.requests.payment_type_families import (
@@ -368,6 +369,7 @@ def _serialize_bank_row(obj, *, tenant, request_by_id: dict[int, Request]) -> di
             "vendor_name": getattr(obj.vendor, "name", None) if obj.vendor_id else None,
             "category": _payload_category(getattr(obj, "payload", None)),
             "expense_year": obj.expense_year,
+            "expense_class": classify_bank_expense(tenant=tenant, expense=obj),
         }
     )
     return row

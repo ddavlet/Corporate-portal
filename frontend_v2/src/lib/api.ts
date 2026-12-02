@@ -796,6 +796,8 @@ export type CorporateCardExpense = {
   created_at: string
 }
 
+export type BankExpenseClass = 'bank_fee' | 'own_transfer' | 'request_required'
+
 export type CorporateCardRevenue = {
   id: number
   external_id?: string

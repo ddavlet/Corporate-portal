@@ -3,7 +3,7 @@ import { Alert, Button, Card, Descriptions, Skeleton, Space, Typography } from '
 import { useNavigate, useParams } from 'react-router-dom'
 import { requestReturnState } from '../lib/requestNavigation'
 import { RequestReturnBackButton } from './requests/RequestReturnBackButton'
-import { apiFetch } from '../lib/api'
+import { apiFetch, type BankExpenseClass } from '../lib/api'
 import { NoteCreateModal } from './NoteCreateModal'
 import { renderExpenseRequestStatusTag } from './expenseRequestStatus'
 import { formatBankWalletAccount, type BankWalletAccountFields } from './bankWalletAccount'
@@ -31,6 +31,7 @@ type BankExpenseDetail = BankWalletAccountFields & {
   has_paid_request?: boolean
   matched_request_id?: number | null
   request_required?: boolean
+  expense_class?: BankExpenseClass | null
 }
 
 const dateFormatterTashkent = new Intl.DateTimeFormat('ru-RU', {

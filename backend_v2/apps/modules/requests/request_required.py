@@ -43,14 +43,34 @@ def is_uncontrolled_bank_expense(expense_obj: Any) -> bool:
     return account_type != BankAccount.AccountType.CONTROLLED
 
 
+def _bank_expense_class_required(*, tenant, expense_obj: Any) -> bool | None:
+    """Counterparty-account class decides for bank rows, tenant rules are not applied.
+
+    None for non-bank objects and unclassified bank rows (no vendor or account) — legacy rules apply.
+    """
+    from apps.modules.bank_expenses.models import BankExpense
+    from apps.modules.requests.bank_expense_classifier import REQUEST_REQUIRED, classify_bank_expense
+
+    if not isinstance(expense_obj, BankExpense):
+        return None
+    expense_class = classify_bank_expense(tenant=tenant, expense=expense_obj)
+    if expense_class is None:
+        return None
+    return expense_class == REQUEST_REQUIRED
+
+
 def is_request_required_for_expense(*, tenant, payment_type: str, expense_obj: Any) -> bool:
     """
     Request is required by default.
     It becomes not required when at least one tenant rule matches the expense row,
     or when the expense is on an informational/service bank account.
+    Bank rows with a counterparty account are decided by its class (requests.bank_expense_classifier).
     """
     if is_uncontrolled_bank_expense(expense_obj):
         return False
+    classified_required = _bank_expense_class_required(tenant=tenant, expense_obj=expense_obj)
+    if classified_required is not None:
+        return classified_required
     pt_cfg = (
         RequestApprovalPaymentTypeConfig.objects.filter(
             config__tenant=tenant,

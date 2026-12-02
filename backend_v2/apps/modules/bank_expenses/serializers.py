@@ -6,6 +6,7 @@ from apps.modules.bank_expenses.tashkent_dates import TashkentFlexibleDateField
 from apps.modules.vendors.models import Vendor
 from apps.modules.wallets.models import Wallet
 from apps.modules.wallets.serializer_integration import assign_wallet_for_bank_movement
+from apps.modules.requests.bank_expense_classifier import classify_bank_expense
 from apps.modules.requests.models import Request
 from apps.modules.requests.request_required import is_request_required_for_expense
 
@@ -36,6 +37,7 @@ class BankExpenseSerializer(serializers.ModelSerializer):
     has_paid_request = serializers.BooleanField(read_only=True)
     matched_request_id = serializers.IntegerField(read_only=True, allow_null=True)
     request_required = serializers.SerializerMethodField()
+    expense_class = serializers.SerializerMethodField()
     vendor = serializers.PrimaryKeyRelatedField(queryset=Vendor.objects.all(), allow_null=True, required=False)
     vendor_name = serializers.CharField(source="vendor.name", read_only=True)
     account_no = serializers.CharField(write_only=True, required=False, allow_blank=True)
@@ -76,6 +78,7 @@ class BankExpenseSerializer(serializers.ModelSerializer):
             "has_paid_request",
             "matched_request_id",
             "request_required",
+            "expense_class",
         ]
         read_only_fields = ["created_at", "created_by"]
 
@@ -139,6 +142,12 @@ class BankExpenseSerializer(serializers.ModelSerializer):
             payment_type=payment_type,
             expense_obj=obj,
         )
+
+    def get_expense_class(self, obj) -> str | None:
+        tenant = getattr(self.context.get("request"), "tenant", None)
+        if not tenant:
+            return None
+        return classify_bank_expense(tenant=tenant, expense=obj)
 
 
 class BankRevenueSerializer(serializers.ModelSerializer):

@@ -154,4 +154,23 @@ describe('ClassicReportTemplate', () => {
     rerenderRules(1)
     await waitFor(() => expect(getStructuredPnlReportMock).toHaveBeenCalledTimes(2))
   })
+
+  it('shows a bank fee row among operational expenses and does not open a request on click', async () => {
+    getStructuredPnlReportMock.mockResolvedValue({
+      ...PAYLOAD,
+      rows: [{ ...row('bank_fee:5', 'operational', 'Комиссии банка', 'Комиссии банка за август', 'Банк'), raw: { vendor: 'Банк', source: 'bank_fee' } }],
+    })
+    function Path() {
+      return <output data-testid="path">{useLocation().pathname}</output>
+    }
+    render(
+      <MemoryRouter initialEntries={['/reports/classic/pnl']}>
+        <ClassicReportTemplate report="pnl" onOpenRules={null} rulesVersion={0} />
+        <Path />
+      </MemoryRouter>,
+    )
+    const cell = await screen.findByText('Комиссии банка за август')
+    fireEvent.click(cell)
+    expect(screen.getByTestId('path')).toHaveTextContent('/reports/classic/pnl')
+  })
 })

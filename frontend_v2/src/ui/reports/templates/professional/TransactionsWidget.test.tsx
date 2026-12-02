@@ -92,4 +92,22 @@ describe('TransactionsWidget', () => {
     expect(screen.getByRole('cell', { name: 'ООО Офис' })).toBeInTheDocument()
     expect(screen.getByRole('cell', { name: 'Аренда за август' })).toBeInTheDocument()
   })
+
+  it('shows an unknown-source line (bank fee) as «Операция» and does not open a request on click', async () => {
+    const onOpenRequest = vi.fn()
+    getStatementLinesMock.mockResolvedValue({
+      ...LINES,
+      count: 1,
+      total_in: '0.00',
+      total_out: '42000.00',
+      items: [
+        { entry_id: 'operational:unknown:0', date: '2026-08-03', amount: '42000.00', section: 'operational', source: 'unknown', category: 'Комиссии банка', title: 'Комиссии банка за август', counterparty: '', request_id: null, channel: '', line_id: 'opex.22222222', line_label: 'Аренда', amortization: null },
+      ],
+    })
+    render(<TransactionsWidget template="professional" report="pnl" from="2026-08-01" to="2026-08-31" rows={STATEMENT.rows} onOpenRequest={onOpenRequest} />)
+    const title = await screen.findByText('Комиссии банка за август')
+    expect(screen.getByText('Операция')).toBeInTheDocument()
+    fireEvent.click(title)
+    expect(onOpenRequest).not.toHaveBeenCalled()
+  })
 })

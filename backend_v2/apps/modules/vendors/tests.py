@@ -104,3 +104,78 @@ class VendorApiTests(APITestCase):
             HTTP_HOST=self.host,
         )
         self.assertEqual(res.status_code, 201)
+
+
+@override_settings(BASE_DOMAIN="example.com", ALLOWED_HOSTS=["*"])
+class VendorRequestExemptionAccessTests(APITestCase):
+    """Vendor data that lifts the request requirement from bank rows is admin/director only."""
+
+    PLAIN_ACCOUNT = "23102000000000000001"
+    SETTLEMENT_ACCOUNT = "20208000000000000001"
+
+    def setUp(self):
+        self.tenant = Tenant.objects.create(name="Acme", subdomain="acme", is_active=True)
+        self.admin = User.objects.create_user(username="exempt_admin", password="x")
+        self.cashier = User.objects.create_user(username="exempt_cashier", password="x")
+        self.accountant = User.objects.create_user(username="exempt_accountant", password="x")
+        for user, role in (
+            (self.admin, TenantUserRole.ROLE_ADMIN),
+            (self.cashier, TenantUserRole.ROLE_CASHIER),
+            (self.accountant, TenantUserRole.ROLE_ACCOUNTANT),
+        ):
+            TenantMembership.objects.create(tenant=self.tenant, user=user, is_active=True)
+            TenantUserRole.objects.create(tenant=self.tenant, user=user, role=role)
+        TenantModuleConfig.objects.create(tenant=self.tenant, module_key="vendors", is_enabled=True)
+        self.host = "acme.example.com"
+        self.vendor = Vendor.objects.create(
+            tenant=self.tenant, kind=Vendor.KIND_TRANSFER, name="ООО Поставщик", inn="123456789",
+            account_number=self.SETTLEMENT_ACCOUNT, created_by=self.admin,
+        )
+
+    def _patch(self, user, data):
+        self.client.force_authenticate(user)
+        return self.client.patch(f"/api/vendors/{self.vendor.pk}/", data, format="json", HTTP_HOST=self.host)
+
+    def _post(self, user, data):
+        self.client.force_authenticate(user)
+        return self.client.post("/api/vendors/", data, format="json", HTTP_HOST=self.host)
+
+    def test_cashier_cannot_set_bank_fee_account(self):
+        for account in ("16401000505425326000", "45249000000000000001", "22613000000000000001"):
+            with self.subTest(account=account):
+                res = self._patch(self.cashier, {"account_number": account})
+                self.assertEqual(res.status_code, 403, res.content)
+        self.vendor.refresh_from_db()
+        self.assertEqual(self.vendor.account_number, self.SETTLEMENT_ACCOUNT)
+
+    def test_accountant_cannot_rename_settlement_vendor_to_own_company(self):
+        res = self._patch(self.accountant, {"name": 'ООО "Acme"'})
+        self.assertEqual(res.status_code, 403, res.content)
+        self.vendor.refresh_from_db()
+        self.assertEqual(self.vendor.name, "ООО Поставщик")
+
+    def test_cashier_cannot_create_vendor_with_exempt_data(self):
+        cases = (
+            {"kind": "transfer", "name": "Банк", "inn": "223456789", "account_number": "16413000000000000001"},
+            {"kind": "cash", "name": "Acme MCHJ", "inn": "323456789"},
+        )
+        for data in cases:
+            with self.subTest(data=data):
+                self.assertEqual(self._post(self.cashier, data).status_code, 403)
+        self.assertEqual(Vendor.objects.filter(tenant=self.tenant).count(), 1)
+
+    def test_cashier_keeps_editing_ordinary_vendor(self):
+        res = self._patch(self.cashier, {"name": "ООО Поставщик 2", "account_number": self.PLAIN_ACCOUNT})
+        self.assertEqual(res.status_code, 200, res.content)
+        self.vendor.refresh_from_db()
+        self.assertEqual(self.vendor.account_number, self.PLAIN_ACCOUNT)
+
+    def test_admin_sets_bank_fee_account_and_change_is_logged(self):
+        with self.assertLogs("apps.modules.vendors.views", level="INFO") as logs:
+            res = self._patch(self.admin, {"account_number": "16401000505425326000"})
+        self.assertEqual(res.status_code, 200, res.content)
+        self.vendor.refresh_from_db()
+        self.assertEqual(self.vendor.account_number, "16401000505425326000")
+        self.assertIn(f"vendor_id={self.vendor.pk}", logs.output[0])
+        self.assertIn("fields=account_number", logs.output[0])
+        self.assertNotIn("16401000505425326000", logs.output[0])
