@@ -232,7 +232,8 @@ class Command(BaseCommand):
 
     @staticmethod
     def _unavailable_reason(tenant, request_id: int) -> str:
-        r = Request.objects.filter(tenant=tenant, pk=request_id).first()
+        # all_objects: основной менеджер скрывает удалённые заявки, а причина нужна и для них.
+        r = Request.all_objects.filter(tenant=tenant, pk=request_id).first()
         if r is None:
             return "не найдена в этом тенанте"
         if r.status in MANUAL_COLLECT_EXCLUDED_STATUSES:
