@@ -7,7 +7,10 @@ DEPLOY_TEST_PATH ?= $(TEST_PATH)
 BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 
 .DEFAULT_GOAL := help
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
+empty :=
+space := $(empty) $(empty)
+
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
 
 help:
 	@echo ""
@@ -33,6 +36,7 @@ help:
 	@echo "  make reconcile-expense-links TENANT=3 APPLY=1 — то же самое, но с записью изменений"
 	@echo "  make relink-unresolved-bank-doc-numbers TENANT=lemonfit [APPLY=1] — привязать заявки с неверным № п/п к банковским расходам по сумме+дате"
 	@echo "  make fix-invest-returns TENANT=5 IDS=125-149 BILLING_OFFSET=1 [APPLY=1] — исправить месяц начисления/получателя/тип выплат по инвестициям (RECIPIENT_FROM=PARTNER SET_RECIPIENT=INVESTOR SET_TYPE=PRINCIPAL)"
+	@echo "  make collect-invest-requests TENANT=lemonhavo [REQUESTS=9567,9566] [FUNDING=cash|bank_transfer] [DATE=2026-12-01] [COMMENT=...без кавычек] [APPLY=1] — заявка на вложение (с согласованием) по любым заявкам на расход; без REQUESTS — оплаченные инвест-заявки без вложения"
 	@echo "  make align-payment-purposes PLAN=lemonfit_2026_10 [APPLY=1] — выровнять категории и назначения платежа тенантов по JSON-плану"
 	@echo "  make clone-tenant-config SOURCE=lemonhavo TARGET=lemonnew [NAME=\"Lemonfit NEW\"] [WITH_MEMBERS=1] [APPLY=1] — скопировать настройки тенанта в новый филиал"
 	@echo "  make sync-telegram-bots [TENANT=lemonfit] — обновить профиль Telegram-ботов (команды, описание, кнопка меню); деплой делает это сам"
@@ -252,6 +256,19 @@ fix-invest-returns:
 		$(if $(BILLING_OFFSET),--billing-month-offset=$(BILLING_OFFSET),) \
 		$(if $(SET_RECIPIENT),--set-recipient=$(SET_RECIPIENT),) \
 		$(if $(SET_TYPE),--set-type=$(SET_TYPE),) \
+		$(if $(APPLY),--apply,)"
+
+# ── 7d-1d1a. Вручную собрать заявку на вложение по любым заявкам на расход ──
+# make collect-invest-requests TENANT=lemonhavo [REQUESTS=9567] [FUNDING=bank_transfer] [DATE=2026-12-01] [COMMENT=...] [APPLY=1]
+collect-invest-requests:
+	@test -n "$(TENANT)" || (echo "Usage: make collect-invest-requests TENANT=<id|subdomain> [REQUESTS=9567,9566] [FUNDING=cash|bank_transfer] [DATE=YYYY-MM-DD] [COMMENT=...] [APPLY=1]" && exit 1)
+	ssh $(SERVER) "cd $(REMOTE_DIR) && \
+		docker compose --env-file ./.env exec -T backend_v2 \
+		python manage.py collect_invest_requests --tenant=$(TENANT) \
+		$(if $(REQUESTS),--requests=$(subst $(space),,$(REQUESTS)),) \
+		$(if $(FUNDING),--funding-method=$(FUNDING),) \
+		$(if $(DATE),--date=$(DATE),) \
+		$(if $(COMMENT),--comment='$(COMMENT)',) \
 		$(if $(APPLY),--apply,)"
 
 # ── 7d-1d2. Выровнять справочник категорий/назначений платежа по JSON-плану ──
