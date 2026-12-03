@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
+from collections.abc import Callable
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Sequence
 
@@ -145,6 +147,131 @@ def collect_requests_into_investments(
     comment: str,
 ) -> list[ProjectInvestment]:
     """Создаёт по вложению на каждую валюту выбранных заявок и запускает их согласование."""
+    return _collect_into_investments(
+        tenant=tenant,
+        user=user,
+        funding_method=funding_method,
+        request_ids=request_ids,
+        comment=comment,
+        eligible_qs=lambda: eligible_requests(tenant=tenant, funding_method=funding_method),
+        investment_date=lambda group: timezone.localdate(),
+    )
+
+
+def _payed_date(request_obj: Request):
+    """Дата оплаты заявки (`payed_at` — YYYYMMDD) или None."""
+    raw = request_obj.payed_at
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(str(raw), "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+MANUAL_COLLECT_IN_APPROVAL_STATUSES = (
+    Request.STATUS_PROGRESS_1,
+    Request.STATUS_PROGRESS_2,
+    Request.STATUS_PROGRESS_3,
+    Request.STATUS_PROGRESS_4,
+    Request.STATUS_PROGRESS_5,
+)
+# Ручной сбор: заявка в любом рабочем статусе (на согласовании, согласована, оплачена).
+# Собранную заявку на согласовании отклонить уже нельзя (collected_request_mutation_guard).
+MANUAL_COLLECT_EXCLUDED_STATUSES = (Request.STATUS_DRAFT, Request.STATUS_REJECTED, Request.STATUS_DELETED)
+_CASH_PAYMENT_TYPES = (Request.PAYMENT_TYPE_CASH, Request.PAYMENT_TYPE_INVEST_CASH)
+
+
+def eligible_manual_requests(*, tenant) -> QuerySet:
+    """Заявки на расход тенанта, которые можно вручную собрать во вложение (management-команда).
+
+    В отличие от портального пула (`eligible_requests`): любой тип оплаты, любой рабочий статус
+    (в т.ч. оплаченные) и без отсечки по дате включения режима. Уже собранные — исключены.
+    """
+    if get_enabled_funding_config(tenant) is None:
+        return Request.objects.none()
+    return (
+        Request.objects.filter(tenant=tenant)
+        .exclude(status__in=MANUAL_COLLECT_EXCLUDED_STATUSES)
+        .exclude(id__in=active_link_request_ids(tenant))
+        .order_by("submitted_at", "id")
+    )
+
+
+def default_funding_method(requests: Sequence[Request], *, cash_wallet_ids) -> str | None:
+    """Способ внесения по умолчанию для ручного сбора; None — указать явно.
+
+    Наличные заявки из инвест-кассы → «наличные» (при подтверждении приход в ту же кассу);
+    безналичные → «перечисление». Наличные из обычной кассы и смесь способов — только явно:
+    иначе приход в инвест-кассу не покроет расход другой кассы.
+    """
+    methods = set()
+    for r in requests:
+        if r.payment_type in _CASH_PAYMENT_TYPES:
+            if r.wallet_ref_id not in cash_wallet_ids:
+                return None
+            methods.add(ProjectInvestment.FundingMethod.CASH)
+        else:
+            methods.add(ProjectInvestment.FundingMethod.BANK_TRANSFER)
+    return methods.pop() if len(methods) == 1 else None
+
+
+def default_investment_date(requests: Sequence[Request]) -> date:
+    """Самая поздняя дата оплаты заявок; сегодня, если ни одна не оплачена."""
+    dates = [d for d in (_payed_date(r) for r in requests) if d is not None]
+    return max(dates) if dates else timezone.localdate()
+
+
+def collect_requests_into_investments_manually(
+    *,
+    tenant,
+    user,
+    funding_method: str,
+    request_ids: list[int],
+    comment: str = "",
+    investment_date: date | None = None,
+) -> list[ProjectInvestment]:
+    """Вложение (с согласованием) по любым заявкам на расход — ручной путь для пропущенных заявок.
+
+    Создаётся так же, как сбор в портале: по вложению на валюту, связи, комментарии в заявках,
+    цепочка согласования. Дата — `investment_date` или `default_investment_date` группы.
+    Для способа «наличные» в режиме должна быть инвест-касса в валюте заявок: при подтверждении
+    вложения в неё создаётся приход.
+    """
+    if funding_method not in ProjectInvestment.FundingMethod.values:
+        raise ValidationError({"funding_method": f"Неизвестный способ внесения: {funding_method}."})
+    if funding_method == ProjectInvestment.FundingMethod.CASH:
+        cfg = get_enabled_funding_config(tenant)
+        currencies = set(
+            Request.objects.filter(tenant=tenant, id__in=request_ids).values_list("currency", flat=True)
+        )
+        missing = sorted(c for c in currencies if cfg is None or cfg.cash_wallet_for_currency(c) is None)
+        if missing:
+            raise ValidationError(
+                {"currency": f"Нет инвест-кассы в валюте {', '.join(missing)}: вложение наличными невозможно."}
+            )
+
+    return _collect_into_investments(
+        tenant=tenant,
+        user=user,
+        funding_method=funding_method,
+        request_ids=request_ids,
+        comment=comment,
+        eligible_qs=lambda: eligible_manual_requests(tenant=tenant),
+        investment_date=(lambda group: investment_date) if investment_date else default_investment_date,
+    )
+
+
+def _collect_into_investments(
+    *,
+    tenant,
+    user,
+    funding_method: str,
+    request_ids: list[int],
+    comment: str,
+    eligible_qs: Callable[[], QuerySet],
+    investment_date: Callable[[list[Request]], date],
+) -> list[ProjectInvestment]:
     unique_ids = list(dict.fromkeys(int(i) for i in request_ids))
     if not unique_ids:
         raise ValidationError({"request_ids": "Выберите заявки."})
@@ -156,7 +283,7 @@ def collect_requests_into_investments(
             .order_by("submitted_at", "id")
         )
         eligible_ids = set(
-            eligible_requests(tenant=tenant, funding_method=funding_method)
+            eligible_qs()
             .filter(id__in=unique_ids)
             .values_list("id", flat=True)
         )
@@ -175,7 +302,7 @@ def collect_requests_into_investments(
         for currency, group in groups.items():
             investment = ProjectInvestment.objects.create(
                 tenant=tenant,
-                date=timezone.localdate(),
+                date=investment_date(group),
                 amount=sum((r.amount for r in group), Decimal("0")),
                 currency=currency,
                 funding_method=funding_method,
