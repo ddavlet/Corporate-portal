@@ -45,7 +45,7 @@ An entry in `mcpServers` (`~/.claude.json`, Cursor, Claude Desktop) has **no `de
    - `POSTGRES_MCP_USER=…`
    - `POSTGRES_MCP_PASSWORD=…`
    - `POSTGRES_MCP_HTPASSWD=…` — output of `htpasswd -nbB "$POSTGRES_MCP_USER" "$POSTGRES_MCP_PASSWORD"` with each `$` escaped as `$$` for Compose.
-3. Before merge: `make inspect-postgres-mcp-extra-dbs` (read-only, see [Inspection](#inspection-of-the-extra-databases)) and decide on extra hidden columns.
+3. Before merge: `make inspect-postgres-mcp-extra-dbs` (read-only, see [Inspection](#inspection-of-the-extra-databases)) and decide on extra hidden columns. Done 2026-12-04, results under [Extra databases](#extra-databases-scriptspostgres_mcp_grant_extra_dbsql).
 4. User-triggered: `make deploy`.
 5. `make create-postgres-mcp-role` — the portal role script and `up -d` of `postgres-mcp`, then `make grant-postgres-mcp-extra-dbs`: checks that `tg_gateway` and `short_term_invest` exist, runs the extra-database script for each, then `up -d` of `postgres-mcp-tg`, `postgres-mcp-invest`. The portal part runs first, so a missing extra database does not block a password rotation of the role. Both targets are idempotent: run them a second time to check; `make grant-postgres-mcp-extra-dbs` can be run alone.
 
@@ -84,11 +84,15 @@ Before `COMMIT` the script checks the result: if a hidden column is still readab
 Accepted risk: because of default privileges, a table created later (by tg-gateway or an n8n workflow) is readable through MCP immediately, without review. For `tg_gateway` the schema lives in this repo and is guarded by a test (below). For `short_term_invest` nothing guards it: re-run `make inspect-postgres-mcp-extra-dbs` after n8n schema changes and update the list below.
 
 - **tg_gateway:** `gateway_logs.payload`, `gateway_logs.tg_response` (Telegram user data: names, phones) and `gateway_logs.error_text` (`str(exc)` from httpx, may contain the `bot<token>` URL) are hidden. `gateway_logs` gets a column-level grant, so `SELECT *` on it fails — list columns explicitly. `callback_cooldown` is fully readable.
-- **short_term_invest:** no hidden columns yet. **Not inspected yet** — before merge run `make inspect-postgres-mcp-extra-dbs` and record below the checked tables and columns and the decision. If it finds secrets or personal data, hide those columns in `mcp_extra_hidden_columns` (profile `short_term_invest`).
+  Inspection 2026-12-04 (63 028 rows in `gateway_logs`): no bot-token matches in any of the three columns; `first_name`/`last_name`/`phone_number` keys found in `payload` (about 9.8k / 6.7k / 11 rows) and `tg_response` (about 39k / 27k / 37 rows) — hiding confirmed. `error_text` stays hidden as a precaution. No PUBLIC grants, no views.
+- **short_term_invest:** no hidden columns. Inspected 2026-12-04: four tables owned by `ddavlet`, no PUBLIC grants, no views; no token, phone, card, passport, PINFL or e-mail matches in any text/numeric column. Decision: open fully. If n8n adds columns with personal data, hide them in `mcp_extra_hidden_columns` (profile `short_term_invest`).
 
   | Table | Columns checked | Decision |
   |---|---|---|
-  | _pending inspection_ | | |
+  | `project` | `id`, `name` (project name), `comment`, `currency` | open |
+  | `investments` | `id`, `amount`, `date`, `comment`, `project`, `currency` | open |
+  | `schedule` | `id`, `date`, `sum`, `payed`, `amount_payed`, `comment`, `project`, `currency` | open |
+  | `payments` | `id`, `date`, `amount`, `comment`, `project`, `confirmed`, `currency`, `schedule_id` | open |
 
 `apps/common/test_postgres_mcp_role.py` checks the tg_gateway schema in `tg-gateway/db.py`: every column is either hidden or listed as reviewed in `TG_REVIEWED_OPEN_COLUMNS`, and every secret-looking column is hidden. `Backend Tests` also runs on changes to `tg-gateway/db.py` and `scripts/postgres_mcp_*.sql`.
 
