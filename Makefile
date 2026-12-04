@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
 
 help:
 	@echo ""
@@ -37,6 +37,7 @@ help:
 	@echo "  make relink-unresolved-bank-doc-numbers TENANT=lemonfit [APPLY=1] — привязать заявки с неверным № п/п к банковским расходам по сумме+дате"
 	@echo "  make fix-invest-returns TENANT=5 IDS=125-149 BILLING_OFFSET=1 [APPLY=1] — исправить месяц начисления/получателя/тип выплат по инвестициям (RECIPIENT_FROM=PARTNER SET_RECIPIENT=INVESTOR SET_TYPE=PRINCIPAL)"
 	@echo "  make collect-invest-requests TENANT=lemonhavo [REQUESTS=9567,9566] [FUNDING=cash|bank_transfer] [DATE=2026-12-01] [COMMENT=...без кавычек] [APPLY=1] — заявка на вложение (с согласованием) по любым заявкам на расход; без REQUESTS — оплаченные инвест-заявки без вложения"
+	@echo "  make fix-invest-funding-method TENANT=lemonhavo IDS=204,205 TO=cash|bank_transfer [REVENUE_AT=2026-12-04] [FORCE=1] [APPLY=1] — исправить способ внесения у заявок на вложение; для подтверждённых «наличными» — приход в инвест-кассу"
 	@echo "  make align-payment-purposes PLAN=lemonfit_2026_10 [APPLY=1] — выровнять категории и назначения платежа тенантов по JSON-плану"
 	@echo "  make clone-tenant-config SOURCE=lemonhavo TARGET=lemonnew [NAME=\"Lemonfit NEW\"] [WITH_MEMBERS=1] [APPLY=1] — скопировать настройки тенанта в новый филиал"
 	@echo "  make sync-telegram-bots [TENANT=lemonfit] — обновить профиль Telegram-ботов (команды, описание, кнопка меню); деплой делает это сам"
@@ -269,6 +270,19 @@ collect-invest-requests:
 		$(if $(FUNDING),--funding-method=$(FUNDING),) \
 		$(if $(DATE),--date=$(DATE),) \
 		$(if $(COMMENT),--comment='$(COMMENT)',) \
+		$(if $(APPLY),--apply,)"
+
+# ── 7d-1d1b. Исправить способ внесения у заявок на вложение (наличные ↔ перечисление) ──
+# Подтверждённому вложению «наличными» создаётся приход в инвест-кассу. FORCE=1 — при признаках дубля.
+# make fix-invest-funding-method TENANT=lemonhavo IDS=204,205 TO=cash [REVENUE_AT=2026-12-04] [FORCE=1] [APPLY=1]
+fix-invest-funding-method:
+	@test -n "$(TENANT)" -a -n "$(IDS)" -a -n "$(TO)" || (echo "Usage: make fix-invest-funding-method TENANT=<id|subdomain> IDS=204,205 TO=cash|bank_transfer [REVENUE_AT=YYYY-MM-DD[THH:MM]] [FORCE=1] [APPLY=1]" && exit 1)
+	ssh $(SERVER) "cd $(REMOTE_DIR) && \
+		docker compose --env-file ./.env exec -T backend_v2 \
+		python manage.py fix_invest_funding_method --tenant=$(TENANT) \
+		--ids=$(subst $(space),,$(IDS)) --to=$(TO) \
+		$(if $(REVENUE_AT),--revenue-at=$(REVENUE_AT),) \
+		$(if $(FORCE),--force,) \
 		$(if $(APPLY),--apply,)"
 
 # ── 7d-1d2. Выровнять справочник категорий/назначений платежа по JSON-плану ──
