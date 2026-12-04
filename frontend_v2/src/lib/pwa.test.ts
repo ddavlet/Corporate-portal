@@ -52,6 +52,7 @@ describe('registerPortalServiceWorker', () => {
   afterEach(() => {
     removeServiceWorker()
     delete window.Telegram
+    delete window.__telegramWebAppScript
   })
 
   it('registers /app/sw.js with the /app/ scope in a normal browser tab', async () => {
@@ -72,6 +73,15 @@ describe('registerPortalServiceWorker', () => {
 
   it('does not register when Telegram passes initData', async () => {
     window.Telegram = { WebApp: { initData: 'query_id=1', initDataUnsafe: {}, ready: () => undefined } }
+    const container = makeContainer(null)
+    installServiceWorker(container)
+    expect(await registerPortalServiceWorker({ isDev: false })).toBeNull()
+    expect(container.register).not.toHaveBeenCalled()
+  })
+
+  it('does not register on /app/tg (no slash) while telegram-web-app.js is still loading', async () => {
+    window.history.replaceState(null, '', '/app/tg')
+    window.__telegramWebAppScript = new Promise<void>(() => undefined)
     const container = makeContainer(null)
     installServiceWorker(container)
     expect(await registerPortalServiceWorker({ isDev: false })).toBeNull()
