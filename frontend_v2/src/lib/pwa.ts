@@ -12,6 +12,9 @@ export const SW_SCOPE = '/app/'
 export function isTelegramWebAppContext(): boolean {
   if (typeof window === 'undefined') return false
   if (window.location.pathname.includes('/tg/')) return true
+  // index.html starts telegram-web-app.js on Mini App paths only (incl. "/app/tg" without a slash); it loads
+  // asynchronously, so at startup initData may not be there yet while this promise already is.
+  if (window.__telegramWebAppScript) return true
   return Boolean(window.Telegram?.WebApp?.initData?.trim())
 }
 

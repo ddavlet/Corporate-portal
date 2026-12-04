@@ -18,6 +18,7 @@ import { App } from './routes/App'
 import { AuthProvider } from './ui/auth'
 import { captureInstallPrompt, registerPortalServiceWorker } from './lib/pwa'
 import { initPortalMode } from './lib/portalMode'
+import { waitForTelegramScript } from './lib/telegramScript'
 import 'antd/dist/reset.css'
 import './styles.css'
 
@@ -43,5 +44,6 @@ function renderApp() {
 }
 
 // Subdomain or shared app host: decided before the first render (cached; see lib/portalMode.ts).
-void initPortalMode().then(renderApp)
+// On Mini App paths telegram-web-app.js (started from index.html) must finish before anything renders or navigates.
+void waitForTelegramScript().then(() => initPortalMode()).then(renderApp)
 

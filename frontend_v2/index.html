@@ -12,11 +12,30 @@
     <meta name="apple-mobile-web-app-title" content="Kolberg" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <title>Portal</title>
+    <!--
+      Обязательно для Mini App (/app/tg/*): без telegram-web-app.js в Telegram не появляются window.Telegram.WebApp и initData.
+      Грузим только на путях Mini App и сразу (параллельно с бандлом), чтобы обычный портал не ждал telegram.org.
+      Промис резолвится и на load, и на error (никогда не reject): main.tsx ждёт его перед первым рендером
+      (скрипт читает initData из location.hash, до этого роутер не должен трогать URL).
+      Правило пути здесь единственное: src/lib/pwa.ts (isTelegramWebAppContext) опирается на window.__telegramWebAppScript.
+    -->
+    <script>
+      (function () {
+        var p = location.pathname
+        if (p !== '/app/tg' && p.indexOf('/app/tg/') !== 0) return
+        window.__telegramWebAppScript = new Promise(function (resolve) {
+          var el = document.createElement('script')
+          el.src = 'https://telegram.org/js/telegram-web-app.js'
+          el.onload = el.onerror = function () {
+            resolve()
+          }
+          document.head.appendChild(el)
+        })
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>
-    <!-- Обязательно для Mini App: без этого window.Telegram.WebApp и initData в Telegram не появляются -->
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -69,4 +69,6 @@ interface Window {
   Telegram?: {
     WebApp: TelegramWebApp
   }
+  /** Set by the inline script in index.html on Mini App paths only; always resolves (load or error). */
+  __telegramWebAppScript?: Promise<void>
 }

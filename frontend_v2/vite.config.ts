@@ -38,6 +38,17 @@ export default defineConfig({
   server: {
     strictPort: true,
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        // Third-party code in its own chunk: its hash survives edits to our code, so after a deploy
+        // the phone re-downloads only the (small) app chunk. All chunks are still loaded eagerly.
+        codeSplitting: {
+          groups: [{ name: 'vendor', test: /[\\/]node_modules[\\/]/ }],
+        },
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     setupFiles: './src/test/setup.ts',
