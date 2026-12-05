@@ -380,8 +380,9 @@ Every send/edit/delete call and every inbound callback is written to the `gatewa
 | `payload`    | Full request payload (bot_token excluded) |
 | `tg_response`| Raw platform API response |
 
-The columns `payload`, `tg_response` and `error_text` are hidden from the read-only `mcp_readonly`
-role used by the Postgres MCP server (see `docs/POSTGRES_MCP.md`). A new column in this table must be
+The column `error_text` is hidden from the read-only `mcp_readonly` role used by the Postgres MCP
+server; `payload` and `tg_response` (Telegram users' names and phones) are readable by it
+(see `docs/POSTGRES_MCP.md`). A new column in this table must be
 hidden or marked as reviewed in `backend_v2/apps/common/test_postgres_mcp_role.py`, otherwise CI fails.
 
 ---

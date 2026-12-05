@@ -12,7 +12,7 @@ This is **not** the Kolberg domain MCP (tenant/JWT business tools). See [`MCP_SE
 
 Three Compose services, one per database of the `db` container. Image, mode, Basic Auth (`POSTGRES_MCP_HTPASSWD`) and the read-only role (`POSTGRES_MCP_USER`) are shared.
 
-Accepted risk: one Basic Auth secret and one role open all three databases, without an IP allowlist or rate limit, so a leaked header exposes the portal, the Telegram log metadata and the investment database at once. Mitigations: restricted mode, SELECT-only role, hidden columns. Tracked in [`SECURITY_ISSUES.md`](SECURITY_ISSUES.md) (#21).
+Accepted risk: one Basic Auth secret and one role open all three databases, without an IP allowlist or rate limit, so a leaked header exposes the portal, the Telegram log (including message payloads with users' names and phones) and the investment database at once. Mitigations: restricted mode, SELECT-only role, hidden columns. Tracked in [`SECURITY_ISSUES.md`](SECURITY_ISSUES.md) (#21).
 
 | Server (client name) | Compose service | Database | Subdomain (env var) | Description |
 |---|---|---|---|---|
@@ -83,8 +83,8 @@ Before `COMMIT` the script checks the result: if a hidden column is still readab
 
 Accepted risk: because of default privileges, a table created later (by tg-gateway or an n8n workflow) is readable through MCP immediately, without review. For `tg_gateway` the schema lives in this repo and is guarded by a test (below). For `short_term_invest` nothing guards it: re-run `make inspect-postgres-mcp-extra-dbs` after n8n schema changes and update the list below.
 
-- **tg_gateway:** `gateway_logs.payload`, `gateway_logs.tg_response` (Telegram user data: names, phones) and `gateway_logs.error_text` (`str(exc)` from httpx, may contain the `bot<token>` URL) are hidden. `gateway_logs` gets a column-level grant, so `SELECT *` on it fails — list columns explicitly. `callback_cooldown` is fully readable.
-  Inspection 2026-12-04 (63 028 rows in `gateway_logs`): no bot-token matches in any of the three columns; `first_name`/`last_name`/`phone_number` keys found in `payload` (about 9.8k / 6.7k / 11 rows) and `tg_response` (about 39k / 27k / 37 rows) — hiding confirmed. `error_text` stays hidden as a precaution. No PUBLIC grants, no views.
+- **tg_gateway:** only `gateway_logs.error_text` is hidden (`str(exc)` from httpx, may contain the `bot<token>` URL). `gateway_logs` gets a column-level grant, so `SELECT *` on it fails — list columns explicitly. `payload`, `tg_response` and `callback_cooldown` are readable.
+  Inspection 2026-12-04 (63 028 rows in `gateway_logs`): no bot-token matches in `payload`, `tg_response` or `error_text`; `first_name`/`last_name`/`phone_number` keys found in `payload` (about 9.8k / 6.7k / 11 rows) and `tg_response` (about 39k / 27k / 37 rows). Owner's decision (2026-12-04): names and phones of Telegram users are not hidden, `payload` and `tg_response` stay open. `error_text` stays hidden as a precaution against a token in an httpx error. No PUBLIC grants, no views.
 - **short_term_invest:** no hidden columns. Inspected 2026-12-04: four tables owned by `ddavlet`, no PUBLIC grants, no views; no token, phone, card, passport, PINFL or e-mail matches in any text/numeric column. Decision: open fully. If n8n adds columns with personal data, hide them in `mcp_extra_hidden_columns` (profile `short_term_invest`).
 
   | Table | Columns checked | Decision |
@@ -143,7 +143,7 @@ for host in postgres-mcp.kolberg.uz postgres-mcp-tg.kolberg.uz postgres-mcp-inve
 done
 ```
 
-From an MCP client: `list_schemas` / read-only `execute_sql` should work; writes should fail. On `kolberg-tg-gateway-postgres`, selecting `gateway_logs.payload` must fail with permission denied.
+From an MCP client: `list_schemas` / read-only `execute_sql` should work; writes should fail. On `kolberg-tg-gateway-postgres`, selecting `gateway_logs.error_text` must fail with permission denied; `gateway_logs.payload` is readable.
 
 ## Failure modes
 
@@ -154,5 +154,5 @@ From an MCP client: `list_schemas` / read-only `execute_sql` should work; writes
 | SQL auth errors | Role not created or password mismatch — re-run `make create-postgres-mcp-role` |
 | `permission denied` on a new n8n table in `short_term_invest` | Table owner appeared after the last run — re-run `make grant-postgres-mcp-extra-dbs` |
 | `Hidden column … is readable` / `View … exposes hidden column` from the grant script | A PUBLIC grant or a view over a hidden column — revoke that grant or the role's access to the view, then re-run |
-| `permission denied` on `SELECT * FROM gateway_logs` | Expected: hidden columns; list columns explicitly |
+| `permission denied` on `SELECT * FROM gateway_logs` | Expected: `error_text` is hidden; list columns explicitly |
 | Writes succeed | Misconfiguration — must be restricted + SELECT-only role; stop and fix before continuing |

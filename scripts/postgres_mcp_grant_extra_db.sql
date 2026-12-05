@@ -48,13 +48,12 @@ ORDER BY o.owner, k.kind\gexec
 
 -- Hidden columns per profile. The table grant is replaced with a column-level grant on every
 -- other column, so `SELECT *` on these tables fails — list the columns explicitly.
--- tg_gateway.gateway_logs: payload / tg_response hold Telegram user data (names, phones),
--- error_text holds str(exc) from httpx, which may contain the bot<token> URL.
+-- tg_gateway.gateway_logs: error_text holds str(exc) from httpx, which may contain the bot<token> URL.
+-- payload / tg_response (Telegram user data: names, phones) stay readable by the owner's decision
+-- of 2026-12-04 — see docs/POSTGRES_MCP.md.
 -- A column added later to one of these tables stays hidden until the script is re-run.
 CREATE TEMP TABLE mcp_extra_hidden_columns (profile text, tbl text, col text) ON COMMIT DROP;
 INSERT INTO mcp_extra_hidden_columns (profile, tbl, col) VALUES
-    ('tg_gateway', 'gateway_logs', 'payload'),
-    ('tg_gateway', 'gateway_logs', 'tg_response'),
     ('tg_gateway', 'gateway_logs', 'error_text');
 
 -- Table-level REVOKE also drops any column-level grants left from a previous run.

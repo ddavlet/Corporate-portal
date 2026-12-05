@@ -79,13 +79,15 @@ TG_DB_PY = ROLE_SQL.parents[1] / "tg-gateway" / "db.py"
 
 BACKEND_WORKFLOW = ROLE_SQL.parents[1] / ".github" / "workflows" / "backend-tests.yml"
 
-TG_HIDDEN_LOG_COLUMNS = {"payload", "tg_response", "error_text"}
-# tg-gateway columns reviewed and left readable through Postgres MCP (no secrets, no message text).
+TG_HIDDEN_LOG_COLUMNS = {"error_text"}
+# tg-gateway columns reviewed and left readable through Postgres MCP (no secrets).
+# payload / tg_response hold Telegram user data (names, phones); open by the owner's decision
+# of 2026-12-04 (inspection found no bot tokens there).
 # A new column in tg-gateway/db.py must be added here or to mcp_extra_hidden_columns.
 TG_REVIEWED_OPEN_COLUMNS = {
     "gateway_logs": {
         "id", "ts", "direction", "endpoint", "action", "tenant_id", "recipient_id",
-        "message_id", "ok", "status_code",
+        "message_id", "ok", "status_code", "payload", "tg_response",
     },
     "callback_cooldown": {"recipient_id", "cb_key", "last_called"},
 }
@@ -110,8 +112,8 @@ def _gateway_columns():
 class PostgresMcpExtraDbsTests(SimpleTestCase):
     """scripts/postgres_mcp_grant_extra_db.sql opens tg_gateway and short_term_invest to Postgres MCP.
 
-    In tg_gateway.gateway_logs, payload and tg_response hold Telegram user data and error_text may
-    hold a bot token from an httpx error, so those columns must stay hidden from mcp_readonly.
+    In tg_gateway.gateway_logs, error_text may hold a bot token from an httpx error, so it must stay
+    hidden from mcp_readonly. payload and tg_response are open by the owner's decision.
     """
 
     @classmethod
@@ -128,7 +130,7 @@ class PostgresMcpExtraDbsTests(SimpleTestCase):
     def _hidden_for(self, profile):
         return {(tbl, col) for p, tbl, col in self.hidden if p == profile}
 
-    def test_tg_gateway_hides_payload_response_error(self):
+    def test_tg_gateway_hides_error_text(self):
         self.assertTrue(
             {("gateway_logs", col) for col in TG_HIDDEN_LOG_COLUMNS} <= self._hidden_for("tg_gateway")
         )
