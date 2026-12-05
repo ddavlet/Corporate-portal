@@ -96,6 +96,78 @@ services:
       - traefik-public
       - backend
 
+  # tg_gateway: все сообщения и действия Telegram, которые относятся к финансовому порталу Corporate portal.
+  # Same image, mode, Basic Auth and read-only role as postgres-mcp; grants: make create-postgres-mcp-role.
+  postgres-mcp-tg:
+    image: crystaldba/postgres-mcp:0.3.0
+    restart: always
+    container_name: postgres-mcp-tg
+    depends_on:
+      db:
+        condition: service_started
+    environment:
+      DATABASE_URI: postgresql://${POSTGRES_MCP_USER}:${POSTGRES_MCP_PASSWORD}@db:5432/${POSTGRES_MCP_TG_DB:-tg_gateway}
+    command:
+      - --access-mode=restricted
+      - --transport=sse
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=traefik-public
+      - traefik.http.routers.postgres-mcp-tg.rule=Host(`${POSTGRES_MCP_TG_HOST:-postgres-mcp-tg.kolberg.uz}`)
+      - traefik.http.routers.postgres-mcp-tg.tls=true
+      - traefik.http.routers.postgres-mcp-tg.entrypoints=web,websecure
+      - traefik.http.routers.postgres-mcp-tg.tls.certresolver=mytlschallenge
+      - traefik.http.middlewares.postgres-mcp-tg-headers.headers.SSLRedirect=true
+      - traefik.http.middlewares.postgres-mcp-tg-headers.headers.STSSeconds=315360000
+      - traefik.http.middlewares.postgres-mcp-tg-headers.headers.browserXSSFilter=true
+      - traefik.http.middlewares.postgres-mcp-tg-headers.headers.contentTypeNosniff=true
+      - traefik.http.middlewares.postgres-mcp-tg-headers.headers.forceSTSHeader=true
+      - traefik.http.middlewares.postgres-mcp-tg-headers.headers.SSLHost=kolberg.uz
+      - traefik.http.middlewares.postgres-mcp-tg-headers.headers.STSIncludeSubdomains=true
+      - traefik.http.middlewares.postgres-mcp-tg-headers.headers.STSPreload=true
+      - traefik.http.middlewares.postgres-mcp-tg-auth.basicauth.users=${POSTGRES_MCP_HTPASSWD}
+      - traefik.http.routers.postgres-mcp-tg.middlewares=postgres-mcp-tg-headers@docker,postgres-mcp-tg-auth@docker
+      - traefik.http.services.postgres-mcp-tg.loadbalancer.server.port=8000
+    networks:
+      - traefik-public
+      - backend
+
+  # short_term_invest: база инвестиционных проектов (вне репозитория, таблицы ведёт n8n).
+  # Same image, mode, Basic Auth and read-only role as postgres-mcp; grants: make create-postgres-mcp-role.
+  postgres-mcp-invest:
+    image: crystaldba/postgres-mcp:0.3.0
+    restart: always
+    container_name: postgres-mcp-invest
+    depends_on:
+      db:
+        condition: service_started
+    environment:
+      DATABASE_URI: postgresql://${POSTGRES_MCP_USER}:${POSTGRES_MCP_PASSWORD}@db:5432/${POSTGRES_MCP_INVEST_DB:-short_term_invest}
+    command:
+      - --access-mode=restricted
+      - --transport=sse
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=traefik-public
+      - traefik.http.routers.postgres-mcp-invest.rule=Host(`${POSTGRES_MCP_INVEST_HOST:-postgres-mcp-invest.kolberg.uz}`)
+      - traefik.http.routers.postgres-mcp-invest.tls=true
+      - traefik.http.routers.postgres-mcp-invest.entrypoints=web,websecure
+      - traefik.http.routers.postgres-mcp-invest.tls.certresolver=mytlschallenge
+      - traefik.http.middlewares.postgres-mcp-invest-headers.headers.SSLRedirect=true
+      - traefik.http.middlewares.postgres-mcp-invest-headers.headers.STSSeconds=315360000
+      - traefik.http.middlewares.postgres-mcp-invest-headers.headers.browserXSSFilter=true
+      - traefik.http.middlewares.postgres-mcp-invest-headers.headers.contentTypeNosniff=true
+      - traefik.http.middlewares.postgres-mcp-invest-headers.headers.forceSTSHeader=true
+      - traefik.http.middlewares.postgres-mcp-invest-headers.headers.SSLHost=kolberg.uz
+      - traefik.http.middlewares.postgres-mcp-invest-headers.headers.STSIncludeSubdomains=true
+      - traefik.http.middlewares.postgres-mcp-invest-headers.headers.STSPreload=true
+      - traefik.http.middlewares.postgres-mcp-invest-auth.basicauth.users=${POSTGRES_MCP_HTPASSWD}
+      - traefik.http.routers.postgres-mcp-invest.middlewares=postgres-mcp-invest-headers@docker,postgres-mcp-invest-auth@docker
+      - traefik.http.services.postgres-mcp-invest.loadbalancer.server.port=8000
+    networks:
+      - traefik-public
+      - backend
+
   # Edge Traefik (ports 80/443, certificates) lives in the kolberg-infra repo (~/infra/edge).
   # This stack only attaches to its network traefik-public.
 

@@ -72,3 +72,139 @@ class PostgresMcpReadonlyRoleTests(SimpleTestCase):
         self.assertEqual(self.hidden_tables - columns_by_table.keys(), set())
         stale = {(t, c) for t, c in self.hidden_columns if c not in columns_by_table.get(t, set())}
         self.assertEqual(stale, set())
+
+
+EXTRA_SQL = ROLE_SQL.with_name("postgres_mcp_grant_extra_db.sql")
+TG_DB_PY = ROLE_SQL.parents[1] / "tg-gateway" / "db.py"
+
+BACKEND_WORKFLOW = ROLE_SQL.parents[1] / ".github" / "workflows" / "backend-tests.yml"
+
+TG_HIDDEN_LOG_COLUMNS = {"error_text"}
+# tg-gateway columns reviewed and left readable through Postgres MCP (no secrets).
+# payload / tg_response hold Telegram user data (names, phones); open by the owner's decision
+# of 2026-12-04 (inspection found no bot tokens there).
+# A new column in tg-gateway/db.py must be added here or to mcp_extra_hidden_columns.
+TG_REVIEWED_OPEN_COLUMNS = {
+    "gateway_logs": {
+        "id", "ts", "direction", "endpoint", "action", "tenant_id", "recipient_id",
+        "message_id", "ok", "status_code", "payload", "tg_response",
+    },
+    "callback_cooldown": {"recipient_id", "cb_key", "last_called"},
+}
+DESCRIPTIONS = {
+    "tg_gateway": "Все сообщения и действия Telegram, которые относятся к финансовому порталу Corporate portal",
+    "short_term_invest": "База инвестиционных проектов",
+}
+
+
+def _gateway_columns():
+    """Columns of the tg-gateway tables, as created by tg-gateway/db.py."""
+    source = TG_DB_PY.read_text()
+    columns = {}
+    for table, body in re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \((.*?)\"\"\"", source, re.S):
+        columns.setdefault(table, set()).update(re.findall(r"^\s*([a-z_]+)\s+[A-Z]", body, re.M))
+    for table, body in re.findall(r"ALTER TABLE (\w+)(.*?)\"\"\"", source, re.S):
+        columns.setdefault(table, set()).update(re.findall(r"ADD COLUMN IF NOT EXISTS (\w+)", body))
+    return columns
+
+
+@skipUnless(EXTRA_SQL.exists() and TG_DB_PY.exists(), "scripts/ or tg-gateway/ is not available")
+class PostgresMcpExtraDbsTests(SimpleTestCase):
+    """scripts/postgres_mcp_grant_extra_db.sql opens tg_gateway and short_term_invest to Postgres MCP.
+
+    In tg_gateway.gateway_logs, error_text may hold a bot token from an httpx error, so it must stay
+    hidden from mcp_readonly. payload and tg_response are open by the owner's decision.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.sql = EXTRA_SQL.read_text()
+        columns_block = cls.sql.split(
+            "INSERT INTO mcp_extra_hidden_columns (profile, tbl, col) VALUES", 1
+        )[1].split(";", 1)[0]
+        cls.hidden = set(re.findall(r"\('([a-z0-9_]+)',\s*'([a-z0-9_]+)',\s*'([a-z0-9_]+)'\)", columns_block))
+        descr_block = cls.sql.split(") AS d(profile, descr)", 1)[0].rsplit("FROM (VALUES", 1)[1]
+        cls.descriptions = dict(re.findall(r"\('([a-z0-9_]+)',\s*'([^']+)'\)", descr_block))
+
+    def _hidden_for(self, profile):
+        return {(tbl, col) for p, tbl, col in self.hidden if p == profile}
+
+    def test_tg_gateway_hides_error_text(self):
+        self.assertTrue(
+            {("gateway_logs", col) for col in TG_HIDDEN_LOG_COLUMNS} <= self._hidden_for("tg_gateway")
+        )
+
+    def test_tg_hidden_entries_exist_in_gateway_schema(self):
+        columns = _gateway_columns()
+        self.assertIn("gateway_logs", columns)
+        stale = {(t, c) for t, c in self._hidden_for("tg_gateway") if c not in columns.get(t, set())}
+        self.assertEqual(stale, set())
+
+    def test_tg_hidden_set_is_exact(self):
+        hidden = self._hidden_for("tg_gateway")
+        self.assertEqual({col for tbl, col in hidden if tbl == "gateway_logs"}, TG_HIDDEN_LOG_COLUMNS)
+        self.assertNotIn("callback_cooldown", {tbl for tbl, _ in hidden})
+        self.assertLessEqual({p for p, _, _ in self.hidden}, set(DESCRIPTIONS))
+
+    def test_every_gateway_column_is_hidden_or_reviewed(self):
+        hidden = self._hidden_for("tg_gateway")
+        unreviewed = sorted(
+            f"{tbl}.{col}"
+            for tbl, cols in _gateway_columns().items()
+            for col in cols
+            if (tbl, col) not in hidden and col not in TG_REVIEWED_OPEN_COLUMNS.get(tbl, set())
+        )
+        self.assertEqual(
+            unreviewed,
+            [],
+            "Add these tg-gateway columns to mcp_extra_hidden_columns in "
+            "scripts/postgres_mcp_grant_extra_db.sql or to TG_REVIEWED_OPEN_COLUMNS",
+        )
+
+    def test_reviewed_and_hidden_gateway_columns_do_not_overlap(self):
+        overlap = {
+            (tbl, col) for tbl, col in self._hidden_for("tg_gateway")
+            if col in TG_REVIEWED_OPEN_COLUMNS.get(tbl, set())
+        }
+        self.assertEqual(overlap, set())
+
+    def test_every_secret_looking_gateway_column_is_hidden(self):
+        hidden = self._hidden_for("tg_gateway")
+        exposed = sorted(
+            f"{tbl}.{col}"
+            for tbl, cols in _gateway_columns().items()
+            for col in cols
+            if SECRET_COLUMN_RE.search(col) and (tbl, col) not in hidden
+        )
+        self.assertEqual(exposed, [])
+
+    def test_script_verifies_hidden_columns_before_commit(self):
+        body = self.sql.rsplit("COMMIT;", 1)[0]
+        check = body.rsplit("DO $$", 1)[1]
+        self.assertIn("has_column_privilege", check)
+        self.assertIn("pg_rewrite", check)  # views over hidden columns
+        self.assertIn("RAISE EXCEPTION", check)
+
+    @skipUnless(BACKEND_WORKFLOW.exists(), ".github/ is not available")
+    def test_backend_ci_runs_on_guarded_files(self):
+        workflow = BACKEND_WORKFLOW.read_text()
+        for path in ('"tg-gateway/db.py"', '"scripts/postgres_mcp_*.sql"'):
+            self.assertIn(path, workflow)
+
+    def test_descriptions_present(self):
+        self.assertEqual(self.descriptions, DESCRIPTIONS)
+        self.assertIn("COMMENT ON DATABASE", self.sql)
+        # Every described profile is accepted by the profile check, and nothing else is.
+        allowed = re.search(r"NOT IN \(([^)]*)\)", self.sql).group(1)
+        self.assertEqual(set(re.findall(r"'([a-z0-9_]+)'", allowed)), set(DESCRIPTIONS))
+
+    def test_script_does_not_write_data(self):
+        code = re.sub(r"--[^\n]*", "", self.sql).replace("ON COMMIT DROP", "")
+        for keyword in ("UPDATE", "DELETE", "DROP", "TRUNCATE", "CREATE ROLE", "ALTER ROLE"):
+            self.assertNotRegex(code, rf"(?i)\b{keyword}\b")
+        self.assertEqual(set(re.findall(r"(?i)\bINSERT\s+INTO\s+(\w+)", code)), {"mcp_extra_hidden_columns"})
+        self.assertEqual(
+            re.findall(r"(?i)\bCREATE\s+\w+(?:\s+\w+)?", code), ["CREATE TEMP TABLE"]
+        )
+        self.assertEqual(set(re.findall(r"(?i)\bALTER\s+(\w+)", code)), {"DEFAULT"})

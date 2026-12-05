@@ -9,6 +9,9 @@ on:
     paths:
       - "backend_v2/**"
       - ".github/workflows/backend-tests.yml"
+      # Guarded by backend_v2/apps/common/test_postgres_mcp_role.py
+      - "tg-gateway/db.py"
+      - "scripts/postgres_mcp_*.sql"
   workflow_dispatch:
 
 jobs:
