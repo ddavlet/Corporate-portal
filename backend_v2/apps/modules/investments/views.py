@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import logging
 from decimal import Decimal, InvalidOperation
 
 from django.contrib.auth import get_user_model
@@ -61,6 +62,7 @@ from apps.modules.investments.project_investment_approval_services import (
     route_project_investment_approvals,
 )
 from apps.modules.telegram_approvals.models import TelegramMessage
+from apps.tenants.actor_access import ensure_active_tenant_actor
 from apps.modules.investments.serializers import (
     InvestmentApprovalConfigReadSerializer,
     InvestmentApprovalConfigSerializer,
@@ -112,6 +114,9 @@ from apps.modules.investments.services import (
     tashkent_today,
 )
 from apps.tenants.permissions import IsTenantAdminOrDirector, IsTenantModuleEnabled
+
+
+logger = logging.getLogger(__name__)
 
 
 class _InvestmentsTenantViewSet(PortalListViewSetMixin, viewsets.ModelViewSet):
@@ -1035,6 +1040,22 @@ class InvestmentApprovalWebhookView(APIView):
                 return "return", approval_id, InvestmentReturnApproval.DECISION_REJECTED
         raise ValidationError({"detail": "Unsupported decision value in callback payload."})
 
+    @staticmethod
+    def _ensure_card_actor(*, approval, from_id: int) -> None:
+        """Who pressed the card must be the stored approver, and that approver must still be active.
+
+        Runs before any write. `ensure_callback_identity` skips an empty stored user ID, so an
+        unbound row is refused here explicitly; the stored IDs themselves are never cleared.
+        """
+        if approval.approver_external_user_id is None or int(approval.approver_external_user_id) != from_id:
+            logger.warning(
+                "investment_approval_webhook user mismatch approval_id=%s callback_user_id=%s",
+                approval.id,
+                from_id,
+            )
+            raise ValidationError({"user_id": "User is not allowed for this approval."})
+        ensure_active_tenant_actor(user=approval.approver_user, tenant=approval.tenant)
+
     def post(self, request):
         serializer = InvestmentApprovalWebhookSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -1054,7 +1075,7 @@ class InvestmentApprovalWebhookView(APIView):
         message_id = event_data.get("message_id")
 
         if kind == "project":
-            approval = ProjectInvestmentApproval.objects.select_related("tenant").filter(id=parsed_approval_id).first()
+            approval = ProjectInvestmentApproval.objects.select_related("tenant", "approver_user").filter(id=parsed_approval_id).first()
             if not approval:
                 raise ValidationError({"approval_id": "Approval not found."})
             if approval.step_type == InvestmentProjectApprovalConfigStep.STEP_TYPE_NOTIFICATION:
@@ -1067,6 +1088,7 @@ class InvestmentApprovalWebhookView(APIView):
                 callback_external_user_id=from_id,
                 stored_external_user_id=approval.approver_external_user_id,
             )
+            self._ensure_card_actor(approval=approval, from_id=from_id)
 
             if message_id is not None and approval.telegram_message_id is None:
                 tg_message = TelegramMessage.objects.create(
@@ -1095,7 +1117,7 @@ class InvestmentApprovalWebhookView(APIView):
                 raise ValidationError({"detail": str(exc)}) from exc
             return Response({"detail": "Callback processed."}, status=status.HTTP_200_OK)
 
-        approval = InvestmentReturnApproval.objects.select_related("tenant").filter(id=parsed_approval_id).first()
+        approval = InvestmentReturnApproval.objects.select_related("tenant", "approver_user").filter(id=parsed_approval_id).first()
         if not approval:
             raise ValidationError({"approval_id": "Approval not found."})
         if approval.step_type == InvestmentApprovalConfigStep.STEP_TYPE_NOTIFICATION:
@@ -1108,6 +1130,7 @@ class InvestmentApprovalWebhookView(APIView):
             callback_external_user_id=from_id,
             stored_external_user_id=approval.approver_external_user_id,
         )
+        self._ensure_card_actor(approval=approval, from_id=from_id)
 
         if message_id is not None and approval.telegram_message_id is None:
             tg_message = TelegramMessage.objects.create(

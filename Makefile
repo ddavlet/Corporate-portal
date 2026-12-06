@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
 
 help:
 	@echo ""
@@ -47,6 +47,7 @@ help:
 	@echo "  make send-to-vacation TENANT=3 EMPLOYEE_USERNAME=s.davletyarov — dry-run: отправить согласующего в отпуск"
 	@echo "  make send-to-vacation TENANT=3 EMPLOYEE_USERNAME=s.davletyarov APPLY=1 — то же самое, но с записью изменений"
 	@echo "  make return-from-vacation TENANT=3 EMPLOYEE_USERNAME=s.davletyarov APPLY=1 — вернуть согласующего из отпуска"
+	@echo "  make deactivate-user EMPLOYEE_USERNAME=s.sultanov [APPLY=1] — отключить уволенного: is_active, членство в компаниях, Telegram; ничего не удаляет"
 	@echo "  make reassign-unmatched-bank-expenses FROM=lemonfit TO=lemonhavo [APPLY=1] — перенести расходы банка в тенант, где их заявка"
 	@echo "  make bank-expense-classes-report TENANT=1,lemonaqua [ALL_TENANTS=1] [DATE_FROM=..] — только чтение: классы расходов банка по счёту контрагента, комиссии в P&L"
 	@echo "  make backfill-bank-expense-requests TENANT=1,lemonaqua [DATE_FROM=.. DATE_TO=..] [APPLY=1] — заявки под расходы банка без заявки"
@@ -546,6 +547,14 @@ backfill-cbu-exchange-rate:
 
 # ── 7e. Отправить согласующего в отпуск / вернуть из отпуска ──────────────────
 EMPLOYEE_USERNAME ?=
+
+# ── Отключить уволенного сотрудника (ничего не удаляет) ──
+# make deactivate-user EMPLOYEE_USERNAME=s.sultanov [APPLY=1]
+deactivate-user:
+	@test -n "$(EMPLOYEE_USERNAME)" || (echo "Usage: make deactivate-user EMPLOYEE_USERNAME=<username> [APPLY=1]" && exit 1)
+	ssh $(SERVER) "cd $(REMOTE_DIR) && \
+		docker compose --env-file ./.env exec -T backend_v2 \
+		python manage.py deactivate_user --user=$(EMPLOYEE_USERNAME) $(if $(APPLY),--apply,)"
 
 send-to-vacation:
 	@if [ -z "$(TENANT)" ] || [ -z "$(EMPLOYEE_USERNAME)" ]; then \
