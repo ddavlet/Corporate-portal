@@ -20,6 +20,7 @@ from apps.modules.telegram_approvals.services import (
     ensure_callback_identity,
     save_telegram_event,
 )
+from apps.tenants.actor_access import ensure_active_tenant_actor, is_active_tenant_actor
 from apps.tenants.models import Tenant
 from apps.tenants.permissions import IsTenantAdmin
 
@@ -152,6 +153,13 @@ class TelegramApprovalWebhookView(APIView):
                 from_id, assignee_from_id, task_id,
             )
             return Response({"detail": "Not authorized."}, status=status.HTTP_403_FORBIDDEN)
+        # An assignee removed from the company (or switched off) keeps the old card in Telegram.
+        if not is_active_tenant_actor(user=task.assignee, tenant=task.tenant):
+            logger.warning(
+                "task_callback: inactive assignee user_id=%s task_id=%s",
+                task.assignee_id, task_id,
+            )
+            ensure_active_tenant_actor(user=task.assignee, tenant=task.tenant)
 
         new_status = Task.Status.IN_PROGRESS if action == "p" else Task.Status.DONE
         try:
@@ -197,13 +205,22 @@ class TelegramApprovalWebhookView(APIView):
             from_id = int(event_data["user_id"])
         except (TypeError, ValueError):
             from_id = None
-        responsible_tg_id = cfg.responsible_user.telegram_chat_id if cfg.responsible_user else None
-        if responsible_tg_id is not None and from_id != responsible_tg_id:
+        responsible = cfg.responsible_user
+        responsible_tg_id = responsible.telegram_chat_id if responsible else None
+        # Fail closed: without a responsible user bound to Telegram nobody may press the button
+        # (previously an empty telegram_chat_id let anyone through).
+        if responsible_tg_id is None or from_id != responsible_tg_id:
             logger.warning(
                 "invest_pay_callback: unauthorized user_id=%s expected=%s schedule_id=%s",
                 from_id, responsible_tg_id, schedule_id,
             )
             raise ValidationError({"detail": "Only the responsible user may confirm this payout."})
+        if not is_active_tenant_actor(user=responsible, tenant=schedule.tenant):
+            logger.warning(
+                "invest_pay_callback: responsible user_id=%s is inactive or not a member schedule_id=%s",
+                responsible.pk, schedule_id,
+            )
+            ensure_active_tenant_actor(user=responsible, tenant=schedule.tenant)
 
         with transaction.atomic():
             invest_return, was_created, note = create_return_for_schedule(
@@ -355,6 +372,16 @@ class TelegramApprovalWebhookView(APIView):
             raise
 
         tenant: Tenant = approval.request.tenant
+        # Сохранённые в строке Telegram-ID остаются после отключения пользователя: проверяем
+        # самого согласующего до любых записей (TelegramMessage и решения).
+        if not is_active_tenant_actor(user=approval.approver_user, tenant=tenant):
+            logger.warning(
+                "messaging_gateway_webhook inactive approver approval_id=%s approver_user_id=%s callback_user_id=%s",
+                approval_id,
+                approval.approver_user_id,
+                from_id,
+            )
+            ensure_active_tenant_actor(user=approval.approver_user, tenant=tenant)
 
         with transaction.atomic():
             if message_id is not None and approval.telegram_message_id is None:

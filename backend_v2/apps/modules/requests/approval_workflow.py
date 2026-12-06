@@ -10,6 +10,7 @@ from apps.modules.requests.models import Approval, Request, RequestApprovalStepC
 from apps.modules.requests.payment_step_guards import payment_step_suppression_reason
 from apps.modules.requests.payment_type_policies import check_request_mutation
 from apps.modules.requests.services import create_expense_for_request_payment
+from apps.tenants.actor_access import ensure_active_tenant_actor
 from apps.modules.requests.status_events import (
     dispatch_request_payed_event_handlers,
     dispatch_request_rejected_event_handlers,
@@ -273,6 +274,9 @@ def confirm_approval_by_id(
             if Approval.objects.filter(id=approval_id, request__tenant=tenant).exists():
                 raise PermissionDenied("Approver is not assigned to this approval.")
             raise NotFound("Approval not found.")
+        # Отключённый или исключённый из компании согласующий не решает, даже если его
+        # Telegram-ID ещё записаны в строке согласования (карточки остаются в чатах).
+        ensure_active_tenant_actor(user=approval.approver_user, tenant=tenant)
         if approval.decision != Approval.DECISION_PENDING:
             raise ApprovalDecisionAlreadyMade()
 
