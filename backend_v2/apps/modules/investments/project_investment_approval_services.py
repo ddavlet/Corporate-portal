@@ -8,6 +8,7 @@ from django.db.models import Min
 from django.utils import timezone
 from django.utils.formats import date_format
 
+from apps.tenants.actor_access import ensure_active_tenant_actor
 from apps.modules.investments.approval_events import notifies_approvals_changed, project_investment_ref
 from apps.modules.investments.approval_services import INVESTMENT_APPROVAL_CASCADE_REJECTION_COMMENT
 from apps.modules.investments.models import (
@@ -442,13 +443,17 @@ def confirm_project_investment_approval_by_id(
             raise ValueError("Approval not found.")
         if approval.step_type == InvestmentProjectApprovalConfigStep.STEP_TYPE_NOTIFICATION:
             raise ValueError("Этап notification подтверждается автоматически после отправки сообщения.")
+        # Отключённый или исключённый из компании согласующий не решает (403), даже если его
+        # Telegram-ID ещё записаны в строке согласования.
+        ensure_active_tenant_actor(user=approval.approver_user, tenant=tenant)
         if approval.decision != ProjectInvestmentApproval.DECISION_PENDING:
             raise InvestmentProjectApprovalDecisionAlreadyMade()
         if approver_recipient_id is not None and approval.approver_recipient_id not in (None, approver_recipient_id):
             raise ValueError("Chat is not allowed for this approval.")
-        if approver_external_user_id is not None and approval.approver_external_user_id not in (
-            None,
-            approver_external_user_id,
+        # Пустой сохранённый ID не совпадает ни с кем: раньше `not in (None, x)` пропускал любого.
+        if (
+            approver_external_user_id is not None
+            and approval.approver_external_user_id != approver_external_user_id
         ):
             raise ValueError("User is not allowed for this approval.")
 
