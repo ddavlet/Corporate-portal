@@ -144,7 +144,8 @@ describe('CompanyProvider', () => {
   it('switches the company: caches and saved feeds reset, start page opens (crit. 15)', async () => {
     renderProvider('/cash')
     expect(await screen.findByTestId('company')).toHaveTextContent('alpha|Альфа')
-    expect(childRequests).toHaveBeenLastCalledWith('alpha')
+    // The probe reports from useEffect, which can run a tick after the text is on screen (slow CI).
+    await waitFor(() => expect(childRequests).toHaveBeenLastCalledWith('alpha'))
 
     await userEvent.click(screen.getByRole('button', { name: 'В Бету' }))
 
@@ -153,7 +154,7 @@ describe('CompanyProvider', () => {
     expect(resetSpy).toHaveBeenCalledTimes(1)
     expect(sessionStorage.getItem('kolberg_v2_company')).toBe('beta')
     expect(localStorage.getItem('kolberg_v2_company_default')).toBe('beta')
-    expect(childRequests).toHaveBeenLastCalledWith('beta')
+    await waitFor(() => expect(childRequests).toHaveBeenLastCalledWith('beta'))
     // The old page saved its feed while unmounting; that save must not leak into the new company.
     expect(sessionStorage.getItem('list-session:/requests')).toBeNull()
   })

@@ -49,6 +49,15 @@ async function enabledSubmitButton() {
   return button
 }
 
+/**
+ * The modal keeps working after the create call (success toast, state update). A test that ends right after the
+ * call leaves that work queued, and in the file's last test React then runs after jsdom is torn down
+ * ("window is not defined" in CI). Wait for the toast so every submit settles inside its own test.
+ */
+async function waitForSubmitToFinish() {
+  await waitFor(() => expect(message.success).toHaveBeenCalled())
+}
+
 describe('InvestmentFromRequestsModal', () => {
   beforeEach(() => {
     getFundingPoolMock.mockReset()
@@ -76,6 +85,7 @@ describe('InvestmentFromRequestsModal', () => {
       approval_chain_ok: true,
     })
     createInvestmentsFromRequestsMock.mockResolvedValue({ investments: [{ id: 77 }] })
+    vi.spyOn(message, 'success').mockImplementation(() => undefined as never)
     renderModal()
 
     const button = (await screen.findByRole('button', { name: 'Создать вложение' })) as HTMLButtonElement
@@ -101,11 +111,13 @@ describe('InvestmentFromRequestsModal', () => {
     // Компаний внутри тенанта больше нет: ни поля в форме, ни ключа в запросе.
     expect(createInvestmentsFromRequestsMock.mock.calls[0][0]).not.toHaveProperty('company')
     expect(screen.queryByText('Компания')).toBeNull()
+    await waitForSubmitToFinish()
   })
 
   it('sends the comment only when the user edited it', async () => {
     getFundingPoolMock.mockResolvedValue(cashPool())
     createInvestmentsFromRequestsMock.mockResolvedValue({ investments: [{ id: 77 }] })
+    vi.spyOn(message, 'success').mockImplementation(() => undefined as never)
     renderModal()
 
     const button = await enabledSubmitButton()
@@ -115,6 +127,7 @@ describe('InvestmentFromRequestsModal', () => {
     fireEvent.click(button)
     await waitFor(() => expect(createInvestmentsFromRequestsMock).toHaveBeenCalledTimes(1))
     expect(createInvestmentsFromRequestsMock.mock.calls[0][0]).toMatchObject({ comment: 'Своё описание' })
+    await waitForSubmitToFinish()
   })
 
   it('keeps the button enabled with a spinner while sending and sends once', async () => {
@@ -185,6 +198,7 @@ describe('InvestmentFromRequestsModal', () => {
       funding_method: 'bank_transfer',
       request_ids: [20],
     })
+    await waitForSubmitToFinish()
   })
 
   it('drops the edited description on switching tabs back and forth and sends an empty comment', async () => {
@@ -218,5 +232,6 @@ describe('InvestmentFromRequestsModal', () => {
       request_ids: [10],
       comment: '',
     })
+    await waitForSubmitToFinish()
   })
 })
