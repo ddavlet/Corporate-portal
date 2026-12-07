@@ -94,6 +94,7 @@ class CardAutoRequestReviewApiTests(CardAutoRequestNotifyTestMixin, TestCase):
             currency="UZS",
             payment_type=Request.PAYMENT_TYPE_CARD,
             status=Request.STATUS_PAYED,
+            billing_date=self.request_obj.billing_date,
         )
 
         response = self.client.get(self._url(other.pk), **self._headers(self.recipient))
