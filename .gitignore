@@ -46,6 +46,8 @@ settings.local.json
 scripts/*
 !scripts/check_postgres_mcp_compose.sh
 !scripts/postgres_mcp_create_readonly_role.sql
+!scripts/postgres_mcp_grant_extra_db.sql
+!scripts/postgres_mcp_inspect_extra_db.sql
 backups/
 .claude/
 

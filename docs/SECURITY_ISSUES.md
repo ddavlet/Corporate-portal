@@ -124,6 +124,13 @@
 - **Суть:** ожидаемо для n8n; риск = слабый auth n8n или неавторизованные workflow webhooks + debug logging.
 - **Что сделать:** жёсткий auth n8n; auth на чувствительных webhook; убрать debug log в prod.
 
+## 21. Postgres MCP: один Basic Auth на три базы
+- **Приоритет:** P4 — принятый риск
+- **Где:** `docker-compose.yml` — роутеры `postgres-mcp`, `postgres-mcp-tg`, `postgres-mcp-invest` (общий `POSTGRES_MCP_HTPASSWD`, общая роль `POSTGRES_MCP_USER`)
+- **Суть:** без ipAllowList и rateLimit; утечка заголовка открывает на чтение портал, Telegram-логи (включая `payload`/`tg_response` с именами и телефонами пользователей — открыты по решению владельца 04.12.2026) и `short_term_invest`. Новые таблицы в дополнительных базах читаются сразу (default privileges).
+- **Смягчение:** `--access-mode=restricted`, роль только SELECT, скрытые колонки с проверкой в `scripts/postgres_mcp_grant_extra_db.sql`; см. `docs/POSTGRES_MCP.md`.
+- **Что сделать:** отдельные htpasswd-учётки на каждый сервис и/или ipAllowList + rateLimit middleware в Traefik.
+
 ---
 
 ## Уже в порядке (не в бэклоге фикса)
