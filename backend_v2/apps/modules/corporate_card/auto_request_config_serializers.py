@@ -3,6 +3,7 @@ from rest_framework import serializers
 from apps.modules.corporate_card.auto_request_config import (
     active_card_payment_purposes,
     current_card_auto_request_values,
+    notify_candidate_users,
     tenant_vendors,
 )
 
@@ -16,6 +17,7 @@ class CardExpenseAutoRequestConfigWriteSerializer(serializers.Serializer):
     company_payer = serializers.CharField(required=False, allow_blank=True, max_length=100)
     vendor_ref_id = serializers.IntegerField(required=False, allow_null=True)
     match_text = serializers.CharField(required=False, allow_blank=True, max_length=200)
+    notify_user_ids = serializers.ListField(child=serializers.IntegerField(), required=False, allow_empty=True)
 
     def validate(self, attrs):
         tenant = self.context["tenant"]
@@ -40,4 +42,11 @@ class CardExpenseAutoRequestConfigWriteSerializer(serializers.Serializer):
         vendor_ref_id = attrs.get("vendor_ref_id")
         if vendor_ref_id is not None and not tenant_vendors(tenant).filter(id=vendor_ref_id).exists():
             raise serializers.ValidationError({"vendor_ref_id": "Контрагент не найден."})
+
+        if "notify_user_ids" in attrs:
+            ids = set(attrs["notify_user_ids"] or [])
+            allowed = set(notify_candidate_users(tenant).filter(id__in=ids).values_list("id", flat=True))
+            if not ids.issubset(allowed):
+                raise serializers.ValidationError({"notify_user_ids": "Пользователь не состоит в компании."})
+            attrs["notify_user_ids"] = sorted(ids)
         return attrs

@@ -24,7 +24,7 @@ class CardExpenseAutoRequestConfigAdmin(admin.ModelAdmin):
     list_display = ("id", "tenant", "wallet", "is_enabled", "payment_purpose", "match_text", "updated_at")
     list_filter = ("tenant", "is_enabled")
     search_fields = ("id", "payment_purpose", "match_text")
-    raw_id_fields = ("tenant", "wallet", "vendor_ref", "updated_by")
+    raw_id_fields = ("tenant", "wallet", "vendor_ref", "updated_by", "notify_users")
 
 
 register_portal(CardExpense, "Корпоративная карта — расход", "Корпоративная карта — расходы", CardExpenseAdmin)

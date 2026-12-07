@@ -4,6 +4,7 @@ from django.contrib import admin
 from apps.modules.requests.models import (
     Approval,
     AutoRequestTemplate,
+    CardAutoRequestNotification,
     Request,
     RequestApprovalConfig,
     RequestApprovalPaymentTypeConfig,
@@ -92,6 +93,13 @@ class RequestCommentAdmin(admin.ModelAdmin):
     list_display = ("id", "request", "created_by", "created_at")
     search_fields = ("body", "created_by__username")
     raw_id_fields = ("request", "created_by")
+
+
+class CardAutoRequestNotificationAdmin(admin.ModelAdmin):
+    list_display = ("id", "request", "recipient", "status", "reviewed_by", "reviewed_at", "created_at")
+    list_filter = ("status",)
+    search_fields = ("request__id", "recipient__username", "error")
+    raw_id_fields = ("request", "recipient", "telegram_message", "reviewed_by")
 
 
 class RequestCategoryAdmin(admin.ModelAdmin):
@@ -275,3 +283,9 @@ register_portal(
 )
 register_portal(AutoRequestTemplate, "Автозаявка", "Автозаявки", AutoRequestTemplateAdmin)
 register_portal(UserApprovalVacation, "Отпуск согласующего", "Отпуска согласующих", UserApprovalVacationAdmin)
+register_portal(
+    CardAutoRequestNotification,
+    "Уведомление об автозаявке по карте",
+    "Уведомления об автозаявках по картам",
+    CardAutoRequestNotificationAdmin,
+)

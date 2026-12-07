@@ -7,7 +7,10 @@ export type CardAutoRequestConfigDto = {
   company_payer?: string
   vendor_ref_id?: number | null
   match_text?: string
+  notify_user_ids?: number[]
 }
+
+export type CardAutoRequestNotifyUser = { id: number; name: string; has_telegram: boolean }
 
 export type CardAutoRequestConfigResponse = {
   wallet_id: number
@@ -19,11 +22,13 @@ export type CardAutoRequestConfigResponse = {
   company_payer: string
   vendor_ref_id: number | null
   match_text: string
+  notify_user_ids: number[]
   updated_at: string | null
   options: {
     payment_purposes: Array<{ name: string; category: string }>
     vendors: Array<{ id: number; name: string }>
     default_company_payer: string
+    users: CardAutoRequestNotifyUser[]
   }
 }
 
@@ -59,6 +64,69 @@ export async function saveCardAutoRequestConfig(
   return readConfig(
     await apiFetch(url(walletId), {
       method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(dto),
+    }),
+  )
+}
+
+export type CardAutoReviewComment = {
+  id: number
+  body: string
+  created_at: string
+  created_by_full_name: string
+}
+
+export type CardAutoReviewResponse = {
+  request: {
+    id: number
+    amount: string
+    currency: string
+    status: string
+    expense_id: number | null
+    expense_date: string | null
+    card_label: string
+    vendor_ref_id: number | null
+    vendor: string
+    payment_purpose: string
+    category: string
+    description: string
+  }
+  options: {
+    vendors: Array<{ id: number; name: string }>
+    payment_purposes: Array<{ name: string; category: string }>
+  }
+  reviewed_by_name: string
+  reviewed_at: string | null
+  comments: CardAutoReviewComment[]
+}
+
+export type CardAutoReviewDto = {
+  vendor_ref_id?: number | null
+  payment_purpose?: string
+  comment?: string
+  confirm?: boolean
+}
+
+const reviewUrl = (requestId: number) => `/api/requests/${requestId}/card-auto-review/`
+
+async function readReview(res: Response): Promise<CardAutoReviewResponse> {
+  if (res.status === 403) throw new Error('Нет доступа к этой автозаявке')
+  if (res.status === 404) throw new Error('Автозаявка не найдена')
+  if (!res.ok) throw new Error(await parseErrorBody(res))
+  const json = (await res.json().catch(() => null)) as CardAutoReviewResponse | null
+  if (!json) throw new Error('Пустой ответ от сервера')
+  return json
+}
+
+export async function getCardAutoReview(requestId: number): Promise<CardAutoReviewResponse> {
+  return readReview(await apiFetch(reviewUrl(requestId)))
+}
+
+export async function submitCardAutoReview(requestId: number, dto: CardAutoReviewDto): Promise<CardAutoReviewResponse> {
+  return readReview(
+    await apiFetch(reviewUrl(requestId), {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(dto),
     }),
