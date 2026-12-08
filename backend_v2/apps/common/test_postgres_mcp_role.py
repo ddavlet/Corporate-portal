@@ -186,6 +186,19 @@ class PostgresMcpExtraDbsTests(SimpleTestCase):
         self.assertIn("pg_rewrite", check)  # views over hidden columns
         self.assertIn("RAISE EXCEPTION", check)
 
+    def test_settings_read_after_connect_are_set_after_connect(self):
+        # \connect starts a new session, so SET before it is lost; the check DO block after
+        # \connect failed in prod with "unrecognized configuration parameter mcp_extra.profile".
+        after_connect = self.sql.split("\\connect :app_db", 1)[1]
+        for name in set(re.findall(r"current_setting\('(mcp_extra\.[a-z_]+)'\)", after_connect)):
+            setter = f"SET {name} = "
+            self.assertIn(setter, after_connect, f"{name} is read after \\connect but not set there")
+            self.assertLess(
+                after_connect.index(setter),
+                after_connect.index(f"current_setting('{name}')"),
+                f"{name} is read before it is set after \\connect",
+            )
+
     @skipUnless(BACKEND_WORKFLOW.exists(), ".github/ is not available")
     def test_backend_ci_runs_on_guarded_files(self):
         workflow = BACKEND_WORKFLOW.read_text()
