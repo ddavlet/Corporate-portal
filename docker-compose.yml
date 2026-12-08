@@ -586,14 +586,20 @@ services:
       - /opt/backups/postgres:/backups
     command: >
       bash -c "
+      set -o pipefail ;
       while true; do
         now_hm=$$(date +%H:%M) ;
         today=$$(date +%F) ;
         last_backup=$$(cat /tmp/last_db_backup_date 2>/dev/null || true) ;
         if [ \"$$now_hm\" = \"01:00\" ] && [ \"$$today\" != \"$$last_backup\" ]; then
           ts=$$(date +%F-%H%M) ;
-          pg_dumpall -h db -U \"$POSTGRES_USER\" | gzip > /backups/postgres-all-$$ts.sql.gz ;
-          find /backups -type f -name 'postgres-all-*.sql.gz' -mtime +10 -delete ;
+          tmp=/backups/.postgres-all-$$ts.sql.gz.part ;
+          if pg_dumpall -h db -U \"$POSTGRES_USER\" | gzip > \"$$tmp\"; then
+            mv \"$$tmp\" /backups/postgres-all-$$ts.sql.gz ;
+            ls -1t /backups/postgres-all-*.sql.gz | tail -n +4 | xargs -r rm -f -- ;
+          else
+            echo \"db_backup: pg_dumpall failed, older dumps kept\" >&2 ; rm -f \"$$tmp\" ;
+          fi ;
           echo \"$$today\" > /tmp/last_db_backup_date ;
         fi ;
         sleep 30 ;
@@ -612,7 +618,8 @@ services:
     image: rclone/rclone:latest
     container_name: gdrive_backup_sync
     restart: always
-    # Локально db_backup держит ~10 дней; в Drive — только последние GDRIVE_RETENTION_DAYS дней
+    # Локально db_backup держит 3 последних дампа (по количеству, с 2026-12-08 — диск kolberg 40 ГБ;
+    # старые удаляются только после удачного дампа); в Drive — только последние GDRIVE_RETENTION_DAYS дней
     # (upload по mtime + purge по min-age на remote). ~2.2–2.6 ГБ на дамп PG.
     # RCLONE_DRIVE_USE_TRASH=false: rclone delete удаляет из Drive сразу, а не в корзину —
     # иначе старые дампы копятся в корзине и забивают квоту (storageQuotaExceeded, окт. 2026).
