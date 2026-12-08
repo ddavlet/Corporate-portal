@@ -25,12 +25,13 @@ Accepted risk: one Basic Auth secret and one role open all three databases, with
 An entry in `mcpServers` (`~/.claude.json`, Cursor, Claude Desktop) has **no `description` field**: a client only knows the server name, its type, URL and headers. So the description is kept in three places:
 
 1. The server name (`kolberg-tg-gateway-postgres`, …) — the agent sees it in the tool names.
-2. The database itself: `COMMENT ON DATABASE` is set by `make create-postgres-mcp-role` (`scripts/postgres_mcp_grant_extra_db.sql`, texts as in the table above). The agent reads it with a read-only query:
+2. The database itself: `COMMENT ON DATABASE` is set by `make create-postgres-mcp-role` (`scripts/postgres_mcp_grant_extra_db.sql`, texts as in the table above). The agent reads it with a read-only query (restricted mode rejects `shobj_description()`, so read the catalog directly):
 
    ```sql
-   SELECT datname, shobj_description(oid, 'pg_database') AS description
-   FROM pg_database
-   WHERE datname = current_database();
+   SELECT d.datname, s.description
+   FROM pg_database d
+   JOIN pg_shdescription s ON s.objoid = d.oid AND s.classoid = 'pg_database'::regclass
+   WHERE d.datname = current_database();
    ```
 
 3. This document (and two lines in the local `CLAUDE.md`).

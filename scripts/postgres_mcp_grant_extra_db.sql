@@ -20,6 +20,10 @@ SELECT format('GRANT CONNECT ON DATABASE %I TO %I', :'app_db', :'mcp_user')\gexe
 
 \connect :app_db
 
+-- \connect opens a new session: custom settings from before it are gone, set them again here.
+SET mcp_extra.profile = :'profile';
+SET mcp_extra.mcp_user = :'mcp_user';
+
 -- One transaction: re-running the script never leaves hidden columns readable between GRANT and REVOKE.
 BEGIN;
 
@@ -73,7 +77,7 @@ WHERE c.table_schema = 'public'
   )
 GROUP BY c.table_name\gexec
 
--- Description visible to the agent: shobj_description(oid, 'pg_database').
+-- Description visible to the agent: pg_shdescription joined to pg_database (restricted mode rejects shobj_description()).
 SELECT format('COMMENT ON DATABASE %I IS %L', :'app_db', d.descr)
 FROM (VALUES
     ('tg_gateway', 'Все сообщения и действия Telegram, которые относятся к финансовому порталу Corporate portal'),
@@ -84,7 +88,6 @@ WHERE d.profile = :'profile'\gexec
 -- Verify the result, not the statements: a hidden column stays readable through a PUBLIC grant
 -- (REVOKE from the mcp user does not remove it) or through a view over it (a view runs with its
 -- owner's rights and is covered by GRANT ... ON ALL TABLES). Any such path aborts the transaction.
-SET mcp_extra.mcp_user = :'mcp_user';
 DO $$
 DECLARE
     h record;
