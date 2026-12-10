@@ -82,6 +82,18 @@ export function confirmedInvestorUsdTotal<
     .reduce((acc, r) => acc + asNumber(r.sum_usd ?? 0), 0)
 }
 
+/** Тип выплаты «тело инвестиций» (InvestReturn.ReturnType.PRINCIPAL). */
+export const PRINCIPAL_RETURN_TYPE = 'тело_инвестиций'
+
+/** Подтверждённые выплаты тела инвестиций в USD (по эквиваленту sum_usd). */
+export function confirmedPrincipalUsdTotal<
+  T extends { confirmed: boolean; type: string; sum_usd?: string | number | null },
+>(rows: T[]): number {
+  return rows
+    .filter((r) => r.confirmed && r.type === PRINCIPAL_RETURN_TYPE)
+    .reduce((acc, r) => acc + asNumber(r.sum_usd ?? 0), 0)
+}
+
 export const CURRENCY_OPTIONS = [
   { value: 'USD', label: 'USD' },
   { value: 'EUR', label: 'EUR' },
