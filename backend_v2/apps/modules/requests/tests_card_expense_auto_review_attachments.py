@@ -125,11 +125,19 @@ class CardAutoRequestAttachmentApiTests(CardAutoRequestNotifyTestMixin, TestCase
         self.assertEqual(RequestAttachment.objects.filter(request=self.request_obj).count(), MAX_ATTACHMENTS_PER_REQUEST)
 
     def test_closed_request_refuses_files(self):
-        Request.objects.filter(pk=self.request_obj.pk).update(status=Request.STATUS_DELETED)
+        Request.objects.filter(pk=self.request_obj.pk).update(status=Request.STATUS_REJECTED)
 
         response = self._upload()
 
         self.assertEqual(response.status_code, 400)
+        self.assertFalse(RequestAttachment.objects.exists())
+
+    def test_deleted_request_is_not_found(self):
+        Request.objects.filter(pk=self.request_obj.pk).update(status=Request.STATUS_DELETED)
+
+        response = self._upload()
+
+        self.assertEqual(response.status_code, 404)
         self.assertFalse(RequestAttachment.objects.exists())
 
     def test_owner_deletes_own_file(self):
