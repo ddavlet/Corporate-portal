@@ -196,3 +196,107 @@ class InvestmentApprovalResendTests(APITestCase):
             f"/api/investments/return-approvals/?invest_return={invest_return.id}", HTTP_HOST=self.host
         ).data
         self.assertEqual(rows[0]["resend_count"], 1)
+
+    def _invest_return_with_unsent_card(self):
+        invest_return = InvestReturn.objects.create(
+            tenant=self.tenant,
+            date=date(2026, 4, 15),
+            billing_date=date(2026, 4, 1),
+            sum=Decimal("1200.00"),
+            currency="USD",
+            type=InvestReturn.ReturnType.choices[0][0],
+            recipient=InvestReturn.Recipient.choices[0][0],
+            created_by=self.admin,
+        )
+        # First send failed (Telegram "chat not found"): the approval has no card at all.
+        unsent = InvestmentReturnApproval.objects.create(
+            tenant=self.tenant,
+            invest_return=invest_return,
+            step=1,
+            step_type=InvestmentApprovalConfigStep.STEP_TYPE_SERIAL,
+            approver_user=self.approver,
+            approver_recipient_id="455001",
+            approver_external_user_id=477001,
+        )
+        later = InvestmentReturnApproval.objects.create(
+            tenant=self.tenant,
+            invest_return=invest_return,
+            step=2,
+            step_type=InvestmentApprovalConfigStep.STEP_TYPE_SERIAL,
+            approver_user=self.approver,
+            approver_recipient_id="455001",
+            approver_external_user_id=477001,
+        )
+        return invest_return, unsent, later
+
+    @patch("apps.modules.telegram_approvals.services.requests.post")
+    def test_invest_return_unsent_card_is_sent_by_resend_button(self, mocked_post):
+        mocked_post.return_value = _gateway_response(7777)
+        invest_return, unsent, _later = self._invest_return_with_unsent_card()
+
+        rows = self.client.get(
+            f"/api/investments/return-approvals/?invest_return={invest_return.id}", HTTP_HOST=self.host
+        ).data
+        self.assertTrue(rows[0]["can_resend"])
+
+        res = self.client.post(
+            f"/api/investments/approvals/{unsent.id}/resend/", {}, format="json", HTTP_HOST=self.host
+        )
+
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(mocked_post.call_count, 1)
+        send_payload = mocked_post.call_args_list[0].kwargs.get("json", {})
+        self.assertTrue(send_payload.get("buttons"))
+        unsent.refresh_from_db()
+        self.assertEqual(unsent.decision, InvestmentReturnApproval.DECISION_PENDING)
+        self.assertEqual(unsent.telegram_message.message_id, 7777)
+        self.assertEqual(unsent.telegram_message.resend_count, 0)
+
+    @patch("apps.modules.telegram_approvals.services.requests.post")
+    def test_invest_return_unsent_card_of_future_step_is_not_sent(self, mocked_post):
+        invest_return, _unsent, later = self._invest_return_with_unsent_card()
+
+        rows = self.client.get(
+            f"/api/investments/return-approvals/?invest_return={invest_return.id}", HTTP_HOST=self.host
+        ).data
+        by_id = {row["id"]: row for row in rows}
+        self.assertFalse(by_id[later.id]["can_resend"])
+
+        res = self.client.post(
+            f"/api/investments/approvals/{later.id}/resend/", {}, format="json", HTTP_HOST=self.host
+        )
+
+        self.assertEqual(res.status_code, 400, res.content)
+        mocked_post.assert_not_called()
+        later.refresh_from_db()
+        self.assertIsNone(later.telegram_message_id)
+
+    @patch("apps.modules.telegram_approvals.services.requests.post")
+    def test_invest_return_unsent_card_gateway_failure_keeps_button(self, mocked_post):
+        mocked_post.return_value = _gateway_response(None)
+        invest_return, unsent, _later = self._invest_return_with_unsent_card()
+
+        res = self.client.post(
+            f"/api/investments/approvals/{unsent.id}/resend/", {}, format="json", HTTP_HOST=self.host
+        )
+
+        self.assertEqual(res.status_code, 400, res.content)
+        unsent.refresh_from_db()
+        self.assertIsNone(unsent.telegram_message_id)
+        rows = self.client.get(
+            f"/api/investments/return-approvals/?invest_return={invest_return.id}", HTTP_HOST=self.host
+        ).data
+        self.assertTrue(rows[0]["can_resend"])
+
+    @patch("apps.modules.telegram_approvals.services.requests.post")
+    def test_project_investment_unsent_card_is_sent_by_resend_button(self, mocked_post):
+        mocked_post.return_value = _gateway_response(6666)
+        self.project_approval.telegram_message = None
+        self.project_approval.save(update_fields=["telegram_message"])
+
+        res = self._resend_project()
+
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(mocked_post.call_count, 1)
+        self.project_approval.refresh_from_db()
+        self.assertEqual(self.project_approval.telegram_message.message_id, 6666)
