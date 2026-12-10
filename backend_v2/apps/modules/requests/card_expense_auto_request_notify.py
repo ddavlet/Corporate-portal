@@ -1,7 +1,7 @@
 """Telegram messages about auto-created «Платежная карта» requests (see card_expense_auto_requests).
 
 Each user chosen in the card's CardExpenseAutoRequestConfig.notify_users gets a personal message with
-a Mini App button to check the request (fix vendor / payment purpose, comment, confirm). Only the
+a Mini App button to check the request (fix payment purpose, comment, confirm). Only the
 import hook notifies; the backfill command does not.
 
 Never raises into the import: DB work in its own savepoint, delivery after commit, every failure is
@@ -19,7 +19,7 @@ from django.utils import timezone
 from apps.modules.corporate_card.auto_request_config import user_display_name, wallet_label
 from apps.modules.corporate_card.models import CardExpense, CardExpenseAutoRequestConfig
 from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
-from apps.modules.requests.models import CardAutoRequestNotification, Request
+from apps.modules.requests.models import CardAutoRequestNotification, Request, RequestAttachment
 from apps.modules.telegram_approvals.miniapp_links import PORTAL_APP_SHORT_NAME, direct_link
 from apps.modules.telegram_approvals.services import TelegramDispatcher
 from apps.tenants.models import TenantMembership
@@ -76,7 +76,7 @@ def _truncate(text: str, limit: int) -> str:
 
 def review_line(*, reviewed_by=None, reviewed_at=None) -> str:
     if reviewed_by is None:
-        return "Проверьте поставщика и назначение платежа."
+        return "Проверьте назначение платежа."
     when = f"{timezone.localtime(reviewed_at):%d.%m.%Y %H:%M}" if reviewed_at else ""
     return f"✅ Проверено: {escape(user_display_name(reviewed_by))}{', ' + when if when else ''}"
 
@@ -97,7 +97,8 @@ def build_card_auto_request_text(request_obj, *, reviewed_by=None, reviewed_at=N
         f"• Поставщик: {escape(_vendor_name(request_obj))}\n\n"
         f"<b>📌 Назначение</b>\n"
         f"• Назначение платежа: {escape(request_obj.payment_purpose or '—')}\n"
-        f"• Описание: {escape(description)}\n\n"
+        f"• Описание: {escape(description)}\n"
+        f"• Вложения: {RequestAttachment.objects.filter(request=request_obj).count()}\n\n"
         f"<b>⏱ Статус</b>\n"
         f"• Оплачено, создано автоматически\n\n"
         f"{review_line(reviewed_by=reviewed_by, reviewed_at=reviewed_at)}"

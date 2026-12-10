@@ -77,6 +77,22 @@ export type CardAutoReviewComment = {
   created_by_full_name: string
 }
 
+export type CardAutoReviewAttachment = {
+  id: number
+  file_name: string
+  size_bytes: number
+  file_path: string
+  created_at: string
+  created_by_full_name: string
+  can_delete: boolean
+}
+
+export type CardAutoReviewAttachmentLimits = {
+  max_files: number
+  max_size_bytes: number
+  extensions: string[]
+}
+
 export type CardAutoReviewResponse = {
   request: {
     id: number
@@ -86,23 +102,22 @@ export type CardAutoReviewResponse = {
     expense_id: number | null
     expense_date: string | null
     card_label: string
-    vendor_ref_id: number | null
     vendor: string
     payment_purpose: string
     category: string
     description: string
   }
   options: {
-    vendors: Array<{ id: number; name: string }>
     payment_purposes: Array<{ name: string; category: string }>
+    attachment_limits: CardAutoReviewAttachmentLimits
   }
+  attachments: CardAutoReviewAttachment[]
   reviewed_by_name: string
   reviewed_at: string | null
   comments: CardAutoReviewComment[]
 }
 
 export type CardAutoReviewDto = {
-  vendor_ref_id?: number | null
   payment_purpose?: string
   comment?: string
   confirm?: boolean
@@ -131,4 +146,17 @@ export async function submitCardAutoReview(requestId: number, dto: CardAutoRevie
       body: JSON.stringify(dto),
     }),
   )
+}
+
+export async function uploadCardAutoReviewAttachment(requestId: number, file: File): Promise<CardAutoReviewResponse> {
+  const body = new FormData()
+  body.append('file', file)
+  return readReview(await apiFetch(`${reviewUrl(requestId)}attachments/`, { method: 'POST', body }))
+}
+
+export async function deleteCardAutoReviewAttachment(
+  requestId: number,
+  attachmentId: number,
+): Promise<CardAutoReviewResponse> {
+  return readReview(await apiFetch(`${reviewUrl(requestId)}attachments/${attachmentId}/`, { method: 'DELETE' }))
 }

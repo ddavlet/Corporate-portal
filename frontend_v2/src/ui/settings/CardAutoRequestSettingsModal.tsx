@@ -164,7 +164,7 @@ export function CardAutoRequestSettingsModal({ walletId, onClose }: Props) {
         <Form.Item
           name="notify_user_ids"
           label="Кого уведомлять в Telegram"
-          extra="Получат сообщение о каждой автозаявке и смогут изменить поставщика и назначение. Пусто — никого."
+          extra="Получат сообщение о каждой автозаявке и смогут изменить назначение платежа, приложить файлы и добавить комментарий. Пусто — никого."
         >
           <Select
             mode="multiple"

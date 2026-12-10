@@ -7,9 +7,10 @@ import {
   type CardAutoReviewDto,
   type CardAutoReviewResponse,
 } from '../../lib/cardAutoRequestApi'
+import { CardAutoReviewAttachmentsWidget } from './CardAutoReviewAttachmentsWidget'
 
 const COMMENT_MAX_LENGTH = 4000
-const NOTHING_TO_SAVE = 'Измените поставщика или назначение, либо добавьте комментарий'
+const NOTHING_TO_SAVE = 'Измените назначение платежа или добавьте комментарий'
 
 const dateTimeFormatter = new Intl.DateTimeFormat('ru-RU', {
   day: '2-digit',
@@ -38,7 +39,7 @@ function formatAmount(value: string, currency: string): string {
   return `${text} ${currency}`
 }
 
-/** Mini App screen for an auto-created card request: fix vendor / payment purpose, comment, confirm. */
+/** Mini App screen for an auto-created card request: fix payment purpose, attach files, comment, confirm. */
 export function TgCardAutoRequestReviewPage() {
   const [searchParams] = useSearchParams()
   const requestId = Number(searchParams.get('request_id') || 0)
@@ -47,7 +48,6 @@ export function TgCardAutoRequestReviewPage() {
   const [data, setData] = useState<CardAutoReviewResponse | null>(null)
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [vendorId, setVendorId] = useState<number | null>(null)
   const [purpose, setPurpose] = useState('')
   const [comment, setComment] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -55,7 +55,6 @@ export function TgCardAutoRequestReviewPage() {
 
   const apply = useCallback((next: CardAutoReviewResponse) => {
     setData(next)
-    setVendorId(next.request.vendor_ref_id)
     setPurpose(next.request.payment_purpose)
   }, [])
 
@@ -86,7 +85,6 @@ export function TgCardAutoRequestReviewPage() {
     if (kind === 'confirm') {
       dto.confirm = true
     } else {
-      if (vendorId !== data.request.vendor_ref_id) dto.vendor_ref_id = vendorId
       if (purpose && purpose !== data.request.payment_purpose) dto.payment_purpose = purpose
     }
     const trimmed = comment.trim()
@@ -146,6 +144,9 @@ export function TgCardAutoRequestReviewPage() {
           {formatAmount(r.amount, r.currency)} · {formatDate(r.expense_date)}
           {r.card_label ? ` · ${r.card_label}` : ''}
         </Typography.Paragraph>
+        <Typography.Paragraph type="secondary" style={{ margin: '2px 0 0' }}>
+          Поставщик: {r.vendor || 'не указан'}
+        </Typography.Paragraph>
         {r.description ? (
           <Typography.Paragraph type="secondary" ellipsis={{ rows: 2, expandable: true }} style={{ margin: '4px 0 0' }}>
             {r.description}
@@ -163,21 +164,6 @@ export function TgCardAutoRequestReviewPage() {
 
       <Card className="tg-create-card" bordered style={{ marginTop: 12 }}>
         {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
-        <Typography.Text strong>Поставщик</Typography.Text>
-        <Select
-          aria-label="Поставщик"
-          style={{ width: '100%', margin: '6px 0 12px' }}
-          allowClear
-          showSearch
-          optionFilterProp="label"
-          placeholder="Не указан"
-          value={vendorId ?? undefined}
-          onChange={(v) => {
-            setVendorId(v ?? null)
-            setError(null)
-          }}
-          options={data.options.vendors.map((v) => ({ value: v.id, label: v.name }))}
-        />
         <Typography.Text strong>Назначение платежа</Typography.Text>
         <Select
           aria-label="Назначение платежа"
@@ -190,6 +176,14 @@ export function TgCardAutoRequestReviewPage() {
           }}
           options={data.options.payment_purposes.map((p) => ({ value: p.name, label: p.name }))}
         />
+        <div style={{ marginBottom: 12 }}>
+          <CardAutoReviewAttachmentsWidget
+            requestId={r.id}
+            attachments={data.attachments}
+            limits={data.options.attachment_limits}
+            onChange={(next) => setData(next)}
+          />
+        </div>
         <Typography.Text strong>Комментарий</Typography.Text>
         <Input.TextArea
           style={{ marginTop: 6 }}

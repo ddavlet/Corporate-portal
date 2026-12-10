@@ -157,7 +157,8 @@ class CardAutoRequestNotifyTests(CardAutoRequestNotifyTestMixin, TestCase):
         self.assertIn("Поставщик: не указан", text)
         self.assertIn("Назначение платежа: Реклама", text)
         self.assertIn("Дата расхода: 10.11.2026", text)
-        self.assertIn("Проверьте поставщика и назначение платежа.", text)
+        self.assertIn("Вложения: 0", text)
+        self.assertIn("Проверьте назначение платежа.", text)
 
         reviewer = self._member("alisher")
         reviewed = build_card_auto_request_text(request_obj, reviewed_by=reviewer, reviewed_at=timezone.now())

@@ -17,8 +17,7 @@ from apps.modules.requests.models import (
 from apps.modules.requests.tests_card_expense_auto_request_notify import CardAutoRequestNotifyTestMixin
 from apps.modules.requests.tests_card_expense_auto_requests import PURPOSE
 from apps.modules.telegram_approvals.services import TelegramDispatcher
-from apps.modules.vendors.models import Vendor
-from apps.tenants.models import Tenant, TenantModuleConfig, TenantUserRole
+from apps.tenants.models import TenantModuleConfig, TenantUserRole
 
 
 @override_settings(BASE_DOMAIN="example.com", ALLOWED_HOSTS=["*"])
@@ -63,10 +62,10 @@ class CardAutoRequestReviewApiTests(CardAutoRequestNotifyTestMixin, TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         data = response.json()
         self.assertEqual(data["request"]["id"], self.request_obj.pk)
-        self.assertIsNone(data["request"]["vendor_ref_id"])
+        self.assertEqual(data["request"]["vendor"], "")
+        self.assertNotIn("vendors", data["options"])
         self.assertEqual(data["request"]["payment_purpose"], PURPOSE)
         self.assertEqual({p["name"] for p in data["options"]["payment_purposes"]}, {PURPOSE, "Продукты"})
-        self.assertIn({"id": self.vendor.pk, "name": "Meta Ads"}, data["options"]["vendors"])
         self.assertEqual(data["reviewed_by_name"], "")
         self.assertEqual(len(data["comments"]), 1)  # the system comment
 
@@ -101,27 +100,23 @@ class CardAutoRequestReviewApiTests(CardAutoRequestNotifyTestMixin, TestCase):
 
         self.assertEqual(response.status_code, 404)
 
-    def test_post_changes_vendor_and_purpose_comments_and_marks_reviewed(self):
-        response = self._post(
-            {"vendor_ref_id": self.vendor.pk, "payment_purpose": "Продукты", "comment": "Закупка для кухни"}
-        )
+    def test_post_changes_purpose_comments_and_marks_reviewed(self):
+        response = self._post({"payment_purpose": "Продукты", "comment": "Закупка для кухни"})
 
         self.assertEqual(response.status_code, 200, response.content)
         self.request_obj.refresh_from_db()
-        self.assertEqual(self.request_obj.vendor_ref_id, self.vendor.pk)
-        self.assertEqual(self.request_obj.vendor, "Meta Ads")
         self.assertEqual(self.request_obj.payment_purpose, "Продукты")
         self.assertEqual(self.request_obj.category, "Питание")
         self.assertEqual(self.request_obj.status, Request.STATUS_PAYED)
         bodies = list(RequestComment.objects.filter(request=self.request_obj).values_list("body", flat=True))
-        self.assertIn(f"Изменено: поставщик: не указан → Meta Ads; назначение: {PURPOSE} → Продукты", bodies)
+        self.assertIn(f"Изменено: назначение: {PURPOSE} → Продукты", bodies)
         self.assertIn("Закупка для кухни", bodies)
         notification = CardAutoRequestNotification.objects.get(request=self.request_obj)
         self.assertEqual(notification.reviewed_by_id, self.recipient.pk)
         self.assertIsNotNone(notification.reviewed_at)
         self.assertEqual(response.json()["reviewed_by_name"], "Alisher")
         self.edit.assert_called_once()
-        self.assertIn("Поставщик: Meta Ads", self.edit.call_args.kwargs["text"])
+        self.assertIn("Назначение платежа: Продукты", self.edit.call_args.kwargs["text"])
 
     def test_confirm_only_marks_reviewed_without_changes(self):
         response = self._post({"confirm": True})
@@ -151,26 +146,12 @@ class CardAutoRequestReviewApiTests(CardAutoRequestNotifyTestMixin, TestCase):
         self.request_obj.refresh_from_db()
         self.assertEqual(self.request_obj.payment_purpose, PURPOSE)
 
-    def test_vendor_of_another_tenant_is_rejected(self):
-        other_tenant = Tenant.objects.create(name="Other", subdomain="othercard", is_active=True)
-        foreign = Vendor.objects.create(
-            tenant=other_tenant, kind=Vendor.KIND_TRANSFER, name="Foreign", inn="987654321", created_by=self.system
-        )
-
-        response = self._post({"vendor_ref_id": foreign.pk})
-
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("vendor_ref_id", response.json())
-
-    def test_clearing_vendor_is_allowed(self):
-        self._post({"vendor_ref_id": self.vendor.pk})
-
-        response = self._post({"vendor_ref_id": None})
+    def test_vendor_is_not_changed_from_telegram(self):
+        response = self._post({"vendor_ref_id": self.vendor.pk, "confirm": True})
 
         self.assertEqual(response.status_code, 200, response.content)
         self.request_obj.refresh_from_db()
         self.assertIsNone(self.request_obj.vendor_ref_id)
-        self.assertEqual(self.request_obj.vendor, "")
 
     def test_module_disabled_is_forbidden(self):
         TenantModuleConfig.objects.filter(tenant=self.tenant, module_key="corporate_card").update(is_enabled=False)
