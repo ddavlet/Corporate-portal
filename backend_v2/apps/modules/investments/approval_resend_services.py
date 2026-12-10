@@ -48,6 +48,7 @@ class _CardFlow:
     build_text: Callable
     build_text_kwarg: str
     build_buttons: Callable
+    dispatch_first: Callable
 
 
 _PROJECT_FLOW = _CardFlow(
@@ -59,6 +60,7 @@ _PROJECT_FLOW = _CardFlow(
     build_text=project_services.build_project_investment_approval_telegram_message,
     build_text_kwarg="project_investment",
     build_buttons=project_services._build_buttons,
+    dispatch_first=project_services._dispatch_approval_message,
 )
 
 _RETURN_FLOW = _CardFlow(
@@ -70,18 +72,33 @@ _RETURN_FLOW = _CardFlow(
     build_text=return_services.build_investment_return_approval_telegram_message,
     build_text_kwarg="invest_return",
     build_buttons=return_services._build_buttons,
+    dispatch_first=return_services._dispatch_approval_message,
 )
+
+_FLOWS_BY_MODEL = {flow.model: flow for flow in (_PROJECT_FLOW, _RETURN_FLOW)}
+
+
+def _unsent_card_is_due(*, flow: _CardFlow, approval) -> bool:
+    """The first send failed (e.g. Telegram "chat not found") and this approval's step is now current."""
+    if approval.approver_recipient_id is None:
+        return False
+    blocked, current_step = flow.flow_flags(**{flow.flow_flags_kwarg: getattr(approval, flow.parent_attr)})
+    return not blocked and current_step == approval.step
 
 
 def approval_can_resend(approval) -> bool:
-    """Same rule as requests: pending, card already sent, resend limit not reached."""
+    """Same rule as requests: pending, resend limit not reached.
+
+    A card whose first send failed can be sent from the same button once its step is current.
+    """
     if approval.decision != approval.DECISION_PENDING:
         return False
     if approval.step_type in _NOTIFICATION_STEP_TYPES:
         return False
     tm = approval.telegram_message if approval.telegram_message_id else None
     if tm is None:
-        return False
+        flow = _FLOWS_BY_MODEL.get(type(approval))
+        return flow is not None and _unsent_card_is_due(flow=flow, approval=approval)
     return tm.resend_count < RESEND_MAX
 
 
@@ -112,7 +129,7 @@ def _resend(*, flow: _CardFlow, tenant, approval_pk: int, actor_user) -> Telegra
 
     tm = approval.telegram_message
     if tm is None:
-        raise ValidationError({"detail": "Telegram-сообщение ещё не было отправлено для этого согласования."})
+        return _send_unsent(flow=flow, approval=approval)
     if tm.resend_count >= RESEND_MAX:
         raise ValidationError({"detail": f"Достигнут лимит переотправок ({RESEND_MAX})."})
 
@@ -148,6 +165,15 @@ def _resend(*, flow: _CardFlow, tenant, approval_pk: int, actor_user) -> Telegra
         request_id=getattr(approval, f"{flow.parent_attr}_id"),
         actor_user=actor_user,
     )
+
+
+def _send_unsent(*, flow: _CardFlow, approval) -> TelegramMessage | None:
+    if not _unsent_card_is_due(flow=flow, approval=approval):
+        raise ValidationError({"detail": "Шаг этого согласования ещё не наступил — карточка отправится сама."})
+    if not flow.dispatch_first(approval=approval, include_buttons=True):
+        return None
+    approval.refresh_from_db(fields=["telegram_message"])
+    return approval.telegram_message
 
 
 @transaction.atomic

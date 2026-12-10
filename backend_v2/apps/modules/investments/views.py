@@ -195,7 +195,9 @@ class InvestmentApprovalConfigStepApproverReadViewSet(_ReadOnlyInvestmentsTenant
 
 class InvestmentReturnApprovalReadViewSet(_ReadOnlyInvestmentsTenantViewSet):
     serializer_class = InvestmentReturnApprovalReadSerializer
-    queryset = InvestmentReturnApproval.objects.select_related("invest_return", "approver_user")
+    queryset = InvestmentReturnApproval.objects.select_related(
+        "invest_return", "invest_return__tenant", "approver_user", "telegram_message"
+    )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -236,7 +238,9 @@ class InvestmentProjectApprovalConfigStepApproverReadViewSet(_ReadOnlyInvestment
 
 class ProjectInvestmentApprovalReadViewSet(_ReadOnlyInvestmentsTenantViewSet):
     serializer_class = ProjectInvestmentApprovalReadSerializer
-    queryset = ProjectInvestmentApproval.objects.select_related("project_investment", "approver_user")
+    queryset = ProjectInvestmentApproval.objects.select_related(
+        "project_investment", "project_investment__tenant", "approver_user", "telegram_message"
+    )
 
     def get_queryset(self):
         qs = super().get_queryset()
