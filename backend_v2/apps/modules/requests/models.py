@@ -851,3 +851,57 @@ class UserApprovalVacation(models.Model):
         indexes = [
             models.Index(fields=["tenant", "user", "ended_at"], name="user_appr_vacation_active_idx"),
         ]
+
+
+class CardAutoRequestNotification(models.Model):
+    """Personal Telegram message about an auto-created card request to one configured recipient.
+
+    One row per (request, recipient) keeps sending idempotent; reviewed_* marks that someone
+    checked the request (set on every row of the request, so every message shows the reviewer).
+    """
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Ожидает"
+        SENT = "sent", "Отправлено"
+        FAILED = "failed", "Ошибка"
+        SKIPPED = "skipped", "Пропущено"
+
+    request = models.ForeignKey(
+        Request,
+        on_delete=models.CASCADE,
+        related_name="card_auto_request_notifications",
+        db_index=False,  # covered by the (request, recipient) unique constraint
+    )
+    recipient = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="card_auto_request_notifications",
+    )
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
+    error = models.TextField(blank=True, default="")
+    telegram_message = models.OneToOneField(
+        "telegram_approvals.TelegramMessage",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="card_auto_request_notification",
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_card_auto_request_notifications",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "request_card_auto_notifications"
+        constraints = [
+            models.UniqueConstraint(fields=["request", "recipient"], name="req_card_auto_notif_req_rcpt_uniq"),
+        ]
+
+    def __str__(self):
+        return f"CardAutoRequestNotification(request={self.request_id}, recipient={self.recipient_id}, status={self.status})"

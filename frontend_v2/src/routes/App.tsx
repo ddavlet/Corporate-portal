@@ -64,6 +64,7 @@ import { TgRequestCreatePage } from '../ui/tg/TgRequestCreatePage'
 import { TgRequestDetailPage } from '../ui/tg/TgRequestDetailPage'
 import { TgPaymentConfirmPage } from '../ui/tg/TgPaymentConfirmPage'
 import { TgCommentPage } from '../ui/tg/TgCommentPage'
+import { TgCardAutoRequestReviewPage } from '../ui/tg/TgCardAutoRequestReviewPage'
 import { TgInvestmentsPage } from '../ui/tg/TgInvestmentsPage'
 import { TgInvestmentsProjectsPage } from '../ui/tg/TgInvestmentsProjectsPage'
 import { TgInvestmentsReturnsPage } from '../ui/tg/TgInvestmentsReturnsPage'
@@ -156,6 +157,7 @@ export function App() {
         <Route path="tasks" element={<TgTasksPage />} />
         <Route path="payment" element={<TgPaymentConfirmPage />} />
         <Route path="comment" element={<TgCommentPage />} />
+        <Route path="card-auto-request" element={<TgCardAutoRequestReviewPage />} />
       </Route>
 
       <Route

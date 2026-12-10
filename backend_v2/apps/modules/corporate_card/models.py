@@ -107,6 +107,12 @@ class CardExpenseAutoRequestConfig(models.Model):
         related_name="card_expense_auto_request_configs",
     )
     match_text = models.CharField(max_length=200, blank=True, default="")
+    # Personal Telegram message about every auto-created request; they may fix vendor / purpose.
+    notify_users = models.ManyToManyField(
+        settings.AUTH_USER_MODEL,
+        blank=True,
+        related_name="card_auto_request_notify_configs",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
