@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
 
 help:
 	@echo ""
@@ -24,7 +24,9 @@ help:
 	@echo "  make showmigrations  — показать tenants/requests/vendors миграции на сервере"
 	@echo "  make logs            — логи сервиса на сервере (LOGS_SERVICE=backend_v2 LOGS_TAIL=200)"
 	@echo "  make backup-db       — создать gzip-копию БД портала на сервере в backups/db"
-	@echo "  make create-postgres-mcp-role — создать/обновить read-only роль Postgres MCP на сервере"
+	@echo "  make create-postgres-mcp-role — создать/обновить read-only роль Postgres MCP (портал), затем grant-postgres-mcp-extra-dbs"
+	@echo "  make grant-postgres-mcp-extra-dbs — выдать этой роли доступ к tg_gateway и short_term_invest и поднять их контейнеры"
+	@echo "  make inspect-postgres-mcp-extra-dbs — read-only: схема tg_gateway и short_term_invest, счётчики токенов и ПДн (без значений)"
 	@echo "  make refresh-approval-messages REQUEST_IDS='1 2' — актуализировать Telegram-карточки заявок на сервере"
 	@echo "  make delete-telegram-messages MESSAGE_PKS=15924 REQUEST_IDS=9142 — dry-run: какие сообщения ботов будут удалены в Telegram"
 	@echo "  make delete-telegram-messages MESSAGE_PKS=15924 REQUEST_IDS=9142 APPLY=1 — удалить их через tg-gateway (строки БД не удаляются)"
@@ -157,6 +159,8 @@ backup-db:
 
 # ── Postgres MCP: create/update read-only role on production DB ─────────────
 # Do not `source .env`: Traefik Host(`...`) lines are invalid bash.
+# Portal role first (also the way to rotate the password), so a missing extra database never blocks it;
+# then grant-postgres-mcp-extra-dbs (one ssh per database: stdin is read once).
 create-postgres-mcp-role:
 	ssh $(SERVER) 'cd $(REMOTE_DIR) && \
 		set -a && \
@@ -173,7 +177,70 @@ create-postgres-mcp-role:
 		-v app_owner="$$POSTGRES_V2_USER" \
 		-f /dev/stdin' < scripts/postgres_mcp_create_readonly_role.sql
 	ssh $(SERVER) 'cd $(REMOTE_DIR) && docker compose --env-file ./.env up -d --no-deps postgres-mcp'
-	@echo "✅  Postgres MCP read-only role ensured (CONNECT + SELECT)."
+	@echo "✅  Postgres MCP read-only role ensured (CONNECT + SELECT) for the portal."
+	$(MAKE) grant-postgres-mcp-extra-dbs
+
+# ── Postgres MCP: grant the existing read-only role access to tg_gateway and short_term_invest ──
+# Both extra databases are checked first, so a missing one stops the target before any grant.
+grant-postgres-mcp-extra-dbs:
+	ssh $(SERVER) 'cd $(REMOTE_DIR) && \
+		set -a && \
+		. <(grep -E "^(POSTGRES_MCP_TG_DB|POSTGRES_MCP_INVEST_DB|POSTGRES_USER|POSTGRES_PASSWORD)=" .env) && \
+		set +a && \
+		dbs=$$(docker compose --env-file ./.env exec -T db \
+			env PGPASSWORD="$$POSTGRES_PASSWORD" \
+			psql -U "$$POSTGRES_USER" -d postgres -tA -c "SELECT datname FROM pg_database") && \
+		for db in "$${POSTGRES_MCP_TG_DB:-tg_gateway}" "$${POSTGRES_MCP_INVEST_DB:-short_term_invest}"; do \
+			grep -qxF "$$db" <<< "$$dbs" || { echo "Database $$db not found" >&2; exit 1; }; \
+		done'
+	ssh $(SERVER) 'cd $(REMOTE_DIR) && \
+		set -a && \
+		. <(grep -E "^(POSTGRES_MCP_USER|POSTGRES_MCP_TG_DB|POSTGRES_USER|POSTGRES_PASSWORD)=" .env) && \
+		set +a && \
+		test -n "$$POSTGRES_MCP_USER" && \
+		docker compose --env-file ./.env exec -T db \
+		env PGPASSWORD="$$POSTGRES_PASSWORD" \
+		psql -U "$$POSTGRES_USER" -d postgres \
+		-v mcp_user="$$POSTGRES_MCP_USER" \
+		-v app_db="$${POSTGRES_MCP_TG_DB:-tg_gateway}" \
+		-v profile=tg_gateway \
+		-f /dev/stdin' < scripts/postgres_mcp_grant_extra_db.sql
+	ssh $(SERVER) 'cd $(REMOTE_DIR) && \
+		set -a && \
+		. <(grep -E "^(POSTGRES_MCP_USER|POSTGRES_MCP_INVEST_DB|POSTGRES_USER|POSTGRES_PASSWORD)=" .env) && \
+		set +a && \
+		test -n "$$POSTGRES_MCP_USER" && \
+		docker compose --env-file ./.env exec -T db \
+		env PGPASSWORD="$$POSTGRES_PASSWORD" \
+		psql -U "$$POSTGRES_USER" -d postgres \
+		-v mcp_user="$$POSTGRES_MCP_USER" \
+		-v app_db="$${POSTGRES_MCP_INVEST_DB:-short_term_invest}" \
+		-v profile=short_term_invest \
+		-f /dev/stdin' < scripts/postgres_mcp_grant_extra_db.sql
+	ssh $(SERVER) 'cd $(REMOTE_DIR) && docker compose --env-file ./.env up -d --no-deps postgres-mcp-tg postgres-mcp-invest'
+	@echo "✅  Postgres MCP read-only role granted (CONNECT + SELECT) on tg_gateway and short_term_invest."
+
+# ── Postgres MCP: read-only inspection of tg_gateway and short_term_invest ──
+# Prints only schema metadata and counters (no values). Every transaction is read-only.
+inspect-postgres-mcp-extra-dbs:
+	ssh $(SERVER) 'cd $(REMOTE_DIR) && \
+		set -a && \
+		. <(grep -E "^(POSTGRES_MCP_TG_DB|POSTGRES_USER|POSTGRES_PASSWORD)=" .env) && \
+		set +a && \
+		docker compose --env-file ./.env exec -T db \
+		env PGPASSWORD="$$POSTGRES_PASSWORD" PGOPTIONS="-c default_transaction_read_only=on" \
+		psql -U "$$POSTGRES_USER" -d "$${POSTGRES_MCP_TG_DB:-tg_gateway}" \
+		-v profile=tg_gateway \
+		-f /dev/stdin' < scripts/postgres_mcp_inspect_extra_db.sql
+	ssh $(SERVER) 'cd $(REMOTE_DIR) && \
+		set -a && \
+		. <(grep -E "^(POSTGRES_MCP_INVEST_DB|POSTGRES_USER|POSTGRES_PASSWORD)=" .env) && \
+		set +a && \
+		docker compose --env-file ./.env exec -T db \
+		env PGPASSWORD="$$POSTGRES_PASSWORD" PGOPTIONS="-c default_transaction_read_only=on" \
+		psql -U "$$POSTGRES_USER" -d "$${POSTGRES_MCP_INVEST_DB:-short_term_invest}" \
+		-v profile=short_term_invest \
+		-f /dev/stdin' < scripts/postgres_mcp_inspect_extra_db.sql
 
 # ── 7. Telegram: актуализация карточек согласований по ID заявок (на сервере) ─
 REQUEST_IDS ?=
