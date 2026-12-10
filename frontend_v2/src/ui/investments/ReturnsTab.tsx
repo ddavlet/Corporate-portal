@@ -199,7 +199,6 @@ export function ReturnsTab({ loading, rows, returnTypeSelectOptions, onCreated }
           {
             label: 'Инвестору (подтверждено), USD',
             value: asMoney(investorUsdTotal),
-            hint: 'Как «Выплачено всего» в отчёте инвесторам',
           },
         ]}
       />
