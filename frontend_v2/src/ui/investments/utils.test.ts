@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
-import { confirmedInvestorUsdTotal, staleCbuRateDate, totalsInBothCurrencies } from './utils'
+import {
+  confirmedInvestorUsdTotal,
+  confirmedPrincipalUsdTotal,
+  staleCbuRateDate,
+  totalsInBothCurrencies,
+} from './utils'
 
 describe('totalsInBothCurrencies', () => {
   it('складывает заявки в разных валютах в общий итог USD/UZS по эквивалентам', () => {
@@ -66,5 +71,22 @@ describe('confirmedInvestorUsdTotal', () => {
 
   it('0, когда выплат инвестору нет', () => {
     expect(confirmedInvestorUsdTotal([{ confirmed: true, recipient: 'партнер', sum_usd: '5000' }])).toBe(0)
+  })
+})
+
+describe('confirmedPrincipalUsdTotal', () => {
+  it('считает только подтверждённые выплаты тела инвестиций', () => {
+    const rows = [
+      { confirmed: true, type: 'тело_инвестиций', sum_usd: '10000.00' },
+      { confirmed: true, type: 'тело_инвестиций', sum_usd: '5000.50' },
+      { confirmed: true, type: 'доля_прибыли', sum_usd: '3000.00' },
+      { confirmed: false, type: 'тело_инвестиций', sum_usd: '1000.00' },
+      { confirmed: true, type: 'тело_инвестиций', sum_usd: null },
+    ]
+    expect(confirmedPrincipalUsdTotal(rows)).toBeCloseTo(15000.5, 2)
+  })
+
+  it('0, когда выплат тела нет', () => {
+    expect(confirmedPrincipalUsdTotal([{ confirmed: true, type: 'доля_прибыли', sum_usd: '500' }])).toBe(0)
   })
 })

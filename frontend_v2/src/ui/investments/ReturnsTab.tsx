@@ -34,6 +34,7 @@ import {
   asMoney,
   asNumber,
   confirmedInvestorUsdTotal,
+  confirmedPrincipalUsdTotal,
   dateText,
   inDateRange,
   precisionFor,
@@ -80,6 +81,7 @@ export function ReturnsTab({ loading, rows, returnTypeSelectOptions, onCreated }
     [filtered],
   )
   const investorUsdTotal = useMemo(() => confirmedInvestorUsdTotal(filtered), [filtered])
+  const principalUsdTotal = useMemo(() => confirmedPrincipalUsdTotal(filtered), [filtered])
 
   const columns: ColumnsType<InvestReturnRow> = useMemo(() => {
     const rest: ColumnsType<InvestReturnRow> = [
@@ -199,6 +201,10 @@ export function ReturnsTab({ loading, rows, returnTypeSelectOptions, onCreated }
           {
             label: 'Инвестору (подтверждено), USD',
             value: asMoney(investorUsdTotal),
+          },
+          {
+            label: 'Тело инвестиций (подтверждено), USD',
+            value: asMoney(principalUsdTotal),
           },
         ]}
       />
