@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { Typography } from 'antd'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -9,6 +10,7 @@ import {
 } from '@ant-design/icons'
 import { useModuleAccess } from '../moduleAccess'
 import { tgHaptic } from './tgHaptic'
+import { takeStartParamRoute } from './tgStartParamRoute'
 
 type Tile = {
   key: string
@@ -69,6 +71,12 @@ export function TgHomePage() {
   const navigate = useNavigate()
   const { hasAccess } = useModuleAccess()
   const visible = TILES.filter((tile) => hasAccess(tile.moduleKey))
+
+  // Direct Link «portal» with ?startapp=… opens the home screen: jump to the linked screen once.
+  useEffect(() => {
+    const path = takeStartParamRoute()
+    if (path) navigate(path, { replace: true })
+  }, [navigate])
 
   return (
     <div className="tg-home-page">

@@ -32,11 +32,16 @@ const config = {
   company_payer: '',
   vendor_ref_id: null,
   match_text: 'FACEBK',
+  notify_user_ids: [] as number[],
   updated_at: null,
   options: {
     payment_purposes: [{ name: 'Реклама', category: 'Маркетинг' }],
     vendors: [{ id: 3, name: 'Meta' }],
     default_company_payer: 'ООО Тест',
+    users: [
+      { id: 7, name: 'Алишер', has_telegram: true },
+      { id: 8, name: 'Дилноза', has_telegram: false },
+    ],
   },
 }
 
@@ -80,9 +85,24 @@ describe('CardAutoRequestSettingsModal', () => {
         company_payer: '',
         vendor_ref_id: null,
         match_text: 'FACEBK',
+        notify_user_ids: [],
       }),
     )
     await waitFor(() => expect(onClose).toHaveBeenCalled())
+  })
+
+  it('shows chosen Telegram recipients and sends them on save', async () => {
+    getMock.mockResolvedValue({ ...config, payment_purpose: 'Реклама', notify_user_ids: [7, 8] })
+    saveMock.mockResolvedValue(config)
+    render(<CardAutoRequestSettingsModal walletId={58} onClose={() => {}} />)
+    await screen.findByDisplayValue('FACEBK')
+    expect(screen.getByText('Кого уведомлять в Telegram')).toBeInTheDocument()
+    expect(screen.getByText('Алишер')).toBeInTheDocument()
+    expect(screen.getByText('Дилноза (нет Telegram)')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Сохранить/ }))
+    await waitFor(() =>
+      expect(saveMock).toHaveBeenCalledWith(58, expect.objectContaining({ notify_user_ids: [7, 8] })),
+    )
   })
 
   it('shows save error text', async () => {

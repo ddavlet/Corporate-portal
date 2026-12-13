@@ -189,3 +189,50 @@ class CardExpenseAutoRequestConfigApiTests(APITestCase):
     def test_admin_get_and_patch_are_allowed(self):
         self.assertEqual(self.client.get(self._url(), **self._headers()).status_code, 200)
         self.assertEqual(self._patch({"match_text": "META"}).status_code, 200)
+
+    def test_get_lists_tenant_users_with_telegram_flag_and_no_recipients(self):
+        with_tg = self._member("card_cfg_tg", TenantUserRole.ROLE_ACCOUNTANT)
+        with_tg.telegram_chat_id = 555
+        with_tg.save(update_fields=["telegram_chat_id"])
+        outsider = User.objects.create_user(username="card_cfg_outsider", password="x")
+
+        data = self.client.get(self._url(), **self._headers()).json()
+
+        self.assertEqual(data["notify_user_ids"], [])
+        users = {row["id"]: row["has_telegram"] for row in data["options"]["users"]}
+        self.assertTrue(users[with_tg.pk])
+        self.assertFalse(users[self.admin.pk])
+        self.assertNotIn(outsider.pk, users)
+
+    def test_patch_saves_notify_users(self):
+        first = self._member("card_cfg_n1", TenantUserRole.ROLE_ACCOUNTANT)
+        second = self._member("card_cfg_n2", TenantUserRole.ROLE_CASHIER)
+
+        response = self._patch({"notify_user_ids": [second.pk, first.pk, first.pk]})
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["notify_user_ids"], sorted([first.pk, second.pk]))
+        config = CardExpenseAutoRequestConfig.objects.get()
+        self.assertEqual(set(config.notify_users.values_list("id", flat=True)), {first.pk, second.pk})
+
+        response = self._patch({"notify_user_ids": []})
+        self.assertEqual(response.json()["notify_user_ids"], [])
+        self.assertFalse(config.notify_users.exists())
+
+    def test_patch_rejects_user_outside_tenant(self):
+        outsider = User.objects.create_user(username="card_cfg_out2", password="x")
+
+        response = self._patch({"notify_user_ids": [outsider.pk]})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("notify_user_ids", response.json())
+        self.assertFalse(CardExpenseAutoRequestConfig.objects.exists())
+
+    def test_patch_without_notify_user_ids_keeps_recipients(self):
+        member = self._member("card_cfg_keep", TenantUserRole.ROLE_ACCOUNTANT)
+        self._patch({"notify_user_ids": [member.pk]})
+
+        self._patch({"match_text": "META"})
+
+        config = CardExpenseAutoRequestConfig.objects.get()
+        self.assertEqual(list(config.notify_users.values_list("id", flat=True)), [member.pk])

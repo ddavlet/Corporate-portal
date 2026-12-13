@@ -14,6 +14,7 @@ type FormValues = {
   company_payer?: string
   vendor_ref_id?: number | null
   match_text?: string
+  notify_user_ids?: number[]
 }
 
 type Props = {
@@ -48,6 +49,7 @@ export function CardAutoRequestSettingsModal({ walletId, onClose }: Props) {
           company_payer: c.company_payer,
           vendor_ref_id: c.vendor_ref_id,
           match_text: c.match_text,
+          notify_user_ids: c.notify_user_ids ?? [],
         })
       })
       .catch((e: unknown) => {
@@ -75,6 +77,7 @@ export function CardAutoRequestSettingsModal({ walletId, onClose }: Props) {
         company_payer: (v.company_payer ?? '').trim(),
         vendor_ref_id: v.vendor_ref_id ?? null,
         match_text: (v.match_text ?? '').trim(),
+        notify_user_ids: v.notify_user_ids ?? [],
       })
       message.success('Сохранено')
       onClose()
@@ -157,6 +160,24 @@ export function CardAutoRequestSettingsModal({ walletId, onClose }: Props) {
           extra="Только расходы, в описании которых есть этот текст (без учёта регистра). Пусто — все расходы карты."
         >
           <Input maxLength={200} />
+        </Form.Item>
+        <Form.Item
+          name="notify_user_ids"
+          label="Кого уведомлять в Telegram"
+          extra="Получат сообщение о каждой автозаявке и смогут изменить назначение платежа, приложить файлы и добавить комментарий. Пусто — никого."
+        >
+          <Select
+            mode="multiple"
+            allowClear
+            showSearch
+            optionFilterProp="label"
+            placeholder="Никого"
+            data-testid="card-auto-request-notify-users"
+            options={(config?.options.users ?? []).map((u) => ({
+              value: u.id,
+              label: u.has_telegram ? u.name : `${u.name} (нет Telegram)`,
+            }))}
+          />
         </Form.Item>
       </Form>
     </Modal>

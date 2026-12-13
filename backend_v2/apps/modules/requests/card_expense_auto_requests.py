@@ -17,7 +17,8 @@ or the configured payment purpose is no longer active (graceful degradation).
 
 Called from n8n_integration (card-expense upsert/batch, after reconciliation, via
 transaction.on_commit so the Kapitalbank import runs it only after its own commit) and
-from the backfill_card_expense_auto_requests management command.
+from the backfill_card_expense_auto_requests management command. Only the import hook
+sends Telegram messages about created requests (card_expense_auto_request_notify).
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from django.utils import timezone
 
 from apps.modules.corporate_card.auto_request_config import active_card_payment_purposes
 from apps.modules.corporate_card.models import CardExpense, CardExpenseAutoRequestConfig
+from apps.modules.requests.card_expense_auto_request_notify import notify_card_auto_requests
 from apps.modules.requests.card_expense_pending_request_close import (
     card_expense_currency,
     card_expense_local_date,
@@ -291,6 +293,7 @@ def run_card_expense_auto_requests_hook(*, tenant, expense_ids) -> int:
         return 0
 
     done = 0
+    created_request_ids: list[int] = []
     for expense_id in ordered_ids:
         try:
             result = process_card_expense_auto_request(expense_id, actor=actor)
@@ -303,6 +306,10 @@ def run_card_expense_auto_requests_hook(*, tenant, expense_ids) -> int:
             continue
         if result.action in (ACTION_CLOSED, ACTION_CREATED):
             done += 1
+        if result.action == ACTION_CREATED and result.request_id:
+            created_request_ids.append(result.request_id)
+    if created_request_ids:
+        notify_card_auto_requests(created_request_ids)
     return done
 
 
