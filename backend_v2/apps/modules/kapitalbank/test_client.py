@@ -50,6 +50,13 @@ class KapitalbankClientTests(SimpleTestCase):
         self.assertEqual(kwargs["json"], {"branch": MFO, "account": ACCOUNT_1, "date": "24.02.2026"})
         self.assertTrue(session.post.call_args[0][0].endswith("/GetDoc1C"))
 
+    def test_calls_current_production_host(self):
+        # Regression: m.bank24.uz:2713 lost its DNS record on 2026-12-10; the bank moved the API (docs V.4).
+        session = mock.Mock()
+        session.post.return_value = _resp(STATEMENT_JSON)
+        _client(session).get_statement(account_no=ACCOUNT_1, branch=MFO, day=date(2026, 2, 24))
+        self.assertEqual(session.post.call_args[0][0], "https://b2b-open-api.kapitalbank.uz/Mobile.svc/GetDoc1C")
+
     def test_missing_or_null_saldo_out_is_none(self):
         session = mock.Mock()
         for result in ({"content": [], "saldo_in": 0}, {"content": [], "saldo_in": 0, "saldo_out": None}):
