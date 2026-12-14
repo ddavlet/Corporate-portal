@@ -1,4 +1,4 @@
-"""Kapitalbank (KapitalAPI V3) HTTP client: GetDoc1C statements, APILogin account and client lists,
+"""Kapitalbank (KapitalAPI, docs V.4) HTTP client: GetDoc1C statements, APILogin account and client lists,
 GetWorkers1C / GetZP1C payroll directories (parsed by a whitelist: no passport, INN or birth date)."""
 
 from __future__ import annotations
@@ -14,7 +14,8 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-BASE_URL = "https://m.bank24.uz:2713/Mobile.svc"
+# Main production URL since KapitalAPI docs V.4; the former m.bank24.uz:2713 host has no DNS record since 2026-12-10.
+BASE_URL = "https://b2b-open-api.kapitalbank.uz/Mobile.svc"
 TIMEOUT_SECONDS = 30
 NETWORK_RETRIES = 2
 
