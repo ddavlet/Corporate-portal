@@ -29,6 +29,7 @@ from apps.mcp_server.tools import (
     cash_withdrawals as cw_tools,
     notes as note_tools,
     search as search_tools,
+    assistant as assistant_tools,
 )
 
 
@@ -67,8 +68,11 @@ mcp = TenantScopedMCPServer(
 Kolberg is a financial management platform. This connector is bound to ONE
 company (tenant); every tool works on that company only — call
 get_current_tenant() to see which one. You only see the tools the current user
-may use (enabled modules × roles). Everything is read-only except the tasks
-tools (create_task, update_task_status, add_task_comment, edit_task, delete_task).
+may use (enabled modules × roles). Everything is read-only except these tools:
+  • tasks: create_task, update_task_status, add_task_comment, edit_task, delete_task;
+  • assistant actions: resend_request_approval_card,
+    resend_invest_return_approval_card, resend_project_investment_approval_card,
+    send_message_to_approver, add_request_comment, notify_me.
 
 ════════════════════════════════════════════════════════════
 CRITICAL: SOURCE OF TRUTH FOR EXPENSES
@@ -96,6 +100,30 @@ EXCEPTION — raw transaction data:
 
 Revenues (list_cash_revenues, list_bank_revenues, list_card_revenues) are not
 covered by requests and can be queried directly at any time.
+
+════════════════════════════════════════════════════════════
+ASSISTANT ACTIONS (tenant admin only)
+════════════════════════════════════════════════════════════
+Use the writing tools below ONLY on a direct instruction from the user in
+this conversation; never on your own initiative. The only exception is
+notify_me: on your own you may write only to the user (yourself as caller).
+  1. get_request_holders(request_id) — who holds the current step, whether
+     their card exists, is in their private chat, can be re-sent or messaged.
+  2. resend_request_approval_card / resend_invest_return_approval_card /
+     resend_project_investment_approval_card — re-send a pending card
+     (max 3 re-sends per card, 10 s apart; daily ceiling per company).
+  3. send_message_to_approver(request_id, user_id, text) — a short reply to
+     the approver's card in their PRIVATE chat only (can_message=true); the
+     text gets a fixed assistant mark. Daily limits: 3 per request and
+     approver, 20 per approver, 100 per company; 60 s between messages to
+     the same person. A "Message limit reached" error means stop, do not retry.
+  4. add_request_comment(request_id, body) — comment on the request, marked
+     as written by the assistant (daily ceiling per company).
+  5. notify_me(text) — a message to the CALLER's own private Telegram chat
+     (evening digest, urgent signals); nobody else. Up to 4000 characters,
+     HTML formatting as in bot notifications; 10 per day per user.
+  6. Next day: list_assistant_actions(request_id=..., days=...) to see what
+     was done and then check the request again for a reaction.
 
 ════════════════════════════════════════════════════════════
 ERRORS AND FILTERING
@@ -1480,3 +1508,184 @@ def list_memberships(tenant_id: int) -> list:
     except Exception as e:
         return _list_err(f"Unexpected error: {e}")
 
+
+# ---------------------------------------------------------------------------
+# Assistant actions — logic in tools/assistant.py and assistant_actions.py
+# ---------------------------------------------------------------------------
+
+@tool(access=Access.module_admin("requests"), read_only=True)
+def get_request_holders(tenant_id: int, request_id: int) -> dict:
+    """Who holds a request now: pending approvers of its current step.
+
+    For each holder: approval_id, user_id, name, step, step_type, has_telegram,
+    has_card, card_in_private_chat, card_sent_at, resend_count,
+    resend_available_at, can_resend, can_message. Use it before
+    resend_request_approval_card or send_message_to_approver.
+
+    Args:
+        request_id: Request ID (get from list_requests).
+    """
+    try:
+        return assistant_tools.get_request_holders(tenant_id=tenant_id, request_id=request_id)
+    except (PermissionError, ValueError) as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Unexpected error: {e}")
+
+
+@tool(access=Access.module_admin("requests"))
+def resend_request_approval_card(tenant_id: int, request_id: int, approval_id: int) -> dict:
+    """Re-send the Telegram approval card of a pending approver of a request.
+
+    Only on a direct instruction from the user. The old card loses its buttons
+    and a new one is sent. Max 3 re-sends per card, 10 s apart; daily ceiling
+    per company. Every call is journaled (see list_assistant_actions).
+
+    Args:
+        request_id: Request ID.
+        approval_id: Approval ID (from get_request_holders).
+    """
+    try:
+        return assistant_tools.resend_request_approval_card(
+            tenant_id=tenant_id, request_id=request_id, approval_id=approval_id
+        )
+    except (PermissionError, ValueError) as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Unexpected error: {e}")
+
+
+@tool(access=Access.module_admin("investments"))
+def resend_invest_return_approval_card(tenant_id: int, approval_id: int) -> dict:
+    """Re-send the Telegram card of a pending investment payout approval.
+
+    Only on a direct instruction from the user. If the first card was never
+    delivered and its step is current, the card is sent for the first time
+    (first_send=true). Same limits as request cards. Journaled.
+
+    Args:
+        approval_id: Payout approval ID.
+    """
+    try:
+        return assistant_tools.resend_invest_return_approval_card(tenant_id=tenant_id, approval_id=approval_id)
+    except (PermissionError, ValueError) as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Unexpected error: {e}")
+
+
+@tool(access=Access.module_admin("investments"))
+def resend_project_investment_approval_card(tenant_id: int, approval_id: int) -> dict:
+    """Re-send the Telegram card of a pending project investment approval.
+
+    Only on a direct instruction from the user. If the first card was never
+    delivered and its step is current, the card is sent for the first time
+    (first_send=true). Same limits as request cards. Journaled.
+
+    Args:
+        approval_id: Project investment approval ID.
+    """
+    try:
+        return assistant_tools.resend_project_investment_approval_card(
+            tenant_id=tenant_id, approval_id=approval_id
+        )
+    except (PermissionError, ValueError) as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Unexpected error: {e}")
+
+
+@tool(access=Access.module_admin("requests"))
+def send_message_to_approver(tenant_id: int, request_id: int, user_id: int, text: str) -> dict:
+    """Send a short message to an approver as a reply to their approval card.
+
+    Only on a direct instruction from the user. Works only when the approver
+    has a pending card for this request in their private Telegram chat
+    (can_message=true in get_request_holders). The text starts with a fixed
+    assistant mark naming who asked. Daily limits per request and approver,
+    per approver and per company, plus a pause between messages to the same
+    person; a "Message limit reached" error means stop. Journaled.
+
+    Args:
+        request_id: Request ID.
+        user_id: Approver user ID (from get_request_holders).
+        text: Message text, plain text (HTML is escaped), up to 1000 characters.
+    """
+    try:
+        return assistant_tools.send_message_to_approver(
+            tenant_id=tenant_id, request_id=request_id, user_id=user_id, text=text
+        )
+    except (PermissionError, ValueError) as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Unexpected error: {e}")
+
+
+@tool(access=Access.module_admin("requests"))
+def add_request_comment(tenant_id: int, request_id: int, body: str) -> dict:
+    """Add a comment to a request, marked as written by the assistant.
+
+    Only on a direct instruction from the user. The comment is visible in the
+    portal under the current user. Daily ceiling per company. Journaled.
+
+    Args:
+        request_id: Request ID.
+        body: Comment text (must not be empty).
+    """
+    try:
+        return assistant_tools.add_request_comment(tenant_id=tenant_id, request_id=request_id, body=body)
+    except (PermissionError, ValueError) as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Unexpected error: {e}")
+
+
+@tool(access=Access.admin())
+def notify_me(tenant_id: int, text: str) -> dict:
+    """Send a message to YOUR OWN private Telegram chat through the company bot.
+
+    The only recipient is the current user (evening digest, urgent signals);
+    other people cannot be reached with this tool. HTML formatting as in bot
+    notifications (<b>, <i>); escape other < > & characters. Up to 10 messages
+    per day per user. Journaled.
+
+    Args:
+        text: Message text, up to 4000 characters.
+    """
+    try:
+        return assistant_tools.notify_me(tenant_id=tenant_id, text=text)
+    except (PermissionError, ValueError) as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Unexpected error: {e}")
+
+
+@tool(access=Access.admin(), read_only=True)
+def list_assistant_actions(
+    tenant_id: int,
+    request_id: int = 0,
+    days: int = 7,
+    action: str = "",
+    limit: int = 50,
+) -> list:
+    """Journal of assistant actions (resends, messages, notes, comments), newest first.
+
+    Use it the next day to see what was done and whether it went through.
+    result: ok | error | limited.
+
+    Args:
+        request_id: Only actions on this request (0 = all).
+        days: Look back this many days (1–90, default 7).
+        action: resend_request_card | resend_invest_return_card |
+            resend_project_investment_card | send_message | add_comment |
+            notify_me (empty = all).
+        limit: Max rows (1–200, default 50).
+    """
+    try:
+        return assistant_tools.list_assistant_actions(
+            tenant_id=tenant_id, request_id=request_id, days=days, action=action, limit=limit
+        )
+    except (PermissionError, ValueError) as e:
+        return _list_err(str(e))
+    except Exception as e:
+        return _list_err(f"Unexpected error: {e}")

@@ -9,7 +9,7 @@ Source: [`backend_v2/apps/mcp_server/`](../backend_v2/apps/mcp_server/) · Desig
 ## 1. Overview
 
 - **One connector = one company.** The server lives on every tenant host: `https://<subdomain>.kolberg.uz/mcp` (e.g. `https://lemonfit.kolberg.uz/mcp`). The tenant comes from the host; no tool takes `tenant_id`.
-- **39 tools.** Everything is read-only except the tasks tools (`create_task`, `update_task_status`, `add_task_comment`, `edit_task`, `delete_task`).
+- **53 tools** (count pinned by `McpToolAccessRegistryTests`). Everything is read-only except the tasks tools (`create_task`, `update_task_status`, `add_task_comment`, `edit_task`, `delete_task`) and the assistant action tools (§7.14).
 - **Filtered per user.** `list_tools` returns only the tools allowed by the company's enabled modules and the user's roles (§5). Calling a hidden tool behaves exactly like calling a nonexistent one (`Unknown tool: <name>`).
 - **Transport:** streamable HTTP (stateless). **Framework:** `MCPServer` from the `mcp` Python SDK 2.x, running inside the Django project (same ORM, same tenant rules as the web API).
 
@@ -35,6 +35,7 @@ A user who works in several companies adds one connector per company.
 |---|---|---|
 | `MCP_HTTP_ENABLED` | `docker-compose.yml` (`backend_v2` env) | Global on/off. Off → `/mcp` and discovery return 404 on every host. |
 | `Tenant.mcp_enabled` | Django admin / DB | Per company. Off (or tenant inactive / unknown subdomain) → 404 on that host. |
+| `MCP_ASSISTANT_*` | env (`config/settings.py`) | Limits of the assistant action tools, see §7.14. Emergency stop: set the `*_PER_TENANT_DAY` limits and `MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY` to `0`, restart `backend_v2`. |
 | `MCP_ALLOWED_ORIGINS` | env, default `https://claude.ai,https://claude.com,https://chatgpt.com` | Browser `Origin`s allowed to call `/mcp`. Requests without `Origin` (server-to-server) are allowed; any other `Origin` → 403. |
 
 ---
@@ -85,6 +86,8 @@ A tool is listed and callable when its rule allows the user in this company. Mod
 | module `tasks` + admin/director | `create_task` |
 | module `vendors` | `list_vendors` |
 | module `wallets` | `list_wallets` |
+| module `requests` + admin | `get_request_holders`, `resend_request_approval_card`, `send_message_to_approver`, `add_request_comment` |
+| module `investments` + admin | `resend_invest_return_approval_card`, `resend_project_investment_approval_card` |
 | admin or director | `list_active_users`, `get_tenant_info`, `list_module_configs` |
 | admin | `list_user_roles`, `list_memberships` |
 
@@ -233,7 +236,7 @@ Response shape (`aggregate=true`): same four keys, each `{ total, count, by_mont
 - `get_budget(budget_id, year, period)` — one budget with utilization.
 - `list_budget_spend_requests(budget_id, year, period, limit)` — requests counted toward the budget.
 
-### 7.12 Tasks — module `tasks` (the only write tools)
+### 7.12 Tasks — module `tasks` (write tools)
 
 - `list_my_tasks(status, limit)` / `get_task(task_id)` — admins and directors see all tasks, others only their own.
 - `create_task(assignee_id, title, description)` — admin/director only.
@@ -244,6 +247,35 @@ Response shape (`aggregate=true`): same four keys, each `{ total, count, by_mont
 ### 7.13 Users
 
 - `list_active_users()` — active members with roles (`id`, `full_name`, `username`, `roles`); admin or director.
+
+### 7.14 Assistant actions — admin only
+
+Write tools for an AI assistant (`tools/assistant.py`, `assistant_actions.py`). Use only on a direct instruction from the user. Every call (ok, error or limited) is written to the journal `AssistantActionLog` (migration `0002`, read-only in Django admin).
+
+- `get_request_holders(request_id)` — read-only: pending approvers of the current step (`approval_id`, `user_id`, `has_card`, `card_in_private_chat`, `resend_count`, `resend_available_at`, `can_resend`, `can_message`). Module `requests`.
+- `resend_request_approval_card(request_id, approval_id)` — re-sends the Telegram card (old buttons removed). Module `requests`.
+- `resend_invest_return_approval_card(approval_id)`, `resend_project_investment_approval_card(approval_id)` — same for investment payouts and project investments; an undelivered first card is sent for the first time (`first_send=true`). Module `investments`.
+- `send_message_to_approver(request_id, user_id, text)` — reply to the approver's card in their private chat (needs `can_message=true`); text up to 1000 characters, HTML escaped, starts with the mark `Ассистент Kolberg по поручению <name>:`.
+- `add_request_comment(request_id, body)` — comment on a request with the prefix `Ассистент: `, written under the current user (for a service key — its service user). Module `requests`.
+- `notify_me(text)` — message to the caller's own private Telegram chat only; HTML as in bot notifications (`<b>`, `<i>`), up to 4000 characters.
+- `list_assistant_actions(request_id, days, action, limit)` — read-only journal, newest first (`days` 1–90, `limit` 1–200); `result` is `ok | error | limited`. Any admin of the company sees all rows, including full message texts.
+
+Limits count Asia/Tashkent days and every attempt that reached the side effect. Exceeding a limit returns an error (`... limit reached ...`) and is journaled as `limited`. Checks run under `pg_advisory_xact_lock`, so parallel calls cannot bypass them; if the journal row cannot be written, nothing is sent.
+
+| Setting | Default | Limit |
+|---|---|---|
+| `MCP_ASSISTANT_MSG_PER_REQUEST_RECIPIENT_DAY` | 3 | messages per request and approver |
+| `MCP_ASSISTANT_MSG_PER_RECIPIENT_DAY` | 20 | messages per approver |
+| `MCP_ASSISTANT_MSG_PER_TENANT_DAY` | 100 | messages per company |
+| `MCP_ASSISTANT_MSG_RECIPIENT_COOLDOWN_SECONDS` | 60 | pause between messages to one person |
+| `MCP_ASSISTANT_MESSAGE_MAX_CHARS` | 1000 | message length |
+| `MCP_ASSISTANT_RESEND_PER_TENANT_DAY` | 50 | card re-sends per company (all kinds); per card also 3 re-sends, 10 s apart |
+| `MCP_ASSISTANT_COMMENT_PER_TENANT_DAY` | 50 | comments per company |
+| `MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY` | 10 | `notify_me` per user across companies |
+| `MCP_ASSISTANT_NOTIFY_ME_MAX_CHARS` | 4000 | `notify_me` length |
+| `MCP_ASSISTANT_ACTIONS_MAX_DAYS` | 90 | journal look-back |
+
+The journal is not purged automatically.
 
 ---
 
@@ -371,12 +403,14 @@ A `Wallet` is the money container for a channel. Its `wallet_type` is `cash`, `b
 
 ```
 backend_v2/apps/mcp_server/
-├── server.py            TenantScopedMCPServer + the 39 @tool(access=...) wrappers
+├── server.py            TenantScopedMCPServer + the 53 @tool(access=...) wrappers
 ├── access.py            Access rules + visible_tools() (list_tools filtering)
 ├── django_tools.py      @tool decorator: hides tenant_id, sync_to_async, TOOL_ACCESS
 ├── tenant_context.py    tenant from Host, contextvar, Origin check
 ├── routing.py           path predicates used by config/asgi.py
 ├── auth.py              tenant-bound JWT decode + tenant/role/module checks
+├── assistant_actions.py journal, limits, locks, message mark for assistant write tools
+├── models.py            McpServiceCredential, AssistantActionLog
 ├── services.py          service-key provisioning and verification
 ├── http/
 │   ├── app.py           MCP ASGI app (SDK auth wiring)
@@ -388,7 +422,7 @@ backend_v2/apps/mcp_server/
 │   ├── metadata.py      per-host discovery documents
 │   └── tokens.py        JWT pair with mcp_tenant_id
 └── tools/               query logic per domain (requests, finance, directories,
-                         investments, budgets, tasks, tenant_config, integrations)
+                         investments, budgets, tasks, assistant, tenant_config, integrations)
 ```
 
 **Design split:** `server.py` defines the tool surface, access rules and the uniform error envelope; `tools/` modules hold the query logic and call into `auth.py`. Django models are imported lazily inside functions.
