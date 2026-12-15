@@ -735,7 +735,7 @@ class SendMessageToApproverTests(_AssistantTestBase):
         payload = mocked_post.call_args.kwargs["json"]
         self.assertEqual(payload["reply_to_message_id"], 5001)
         self.assertEqual(payload["recipient_id"], "455001")
-        self.assertTrue(payload["text"].startswith(PREFIX_START + "asst_dir:\n\n"))
+        self.assertTrue(payload["text"].startswith(PREFIX_START + "asst_admin:\n\n"))
         self.assertIn("&lt;b&gt;check&lt;/b&gt;", payload["text"])
         log = self._logs().get()
         self.assertEqual(log.result, AssistantActionLog.RESULT_OK)
