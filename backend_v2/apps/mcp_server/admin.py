@@ -2,7 +2,7 @@
 from django.contrib import admin, messages
 
 from apps.common.admin_labels import set_portal_labels
-from apps.mcp_server.models import McpServiceCredential
+from apps.mcp_server.models import AssistantActionLog, McpServiceCredential
 from apps.mcp_server.services import provision_service_credential, sync_tenant_access
 
 
@@ -44,3 +44,28 @@ class McpServiceCredentialAdmin(admin.ModelAdmin):
 
 
 set_portal_labels(McpServiceCredential, "Сервисный ключ MCP", "Сервисные ключи MCP")
+
+
+@admin.register(AssistantActionLog)
+class AssistantActionLogAdmin(admin.ModelAdmin):
+    """Read-only audit trail of assistant write tools (apps/mcp_server/assistant_actions.py)."""
+
+    list_display = (
+        "id", "created_at", "tenant", "action", "result", "channel", "actor_user",
+        "target_type", "target_id", "recipient_user", "delivery_attempted",
+    )
+    list_filter = ("action", "result", "channel")
+    list_select_related = ("tenant", "actor_user", "recipient_user")
+    ordering = ("-created_at", "-id")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+set_portal_labels(AssistantActionLog, "Действие ассистента", "Действия ассистента")

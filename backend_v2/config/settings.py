@@ -319,6 +319,21 @@ MCP_ALLOWED_ORIGINS = [
     if o.strip()
 ]
 
+# MCP assistant write tools (apps/mcp_server/assistant_actions.py). Daily windows are Asia/Tashkent days;
+# limits count every gateway attempt. Emergency stop: set MSG/RESEND/COMMENT *_PER_TENANT_DAY and
+# MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY to 0 and restart backend_v2.
+MCP_ASSISTANT_MSG_PER_REQUEST_RECIPIENT_DAY = int(os.getenv("MCP_ASSISTANT_MSG_PER_REQUEST_RECIPIENT_DAY", "3"))
+MCP_ASSISTANT_MSG_PER_RECIPIENT_DAY = int(os.getenv("MCP_ASSISTANT_MSG_PER_RECIPIENT_DAY", "20"))
+MCP_ASSISTANT_MSG_PER_TENANT_DAY = int(os.getenv("MCP_ASSISTANT_MSG_PER_TENANT_DAY", "100"))
+MCP_ASSISTANT_MSG_RECIPIENT_COOLDOWN_SECONDS = int(os.getenv("MCP_ASSISTANT_MSG_RECIPIENT_COOLDOWN_SECONDS", "60"))
+MCP_ASSISTANT_MESSAGE_MAX_CHARS = int(os.getenv("MCP_ASSISTANT_MESSAGE_MAX_CHARS", "1000"))
+MCP_ASSISTANT_RESEND_PER_TENANT_DAY = int(os.getenv("MCP_ASSISTANT_RESEND_PER_TENANT_DAY", "50"))
+MCP_ASSISTANT_ACTIONS_MAX_DAYS = int(os.getenv("MCP_ASSISTANT_ACTIONS_MAX_DAYS", "90"))
+MCP_ASSISTANT_COMMENT_PER_TENANT_DAY = int(os.getenv("MCP_ASSISTANT_COMMENT_PER_TENANT_DAY", "50"))
+# notify_me: messages to the caller's own Telegram chat, per user per day across tenants.
+MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY = int(os.getenv("MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY", "10"))
+MCP_ASSISTANT_NOTIFY_ME_MAX_CHARS = int(os.getenv("MCP_ASSISTANT_NOTIFY_ME_MAX_CHARS", "4000"))
+
 MESSAGING_GATEWAY_SEND_URL = os.getenv("MESSAGING_GATEWAY_SEND_URL", "").strip()
 MESSAGING_GATEWAY_ADMIN_URL = os.getenv("MESSAGING_GATEWAY_ADMIN_URL", "http://tg_gateway:8080").strip()
 # Platform-neutral actions for tg-gateway (tenant-wide; subdomain only scopes HTTP API / tenant row).

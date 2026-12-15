@@ -1871,6 +1871,14 @@ EXPECTED_TOOL_ACCESS = {
     "list_module_configs": ("admin_or_director", None, False),
     "list_user_roles": ("admin", None, False),
     "list_memberships": ("admin", None, False),
+    "get_request_holders": ("module", "requests", True),
+    "resend_request_approval_card": ("module", "requests", True),
+    "send_message_to_approver": ("module", "requests", True),
+    "add_request_comment": ("module", "requests", True),
+    "resend_invest_return_approval_card": ("module", "investments", True),
+    "resend_project_investment_approval_card": ("module", "investments", True),
+    "list_assistant_actions": ("admin_or_director", None, False),
+    "notify_me": ("admin_or_director", None, False),
 }
 
 
@@ -1903,8 +1911,14 @@ class ToolReadOnlyHintTests(TestCase):
     READ_TOOLS = [
         "list_requests", "get_request", "get_pnl_report",
         "list_invest_returns", "list_my_tasks", "get_current_tenant",
+        "get_request_holders", "list_assistant_actions",
     ]
-    WRITE_TOOLS = ["create_task", "update_task_status", "add_task_comment", "edit_task", "delete_task"]
+    WRITE_TOOLS = [
+        "create_task", "update_task_status", "add_task_comment", "edit_task", "delete_task",
+        "resend_request_approval_card", "resend_invest_return_approval_card",
+        "resend_project_investment_approval_card", "send_message_to_approver", "add_request_comment",
+        "notify_me",
+    ]
 
     def _tools(self):
         from apps.mcp_server.server import mcp
