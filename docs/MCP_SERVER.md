@@ -86,9 +86,9 @@ A tool is listed and callable when its rule allows the user in this company. Mod
 | module `tasks` + admin/director | `create_task` |
 | module `vendors` | `list_vendors` |
 | module `wallets` | `list_wallets` |
-| module `requests` + admin/director | `get_request_holders`, `resend_request_approval_card`, `send_message_to_approver`, `add_request_comment` |
-| module `investments` + admin/director | `resend_invest_return_approval_card`, `resend_project_investment_approval_card` |
-| admin or director | `list_active_users`, `get_tenant_info`, `list_module_configs`, `notify_me`, `list_assistant_actions` |
+| module `requests` + admin | `get_request_holders`, `resend_request_approval_card`, `send_message_to_approver`, `add_request_comment` |
+| module `investments` + admin | `resend_invest_return_approval_card`, `resend_project_investment_approval_card` |
+| admin or director | `list_active_users`, `get_tenant_info`, `list_module_configs` |
 | admin | `list_user_roles`, `list_memberships` |
 
 The map lives in the `@tool(access=...)` decorators in `server.py` and is pinned by `McpToolAccessRegistryTests`. Tool functions in `tools/*.py` still check access themselves (`require_module_access` etc.) as a second line of defence.
@@ -248,7 +248,7 @@ Response shape (`aggregate=true`): same four keys, each `{ total, count, by_mont
 
 - `list_active_users()` — active members with roles (`id`, `full_name`, `username`, `roles`); admin or director.
 
-### 7.14 Assistant actions — admin/director
+### 7.14 Assistant actions — admin only
 
 Write tools for an AI assistant (`tools/assistant.py`, `assistant_actions.py`). Use only on a direct instruction from the user. Every call (ok, error or limited) is written to the journal `AssistantActionLog` (migration `0002`, read-only in Django admin).
 
@@ -258,7 +258,7 @@ Write tools for an AI assistant (`tools/assistant.py`, `assistant_actions.py`). 
 - `send_message_to_approver(request_id, user_id, text)` — reply to the approver's card in their private chat (needs `can_message=true`); text up to 1000 characters, HTML escaped, starts with the mark `Ассистент Kolberg по поручению <name>:`.
 - `add_request_comment(request_id, body)` — comment on a request with the prefix `Ассистент: `, written under the current user (for a service key — its service user). Module `requests`.
 - `notify_me(text)` — message to the caller's own private Telegram chat only; HTML as in bot notifications (`<b>`, `<i>`), up to 4000 characters.
-- `list_assistant_actions(request_id, days, action, limit)` — read-only journal, newest first (`days` 1–90, `limit` 1–200); `result` is `ok | error | limited`. Any admin/director of the company sees all rows, including full message texts.
+- `list_assistant_actions(request_id, days, action, limit)` — read-only journal, newest first (`days` 1–90, `limit` 1–200); `result` is `ok | error | limited`. Any admin of the company sees all rows, including full message texts.
 
 Limits count Asia/Tashkent days and every attempt that reached the side effect. Exceeding a limit returns an error (`... limit reached ...`) and is journaled as `limited`. Checks run under `pg_advisory_xact_lock`, so parallel calls cannot bypass them; if the journal row cannot be written, nothing is sent.
 

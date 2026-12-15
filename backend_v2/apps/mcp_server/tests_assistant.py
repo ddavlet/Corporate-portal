@@ -78,7 +78,7 @@ class _AssistantTestBase(TestCase):
         self.approver = self._member(
             "asst_appr", TenantUserRole.ROLE_APPROVER, telegram_chat_id=455001, full_name="Ivan Approver"
         )
-        self._as(self.director)
+        self._as(self.admin)
 
     def tearDown(self):
         from apps.mcp_server.auth import set_request_token
@@ -163,26 +163,28 @@ class _AssistantTestBase(TestCase):
 
 
 class AssistantActionsServiceTests(_AssistantTestBase):
-    def test_ensure_admin_or_director_rejects_accountant(self):
-        from apps.mcp_server.assistant_actions import ensure_admin_or_director
+    def test_ensure_admin_rejects_accountant_and_director(self):
+        from apps.mcp_server.assistant_actions import ensure_admin
 
-        with self.assertRaises(PermissionError):
-            ensure_admin_or_director(self.accountant, self.tenant, "requests")
-
-    def test_ensure_admin_or_director_allows_director_and_admin(self):
-        from apps.mcp_server.assistant_actions import ensure_admin_or_director
-
-        for user in (self.director, self.admin):
+        for user in (self.accountant, self.director):
             with self.subTest(user=user.username):
-                ensure_admin_or_director(user, self.tenant, "requests")
-                ensure_admin_or_director(user, self.tenant, None)
+                with self.assertRaises(PermissionError):
+                    ensure_admin(user, self.tenant, "requests")
+                with self.assertRaises(PermissionError):
+                    ensure_admin(user, self.tenant, None)
 
-    def test_ensure_admin_or_director_rejects_disabled_module(self):
-        from apps.mcp_server.assistant_actions import ensure_admin_or_director
+    def test_ensure_admin_allows_admin(self):
+        from apps.mcp_server.assistant_actions import ensure_admin
+
+        ensure_admin(self.admin, self.tenant, "requests")
+        ensure_admin(self.admin, self.tenant, None)
+
+    def test_ensure_admin_rejects_disabled_module(self):
+        from apps.mcp_server.assistant_actions import ensure_admin
 
         TenantModuleConfig.objects.filter(tenant=self.tenant, module_key="requests").update(is_enabled=False)
         with self.assertRaises(PermissionError):
-            ensure_admin_or_director(self.director, self.tenant, "requests")
+            ensure_admin(self.admin, self.tenant, "requests")
 
     def _action_log(self):
         from apps.mcp_server.assistant_actions import action_log
@@ -372,7 +374,7 @@ class GetRequestHoldersTests(_AssistantTestBase):
         self._as(self.accountant)
         req = self._request()
         result = _server().get_request_holders(tenant_id=self.tenant.id, request_id=req.id)
-        self.assertIn("Admin or Director", result["error"])
+        self.assertIn("Admin role required", result["error"])
 
     def test_group_chat_card_cannot_be_messaged(self):
         req = self._request()
@@ -909,10 +911,10 @@ class AddRequestCommentTests(_AssistantTestBase):
         result = self._comment(req=req)
 
         comment = RequestComment.objects.get(request=req)
-        self.assertEqual(comment.created_by_id, self.director.id)
+        self.assertEqual(comment.created_by_id, self.admin.id)
         self.assertEqual(comment.body, "Ассистент: Please speed up")
         self.assertEqual(result["id"], comment.id)
-        self.assertEqual(result["author_id"], self.director.id)
+        self.assertEqual(result["author_id"], self.admin.id)
         mocked_refresh.assert_called_once()
         log = self._logs().get()
         self.assertEqual(log.result, AssistantActionLog.RESULT_OK)
@@ -971,7 +973,7 @@ class AddRequestCommentTests(_AssistantTestBase):
 class NotifyMeTests(_AssistantTestBase):
     def setUp(self):
         super().setUp()
-        User.objects.filter(pk=self.director.pk).update(telegram_chat_id=455777)
+        User.objects.filter(pk=self.admin.pk).update(telegram_chat_id=455777)
 
     def _notify(self, text="Evening digest", tenant=None):
         return _server().notify_me(tenant_id=(tenant or self.tenant).id, text=text)
@@ -991,14 +993,14 @@ class NotifyMeTests(_AssistantTestBase):
         self.assertEqual(log.action, AssistantActionLog.ACTION_NOTIFY_ME)
         self.assertEqual(log.result, AssistantActionLog.RESULT_OK)
         self.assertEqual(log.target_type, AssistantActionLog.TARGET_USER)
-        self.assertEqual(log.target_id, self.director.id)
-        self.assertEqual(log.recipient_user_id, self.director.id)
+        self.assertEqual(log.target_id, self.admin.id)
+        self.assertEqual(log.recipient_user_id, self.admin.id)
         self.assertEqual(log.telegram_message_id, 8001)
         self.assertTrue(log.delivery_attempted)
 
     @patch(GATEWAY_POST)
     def test_caller_without_telegram_chat_is_refused(self, mocked_post):
-        self._as(self.admin)
+        self._as(self._member("asst_admin_no_tg", TenantUserRole.ROLE_ADMIN))
 
         result = self._notify()
 
@@ -1013,10 +1015,10 @@ class NotifyMeTests(_AssistantTestBase):
     def test_daily_limit_per_user_across_tenants(self, mocked_post):
         mocked_post.return_value = _gateway_response(8002)
         second = self._tenant("asst-notify-second")
-        TenantMembership.objects.create(tenant=second, user=self.director, is_active=True)
-        TenantUserRole.objects.create(tenant=second, user=self.director, role=TenantUserRole.ROLE_DIRECTOR)
+        TenantMembership.objects.create(tenant=second, user=self.admin, is_active=True)
+        TenantUserRole.objects.create(tenant=second, user=self.admin, role=TenantUserRole.ROLE_ADMIN)
         self.assertNotIn("error", self._notify())
-        self._as(self.director, tenant=second)
+        self._as(self.admin, tenant=second)
         self.assertNotIn("error", self._notify(tenant=second))
 
         result = self._notify(tenant=second)
@@ -1082,15 +1084,28 @@ class AssistantToolVisibilityTests(_AssistantTestBase):
             with self.subTest(tool=name):
                 self.assertNotIn(name, visible)
 
-    def test_director_sees_assistant_tools(self):
-        visible = self._visible(self.director)
+    def test_admin_sees_assistant_tools(self):
+        visible = self._visible(self.admin)
         for name in ASSISTANT_TOOLS:
             with self.subTest(tool=name):
                 self.assertIn(name, visible)
 
+    def test_director_does_not_see_assistant_tools(self):
+        visible = self._visible(self.director)
+        for name in ASSISTANT_TOOLS:
+            with self.subTest(tool=name):
+                self.assertNotIn(name, visible)
+
     @patch(GATEWAY_POST)
     def test_direct_write_call_by_accountant_is_refused_and_logged_once(self, mocked_post):
-        self._as(self.accountant)
+        self._assert_direct_writes_refused(self.accountant, mocked_post)
+
+    @patch(GATEWAY_POST)
+    def test_direct_write_call_by_director_is_refused_and_logged_once(self, mocked_post):
+        self._assert_direct_writes_refused(self.director, mocked_post)
+
+    def _assert_direct_writes_refused(self, user, mocked_post):
+        self._as(user)
         req = self._request()
         approval = self._approval(req, card=self._card())
         server = _server()
@@ -1111,7 +1126,7 @@ class AssistantToolVisibilityTests(_AssistantTestBase):
                 self.assertEqual(self._logs().count(), index)
                 last = self._logs().last()
                 self.assertEqual(last.result, AssistantActionLog.RESULT_ERROR)
-                self.assertEqual(last.actor_user_id, self.accountant.id)
+                self.assertEqual(last.actor_user_id, user.id)
         mocked_post.assert_not_called()
         self.assertFalse(RequestComment.objects.exists())
 

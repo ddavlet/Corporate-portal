@@ -1,7 +1,7 @@
 """MCP tools for the AI assistant: who holds a request, card resends, messages to
 approvers, notes to the caller (notify_me), request comments and the journal of these actions.
 
-Writing tools follow one order: resolve_caller -> action_log -> ensure_admin_or_director,
+Writing tools follow one order: resolve_caller -> action_log -> ensure_admin,
 so every call that reaches the tenant leaves exactly one AssistantActionLog row.
 Shared plumbing (journal, limits, marks) lives in apps/mcp_server/assistant_actions.py.
 """
@@ -25,7 +25,7 @@ from apps.mcp_server.assistant_actions import (
     check_notify_me_limit,
     check_resend_tenant_limit,
     display_name,
-    ensure_admin_or_director,
+    ensure_admin,
     message_prefix,
     reserve_delivery,
     resolve_caller,
@@ -33,7 +33,7 @@ from apps.mcp_server.assistant_actions import (
     tenant_lock_key,
     user_lock_key,
 )
-from apps.mcp_server.auth import require_admin_or_director, require_module_access
+from apps.mcp_server.auth import require_admin_access, require_module_access
 from apps.mcp_server.models import AssistantActionLog
 from apps.mcp_server.utils import json_safe
 
@@ -66,7 +66,7 @@ def _card_in_private_chat(tm, user) -> bool:
 def get_request_holders(tenant_id: int, request_id: int) -> dict[str, Any]:
     """Pending approvers of the current step of a request, with their card state."""
     user, tenant = require_module_access(tenant_id, REQUESTS_MODULE)
-    ensure_admin_or_director(user, tenant, None)
+    ensure_admin(user, tenant, None)
 
     from apps.modules.requests.models import Approval
     from apps.modules.telegram_approvals.services import (
@@ -129,7 +129,7 @@ def list_assistant_actions(
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     """Journal of assistant write actions in this tenant, newest first."""
-    _, tenant = require_admin_or_director(tenant_id)
+    _, tenant = require_admin_access(tenant_id)
 
     max_days = settings.MCP_ASSISTANT_ACTIONS_MAX_DAYS
     days = int(days)
@@ -207,7 +207,7 @@ def resend_request_approval_card(tenant_id: int, request_id: int, approval_id: i
         target_id=request_id,
         approval_id=approval_id,
     ) as entry:
-        ensure_admin_or_director(user, tenant, REQUESTS_MODULE)
+        ensure_admin(user, tenant, REQUESTS_MODULE)
         check_resend_tenant_limit(tenant=tenant)
 
         from apps.modules.requests.models import Approval
@@ -250,7 +250,7 @@ def _resend_invest_card(*, tenant_id: int, approval_id: int, action: str, target
         target_id=None,
         approval_id=approval_id,
     ) as entry:
-        ensure_admin_or_director(user, tenant, INVESTMENTS_MODULE)
+        ensure_admin(user, tenant, INVESTMENTS_MODULE)
         check_resend_tenant_limit(tenant=tenant)
 
         approval = model.objects.filter(pk=approval_id, tenant=tenant).select_related("approver_user").first()
@@ -343,7 +343,7 @@ def send_message_to_approver(tenant_id: int, request_id: int, user_id: int, text
         target_type=AssistantActionLog.TARGET_REQUEST,
         target_id=request_id,
     ) as entry:
-        ensure_admin_or_director(user, tenant, REQUESTS_MODULE)
+        ensure_admin(user, tenant, REQUESTS_MODULE)
 
         from django.contrib.auth import get_user_model
 
@@ -448,7 +448,7 @@ def notify_me(tenant_id: int, text: str) -> dict[str, Any]:
         target_type=AssistantActionLog.TARGET_USER,
         target_id=user.pk,
     ) as entry:
-        ensure_admin_or_director(user, tenant, None)
+        ensure_admin(user, tenant, None)
 
         from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
         from apps.modules.telegram_approvals.services import TelegramDispatcher
@@ -499,7 +499,7 @@ def add_request_comment(tenant_id: int, request_id: int, body: str) -> dict[str,
         target_type=AssistantActionLog.TARGET_REQUEST,
         target_id=request_id,
     ) as entry:
-        ensure_admin_or_director(user, tenant, REQUESTS_MODULE)
+        ensure_admin(user, tenant, REQUESTS_MODULE)
 
         from apps.modules.requests.models import RequestComment
         from apps.modules.telegram_approvals.services import refresh_request_messages

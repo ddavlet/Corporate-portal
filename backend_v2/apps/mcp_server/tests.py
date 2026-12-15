@@ -1871,14 +1871,14 @@ EXPECTED_TOOL_ACCESS = {
     "list_module_configs": ("admin_or_director", None, False),
     "list_user_roles": ("admin", None, False),
     "list_memberships": ("admin", None, False),
-    "get_request_holders": ("module", "requests", True),
-    "resend_request_approval_card": ("module", "requests", True),
-    "send_message_to_approver": ("module", "requests", True),
-    "add_request_comment": ("module", "requests", True),
-    "resend_invest_return_approval_card": ("module", "investments", True),
-    "resend_project_investment_approval_card": ("module", "investments", True),
-    "list_assistant_actions": ("admin_or_director", None, False),
-    "notify_me": ("admin_or_director", None, False),
+    "get_request_holders": ("module_admin", "requests", False),
+    "resend_request_approval_card": ("module_admin", "requests", False),
+    "send_message_to_approver": ("module_admin", "requests", False),
+    "add_request_comment": ("module_admin", "requests", False),
+    "resend_invest_return_approval_card": ("module_admin", "investments", False),
+    "resend_project_investment_approval_card": ("module_admin", "investments", False),
+    "list_assistant_actions": ("admin", None, False),
+    "notify_me": ("admin", None, False),
 }
 
 

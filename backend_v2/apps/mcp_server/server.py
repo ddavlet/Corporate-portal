@@ -102,7 +102,7 @@ Revenues (list_cash_revenues, list_bank_revenues, list_card_revenues) are not
 covered by requests and can be queried directly at any time.
 
 ════════════════════════════════════════════════════════════
-ASSISTANT ACTIONS (admin / director only)
+ASSISTANT ACTIONS (tenant admin only)
 ════════════════════════════════════════════════════════════
 Use the writing tools below ONLY on a direct instruction from the user in
 this conversation; never on your own initiative. The only exception is
@@ -1513,7 +1513,7 @@ def list_memberships(tenant_id: int) -> list:
 # Assistant actions — logic in tools/assistant.py and assistant_actions.py
 # ---------------------------------------------------------------------------
 
-@tool(access=Access.module("requests", admin_or_director=True), read_only=True)
+@tool(access=Access.module_admin("requests"), read_only=True)
 def get_request_holders(tenant_id: int, request_id: int) -> dict:
     """Who holds a request now: pending approvers of its current step.
 
@@ -1533,7 +1533,7 @@ def get_request_holders(tenant_id: int, request_id: int) -> dict:
         return _err(f"Unexpected error: {e}")
 
 
-@tool(access=Access.module("requests", admin_or_director=True))
+@tool(access=Access.module_admin("requests"))
 def resend_request_approval_card(tenant_id: int, request_id: int, approval_id: int) -> dict:
     """Re-send the Telegram approval card of a pending approver of a request.
 
@@ -1555,7 +1555,7 @@ def resend_request_approval_card(tenant_id: int, request_id: int, approval_id: i
         return _err(f"Unexpected error: {e}")
 
 
-@tool(access=Access.module("investments", admin_or_director=True))
+@tool(access=Access.module_admin("investments"))
 def resend_invest_return_approval_card(tenant_id: int, approval_id: int) -> dict:
     """Re-send the Telegram card of a pending investment payout approval.
 
@@ -1574,7 +1574,7 @@ def resend_invest_return_approval_card(tenant_id: int, approval_id: int) -> dict
         return _err(f"Unexpected error: {e}")
 
 
-@tool(access=Access.module("investments", admin_or_director=True))
+@tool(access=Access.module_admin("investments"))
 def resend_project_investment_approval_card(tenant_id: int, approval_id: int) -> dict:
     """Re-send the Telegram card of a pending project investment approval.
 
@@ -1595,7 +1595,7 @@ def resend_project_investment_approval_card(tenant_id: int, approval_id: int) ->
         return _err(f"Unexpected error: {e}")
 
 
-@tool(access=Access.module("requests", admin_or_director=True))
+@tool(access=Access.module_admin("requests"))
 def send_message_to_approver(tenant_id: int, request_id: int, user_id: int, text: str) -> dict:
     """Send a short message to an approver as a reply to their approval card.
 
@@ -1621,7 +1621,7 @@ def send_message_to_approver(tenant_id: int, request_id: int, user_id: int, text
         return _err(f"Unexpected error: {e}")
 
 
-@tool(access=Access.module("requests", admin_or_director=True))
+@tool(access=Access.module_admin("requests"))
 def add_request_comment(tenant_id: int, request_id: int, body: str) -> dict:
     """Add a comment to a request, marked as written by the assistant.
 
@@ -1640,7 +1640,7 @@ def add_request_comment(tenant_id: int, request_id: int, body: str) -> dict:
         return _err(f"Unexpected error: {e}")
 
 
-@tool(access=Access.admin_or_director())
+@tool(access=Access.admin())
 def notify_me(tenant_id: int, text: str) -> dict:
     """Send a message to YOUR OWN private Telegram chat through the company bot.
 
@@ -1660,7 +1660,7 @@ def notify_me(tenant_id: int, text: str) -> dict:
         return _err(f"Unexpected error: {e}")
 
 
-@tool(access=Access.admin_or_director(), read_only=True)
+@tool(access=Access.admin(), read_only=True)
 def list_assistant_actions(
     tenant_id: int,
     request_id: int = 0,

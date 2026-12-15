@@ -12,7 +12,7 @@ _ADMIN_OR_DIRECTOR = frozenset({TenantUserRole.ROLE_ADMIN, TenantUserRole.ROLE_D
 
 @dataclass(frozen=True)
 class Access:
-    kind: str  # "always" | "module" | "admin" | "admin_or_director"
+    kind: str  # "always" | "module" | "module_admin" | "admin" | "admin_or_director"
     module_key: str | None = None
     require_admin_or_director: bool = False
 
@@ -23,6 +23,11 @@ class Access:
     @classmethod
     def module(cls, key: str, *, admin_or_director: bool = False) -> "Access":
         return cls("module", key, admin_or_director)
+
+    @classmethod
+    def module_admin(cls, key: str) -> "Access":
+        """Module must be enabled and allowed for the role, and the user must be a tenant admin."""
+        return cls("module_admin", key)
 
     @classmethod
     def admin(cls) -> "Access":
@@ -43,6 +48,8 @@ class Access:
             return False
         if not roles & ROLE_MODULE_ACCESS.get(self.module_key, set()):
             return False
+        if self.kind == "module_admin":
+            return TenantUserRole.ROLE_ADMIN in roles
         return not self.require_admin_or_director or bool(roles & _ADMIN_OR_DIRECTOR)
 
 

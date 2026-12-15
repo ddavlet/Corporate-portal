@@ -1,7 +1,7 @@
 """
 Shared plumbing for the assistant write tools (apps/mcp_server/tools/assistant.py).
 
-- resolve_caller / ensure_admin_or_director: token + membership first, then the role
+- resolve_caller / ensure_admin: token + membership first, then the role
   check inside action_log, so a role denial is journaled as an error.
 - action_log: writes exactly one AssistantActionLog row per writing tool call.
 - reserve_delivery: under a transaction-scoped advisory lock, checks a limit and writes
@@ -58,8 +58,8 @@ def resolve_caller(tenant_id: int):
     return auth.require_member(tenant_id)
 
 
-def ensure_admin_or_director(user, tenant, module_key: str | None) -> None:
-    """Module (when given) must be enabled and allowed, and the user must be admin or director."""
+def ensure_admin(user, tenant, module_key: str | None) -> None:
+    """Module (when given) must be enabled and allowed, and the user must be a tenant admin."""
     from apps.tenants.models import TenantUserRole
     from apps.tenants.permissions import has_effective_module_access
 
@@ -71,9 +71,9 @@ def ensure_admin_or_director(user, tenant, module_key: str | None) -> None:
     if not TenantUserRole.objects.filter(
         tenant=tenant,
         user=user,
-        role__in=[TenantUserRole.ROLE_ADMIN, TenantUserRole.ROLE_DIRECTOR],
+        role=TenantUserRole.ROLE_ADMIN,
     ).exists():
-        raise PermissionError("Admin or Director role required for this operation")
+        raise PermissionError("Admin role required for this operation")
 
 
 def caller_context(user) -> tuple[str, str]:
