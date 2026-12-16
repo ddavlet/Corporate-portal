@@ -58,15 +58,22 @@ def validate_request_attachment_uploads(uploads, *, existing_count: int = 0) -> 
             raise ValidationError({"file": "File is too large. Max allowed size is 10 MB."})
 
 
+def request_attachment_storage_path(*, request_obj: Request, filename: str) -> str:
+    """Storage-relative path for a request attachment: requests/<tenant_id>/<request_id>/<filename>."""
+    if not request_obj.tenant_id or not request_obj.id:
+        raise ValidationError({"detail": "Cannot resolve tenant_id/request_id for storage."})
+    return f"requests/{request_obj.tenant_id}/{request_obj.id}/{filename}"
+
+
 def store_request_attachment(*, request_obj: Request, upload, user) -> RequestAttachment:
     """
     Save an already-validated upload under requests/<tenant_id>/<request_id>/<filename>,
     create its RequestAttachment row and fill Request.file_link if it is still empty.
     """
-    if not request_obj.tenant_id or not request_obj.id:
-        raise ValidationError({"detail": "Cannot resolve tenant_id/request_id for storage."})
     filename = sanitize_attachment_filename(upload)
-    saved_name = default_storage.save(f"requests/{request_obj.tenant_id}/{request_obj.id}/{filename}", upload)
+    saved_name = default_storage.save(
+        request_attachment_storage_path(request_obj=request_obj, filename=filename), upload
+    )
     attachment = RequestAttachment.objects.create(
         request=request_obj,
         tenant_id=request_obj.tenant_id,

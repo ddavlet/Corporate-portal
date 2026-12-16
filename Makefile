@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
 
 help:
 	@echo ""
@@ -58,6 +58,8 @@ help:
 	@echo "  make redispatch-unsent-approval-cards TENANT=5 — dry-run: заявки, ждущие карточку согласования, которая не была отправлена в Telegram"
 	@echo "  make redispatch-unsent-approval-cards TENANT=5 DATE_FROM=2026-09-18 DATE_TO=2026-09-19 PAYMENT_TYPE=\"Наличные,Перечисление\" — то же, с фильтрами (TENANT/PAYMENT_TYPE — через запятую; без TENANT — все тенанты)"
 	@echo "  make redispatch-unsent-approval-cards TENANT=5 APPLY=1 — то же самое, но с отправкой карточек"
+	@echo "  make migrate-sftp-request-files [TENANT=neuron] [APPLY=1] [RELOAD=1] — dry-run: перенести старые файлы заявок (getfile n8n) из SFTP-папки в хранилище портала; RELOAD=1 — перезалить копию SFTP в контейнер"
+	@echo "  make migrate-sftp-request-files-report — список файлов SFTP, которые можно удалить (deletable.txt), и число перенесённых заявок"
 	@echo "  make repair-id-sequences [APPLY=1] — dry-run: таблицы, где id-последовательность отстала от max(id) (после импорта n8n с явными id)"
 	@echo "  make import-kapitalbank REFRESH_ACCOUNTS=1 TENANT=kp — список счетов тенанта из банка (новые — «ожидает решения»)"
 	@echo "  make import-kapitalbank MODE=manual TENANT=kp DATE_FROM=2026-10-21 DATE_TO=2026-10-26 DRY_RUN=1 — пробная загрузка выписки без записи"
@@ -407,6 +409,38 @@ backfill-cash-withdrawals:
 	ssh $(SERVER) "cd $(REMOTE_DIR) && \
 		docker compose --env-file ./.env exec -T backend_v2 \
 		python manage.py backfill_cash_withdrawal_receipts --tenant=$(TENANT) --since=$(SINCE) $(if $(APPLY),--apply,) $(if $(NO_SEND),--no-send,)"
+
+# ── 7d-8c2. Перенос старых файлов заявок из SFTP-папки n8n в хранилище портала (dry-run по умолчанию) ──
+# Если в контейнере нет /tmp/sftp_import (или задан RELOAD=1), туда заново заливаются подпапки lemonfit lemonfit2 neuron
+# из /home/sftpuser/upload: распаковка в .part, проверка <subdomain>/requests у всех трёх, затем mv.
+# Из SFTP-папки ничего не удаляется. Журнал (migrated.tsv) и список для удаления (deletable.txt) — в /app/media/_sftp_migration.
+# make migrate-sftp-request-files [TENANT=neuron] [APPLY=1] [RELOAD=1]
+SFTP_DC         := docker compose --env-file ./.env exec -T backend_v2
+SFTP_IMPORT     := /tmp/sftp_import
+SFTP_REPORT_DIR := /app/media/_sftp_migration
+migrate-sftp-request-files:
+	ssh $(SERVER) "cd $(REMOTE_DIR) && bash -o pipefail -c \" \
+		set -e; \
+		$(if $(RELOAD),$(SFTP_DC) rm -rf $(SFTP_IMPORT) $(SFTP_IMPORT).part;,) \
+		if ! $(SFTP_DC) test -d $(SFTP_IMPORT); then \
+			$(SFTP_DC) rm -rf $(SFTP_IMPORT).part; \
+			sudo -n tar -C /home/sftpuser/upload -cf - lemonfit lemonfit2 neuron \
+				| $(SFTP_DC) sh -c 'mkdir -p $(SFTP_IMPORT).part && tar --no-same-owner -C $(SFTP_IMPORT).part -xf -' \
+				|| { $(SFTP_DC) rm -rf $(SFTP_IMPORT).part; echo 'SFTP upload failed' >&2; exit 1; }; \
+			$(SFTP_DC) sh -c 'test -d $(SFTP_IMPORT).part/lemonfit/requests \
+				&& test -d $(SFTP_IMPORT).part/lemonfit2/requests \
+				&& test -d $(SFTP_IMPORT).part/neuron/requests \
+				&& mv $(SFTP_IMPORT).part $(SFTP_IMPORT) \
+				|| { rm -rf $(SFTP_IMPORT).part; echo incomplete SFTP upload >&2; exit 1; }'; \
+		fi; \
+		$(SFTP_DC) python manage.py migrate_sftp_request_files --source=$(SFTP_IMPORT) --report-dir=$(SFTP_REPORT_DIR) \
+			$(if $(TENANT),--tenant=$(TENANT),) $(if $(APPLY),--apply,) \""
+
+# Что можно удалить из SFTP-папки (deletable.txt) и сколько заявок перенесено (migrated.tsv)
+# make migrate-sftp-request-files-report
+migrate-sftp-request-files-report:
+	ssh $(SERVER) "cd $(REMOTE_DIR) && \
+		$(SFTP_DC) sh -c 'cat $(SFTP_REPORT_DIR)/deletable.txt; wc -l $(SFTP_REPORT_DIR)/migrated.tsv'"
 
 # ── 7d-8d. Сдвинуть отставшие id-последовательности за max(id) (dry-run по умолчанию) ──
 # Импорт n8n с явными id не двигает последовательность → следующая обычная вставка падает на дубликате pk.
