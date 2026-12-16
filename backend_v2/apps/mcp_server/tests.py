@@ -2273,12 +2273,28 @@ def _rpc_payload(response):
 
 
 @override_settings(MCP_HTTP_ENABLED=True, BASE_DOMAIN="kolberg.uz", MCP_ALLOWED_ORIGINS=["https://claude.ai"])
+def _fresh_mcp_http_app():
+    """Drop the lazy MCP ASGI app so the next lifespan gets a new session manager.
+
+    The SDK session manager may run only once per instance; two end-to-end tests in
+    one process would otherwise share it and the second startup fails.
+    """
+    import apps.mcp_server.http.app as http_app
+    from apps.mcp_server.server import mcp
+
+    http_app._mcp_asgi_app = None
+    if hasattr(mcp, "_session_manager"):
+        mcp._session_manager = None
+
+
 class McpEndToEndOAuthFlowTests(TestCase):
     """The whole connector path through the real SDK app with its lifespan running:
     register → authorize (RFC 8707 resource) → token → tools/list (filtered) →
     tools/call of a visible and of a hidden tool, all on a tenant host."""
 
     def setUp(self):
+        _fresh_mcp_http_app()
+        self.addCleanup(_fresh_mcp_http_app)
         from django.contrib.auth import get_user_model
         from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 

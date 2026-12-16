@@ -229,7 +229,8 @@ class CompanyResolutionTests(TestCase):
         self.user.is_active = False
         self.user.save(update_fields=["is_active"])
         self.assertEqual(available_companies(self.user.id), [])
-        with self.assertRaisesRegex(PermissionError, "No company"):
+        # A named company gets the same "not available" error as an unknown one (no enumeration).
+        with self.assertRaisesRegex(PermissionError, "is not available. Available: none"):
             resolve_call_company(self.user.id, "cr-a")
         with self.assertRaisesRegex(PermissionError, "No company"):
             resolve_call_company(self.user.id, None)
@@ -542,6 +543,10 @@ class SharedHostAssistantLimitsTests(TestCase):
     REFRESH = "apps.modules.telegram_approvals.services.refresh_request_messages"
 
     def setUp(self):
+        from apps.mcp_server.tests import _fresh_mcp_http_app
+
+        _fresh_mcp_http_app()
+        self.addCleanup(_fresh_mcp_http_app)
         self.user = User.objects.create_user(username="asst-shared")
         self.a = _tenant("al-a", modules=("requests",))
         self.c = _tenant("al-c", modules=("requests",))
