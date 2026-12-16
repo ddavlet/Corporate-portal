@@ -1519,6 +1519,10 @@ EXPECTED_TOOL_ACCESS = {
     "resend_project_investment_approval_card": ("module_admin", "investments", False),
     "list_assistant_actions": ("admin", None, False),
     "notify_me": ("admin", None, False),
+    "find_company_user": ("admin", None, False),
+    "send_message_to_user": ("admin", None, False),
+    "reject_request": ("module_admin", "requests", False),
+    "link_expense_to_request": ("module_admin", "requests", False),
 }
 
 
@@ -1552,12 +1556,13 @@ class ToolReadOnlyHintTests(TestCase):
         "list_requests", "get_request", "get_pnl_report",
         "list_invest_returns", "list_my_tasks", "get_current_tenant",
         "get_request_holders", "list_assistant_actions", "list_my_companies",
+        "find_company_user",
     ]
     WRITE_TOOLS = [
         "create_task", "update_task_status", "add_task_comment", "edit_task", "delete_task",
         "resend_request_approval_card", "resend_invest_return_approval_card",
         "resend_project_investment_approval_card", "send_message_to_approver", "add_request_comment",
-        "notify_me",
+        "notify_me", "send_message_to_user", "reject_request", "link_expense_to_request",
     ]
 
     def _tools(self):

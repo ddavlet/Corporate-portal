@@ -35,6 +35,7 @@ from apps.mcp_server.tools import (
     notes as note_tools,
     search as search_tools,
     assistant as assistant_tools,
+    assistant_writes as assistant_write_tools,
 )
 
 
@@ -138,7 +139,8 @@ Everything is read-only except these tools:
   • tasks: create_task, update_task_status, add_task_comment, edit_task, delete_task;
   • assistant actions: resend_request_approval_card,
     resend_invest_return_approval_card, resend_project_investment_approval_card,
-    send_message_to_approver, add_request_comment, notify_me.
+    send_message_to_approver, add_request_comment, notify_me;
+  • confirmed actions: send_message_to_user, reject_request, link_expense_to_request.
 
 ════════════════════════════════════════════════════════════
 CRITICAL: SOURCE OF TRUTH FOR EXPENSES
@@ -190,6 +192,26 @@ notify_me: on your own you may write only to the user (yourself as caller).
      HTML formatting as in bot notifications; 10 per day per user.
   6. Next day: list_assistant_actions(request_id=..., days=...) to see what
      was done and then check the request again for a reaction.
+
+════════════════════════════════════════════════════════════
+CONFIRMED ACTIONS (live tenant admin with Telegram only)
+════════════════════════════════════════════════════════════
+send_message_to_user, reject_request and link_expense_to_request change data
+or reach people. Use them only on the owner's instruction, and always in two
+steps:
+  1. Call with dry_run=true (the default): nothing changes. Tell the owner
+     exactly what will change: the recipient and the text, the request and
+     its current step, or the expense, the request, every discrepancy, the
+     current links and the warnings.
+  2. Call again with the same arguments and dry_run=false ONLY after the
+     owner's explicit "yes" to that preview. If anything differs from the
+     preview, show the new preview first.
+Never set allow_mismatch or replace_existing on your own: only when the
+owner explicitly agreed to link despite the listed discrepancies, or to move
+the link away from another request. Without a flag the link is refused and
+the discrepancies are listed. find_company_user(query) finds the user_id of
+a member for send_message_to_user. Every call is journaled with its phase
+(preview / execute) in list_assistant_actions.
 
 ════════════════════════════════════════════════════════════
 ERRORS AND FILTERING
@@ -1753,7 +1775,7 @@ def list_assistant_actions(
     action: str = "",
     limit: int = 50,
 ) -> list:
-    """Journal of assistant actions (resends, messages, notes, comments), newest first.
+    """Journal of assistant actions (resends, messages, notes, comments, confirmed actions), newest first.
 
     Use it the next day to see what was done and whether it went through.
     result: ok | error | limited.
@@ -1763,7 +1785,9 @@ def list_assistant_actions(
         days: Look back this many days (1–90, default 7).
         action: resend_request_card | resend_invest_return_card |
             resend_project_investment_card | send_message | add_comment |
-            notify_me (empty = all).
+            notify_me | reject_request | send_user_message | link_expense |
+            find_user (empty = all). phase: preview | execute for the
+            confirmed actions.
         limit: Max rows (1–200, default 50).
     """
     try:
@@ -1774,3 +1798,119 @@ def list_assistant_actions(
         return _list_err(str(e))
     except Exception as e:
         return _list_err(f"Unexpected error: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Confirmed assistant actions — logic in tools/assistant_writes.py
+# ---------------------------------------------------------------------------
+
+@tool(access=Access.admin(), read_only=True)
+def find_company_user(tenant_id: int, query: str, limit: int = 20) -> list:
+    """Find active members of this company by name or username (case-insensitive).
+
+    Returns user_id, name, username, roles, has_telegram. Use the user_id in
+    send_message_to_user.
+
+    Args:
+        query: Part of the full name or username.
+        limit: Max rows (1–50, default 20).
+    """
+    try:
+        return assistant_write_tools.find_company_user(tenant_id=tenant_id, query=query, limit=limit)
+    except (PermissionError, ValueError) as e:
+        return _list_err(str(e))
+    except Exception as e:
+        return _list_err(f"Unexpected error: {e}")
+
+
+@tool(access=Access.admin())
+def send_message_to_user(tenant_id: int, user_id: int, text: str, dry_run: bool = True) -> dict:
+    """Send a message to a company member's private Telegram chat via the company bot.
+
+    Only on the owner's instruction. dry_run=true (default) changes nothing and
+    shows the recipient, the bot and the final text with the fixed assistant
+    mark; call with dry_run=false only after the owner's "yes". Same daily
+    limits and pause as send_message_to_approver; "Message limit reached"
+    means stop. Journaled.
+
+    Args:
+        user_id: Recipient user ID (from find_company_user).
+        text: Message text, plain text (HTML is escaped), up to 1000 characters.
+        dry_run: true = preview only, false = send.
+    """
+    try:
+        return assistant_write_tools.send_message_to_user(
+            tenant_id=tenant_id, user_id=user_id, text=text, dry_run=dry_run
+        )
+    except (PermissionError, ValueError) as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Unexpected error: {e}")
+
+
+@tool(access=Access.module_admin("requests"))
+def reject_request(tenant_id: int, request_id: int, reason: str, dry_run: bool = True) -> dict:
+    """Reject a request in work on your behalf, as an admin rejection in the portal.
+
+    Only on the owner's instruction. dry_run=true (default) changes nothing and
+    shows the request, its active step and whether your approval row will be
+    added; call with dry_run=false only after the owner's "yes". The request
+    becomes REJECTED, the reason is saved as your decision comment, cards and
+    rejection hooks work as in the portal. Journaled.
+
+    Args:
+        request_id: Request ID.
+        reason: Rejection reason, 1–1000 characters.
+        dry_run: true = preview only, false = reject.
+    """
+    try:
+        return assistant_write_tools.reject_request(
+            tenant_id=tenant_id, request_id=request_id, reason=reason, dry_run=dry_run
+        )
+    except (PermissionError, ValueError) as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Unexpected error: {e}")
+
+
+@tool(access=Access.module_admin("requests"))
+def link_expense_to_request(
+    tenant_id: int,
+    request_id: int,
+    expense_type: str,
+    expense_id: int,
+    allow_mismatch: bool = False,
+    replace_existing: bool = False,
+    dry_run: bool = True,
+) -> dict:
+    """Link a paid request to a bank, cash or card expense by hand.
+
+    Only on the owner's instruction. dry_run=true (default) changes nothing and
+    shows the expense, the request, discrepancies (amount, date_window, vendor),
+    current links and warnings; call with dry_run=false only after the owner's
+    "yes". allow_mismatch / replace_existing: set ONLY when the owner explicitly
+    agreed; without them a link with discrepancies or an existing link is
+    refused. A system comment is added to the request. Journaled.
+
+    Args:
+        request_id: Paid request ID.
+        expense_type: bank | cash | card.
+        expense_id: Expense ID (from list_bank_expenses / list_cash_expenses / list_card_expenses).
+        allow_mismatch: Link despite amount / date / vendor discrepancies.
+        replace_existing: Replace the request's current link and release the expense from another request.
+        dry_run: true = preview only, false = link.
+    """
+    try:
+        return assistant_write_tools.link_expense_to_request(
+            tenant_id=tenant_id,
+            request_id=request_id,
+            expense_type=expense_type,
+            expense_id=expense_id,
+            allow_mismatch=allow_mismatch,
+            replace_existing=replace_existing,
+            dry_run=dry_run,
+        )
+    except (PermissionError, ValueError) as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Unexpected error: {e}")

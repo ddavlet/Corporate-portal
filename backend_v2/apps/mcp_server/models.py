@@ -6,11 +6,13 @@ from django.utils import timezone
 
 
 class AssistantActionLog(models.Model):
-    """One row per call of a writing assistant tool (resend, message, notify_me, comment).
+    """One row per call of a writing assistant tool (resend, message, notify_me, comment,
+    reject, user message, expense link, user search).
 
     Written by apps/mcp_server/assistant_actions.py::action_log. delivery_attempted=True means
     the call reached its side effect (gateway send or comment); the row is reserved before it,
     and daily limits count these rows. Never stores bot tokens, chat ids or gateway payloads.
+    phase: preview (dry_run, nothing changed) or execute for tools with dry_run; empty otherwise.
     """
 
     ACTION_RESEND_REQUEST_CARD = "resend_request_card"
@@ -19,6 +21,10 @@ class AssistantActionLog(models.Model):
     ACTION_SEND_MESSAGE = "send_message"
     ACTION_ADD_COMMENT = "add_comment"
     ACTION_NOTIFY_ME = "notify_me"
+    ACTION_REJECT_REQUEST = "reject_request"
+    ACTION_SEND_USER_MESSAGE = "send_user_message"
+    ACTION_LINK_EXPENSE = "link_expense"
+    ACTION_FIND_USER = "find_user"
     ACTION_CHOICES = [
         (ACTION_RESEND_REQUEST_CARD, ACTION_RESEND_REQUEST_CARD),
         (ACTION_RESEND_INVEST_RETURN_CARD, ACTION_RESEND_INVEST_RETURN_CARD),
@@ -26,6 +32,17 @@ class AssistantActionLog(models.Model):
         (ACTION_SEND_MESSAGE, ACTION_SEND_MESSAGE),
         (ACTION_ADD_COMMENT, ACTION_ADD_COMMENT),
         (ACTION_NOTIFY_ME, ACTION_NOTIFY_ME),
+        (ACTION_REJECT_REQUEST, ACTION_REJECT_REQUEST),
+        (ACTION_SEND_USER_MESSAGE, ACTION_SEND_USER_MESSAGE),
+        (ACTION_LINK_EXPENSE, ACTION_LINK_EXPENSE),
+        (ACTION_FIND_USER, ACTION_FIND_USER),
+    ]
+
+    PHASE_PREVIEW = "preview"
+    PHASE_EXECUTE = "execute"
+    PHASE_CHOICES = [
+        (PHASE_PREVIEW, PHASE_PREVIEW),
+        (PHASE_EXECUTE, PHASE_EXECUTE),
     ]
 
     RESULT_OK = "ok"
@@ -64,6 +81,8 @@ class AssistantActionLog(models.Model):
     )
     created_at = models.DateTimeField(default=timezone.now)
     action = models.CharField(max_length=40, choices=ACTION_CHOICES)
+    # db_default keeps inserts of the previous image working after a rollback.
+    phase = models.CharField(max_length=10, choices=PHASE_CHOICES, blank=True, default="", db_default="")
     result = models.CharField(max_length=10, choices=RESULT_CHOICES)
     actor_user = models.ForeignKey(
         settings.AUTH_USER_MODEL,

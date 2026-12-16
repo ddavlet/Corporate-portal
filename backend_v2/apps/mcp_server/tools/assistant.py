@@ -156,6 +156,7 @@ def list_assistant_actions(
             "id": row.id,
             "created_at": row.created_at,
             "action": row.action,
+            "phase": row.phase,
             "result": row.result,
             "actor_user_id": row.actor_user_id,
             "actor_name": display_name(row.actor_user),
