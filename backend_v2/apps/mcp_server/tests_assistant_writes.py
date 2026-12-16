@@ -115,6 +115,15 @@ class _WritesTestBase(TestCase):
         self._join(user, role, tenant)
         return user
 
+    def _app_user(self, **extra):
+        """The technical user «app» already exists (created by data migrations): reuse it."""
+        user, _ = User.objects.get_or_create(username="app")
+        if extra:
+            User.objects.filter(pk=user.pk).update(**extra)
+            user.refresh_from_db()
+        self._join(user, TenantUserRole.ROLE_ADMIN, self.tenant)
+        return user
+
     @staticmethod
     def _join(user, role, tenant):
         TenantMembership.objects.get_or_create(tenant=tenant, user=user, defaults={"is_active": True})
@@ -163,7 +172,7 @@ class LiveAdminGuardTests(_WritesTestBase):
                     self._guard(user)
 
     def test_system_and_app_users_are_refused_even_as_admins(self):
-        app = self._member("app", TenantUserRole.ROLE_ADMIN, telegram_chat_id=466010)
+        app = self._app_user(telegram_chat_id=466010)
         self._join(self.system, TenantUserRole.ROLE_ADMIN, self.tenant)
         User.objects.filter(pk=self.system.pk).update(telegram_chat_id=466011)
         self.system.refresh_from_db()
@@ -239,7 +248,7 @@ class DeniedCallersTests(_WritesTestBase):
 
     @patch(GATEWAY_POST)
     def test_app_user_with_regular_token_is_refused(self, mocked_post):
-        app = self._member("app", TenantUserRole.ROLE_ADMIN, telegram_chat_id=466010)
+        app = self._app_user(telegram_chat_id=466010)
         self._assert_refused(app, mocked_post)
 
     @patch(GATEWAY_POST)
@@ -279,7 +288,7 @@ class FindCompanyUserTests(_WritesTestBase):
         left = self._member("aw_ivan_left", TenantUserRole.ROLE_APPROVER)
         TenantMembership.objects.filter(user=left, tenant=self.tenant).update(is_active=False)
         self._member("aw_ivan_off", TenantUserRole.ROLE_APPROVER, is_active=False)
-        self._member("app", TenantUserRole.ROLE_ADMIN, full_name="Ivan App")
+        self._app_user(full_name="Ivan App")
         self._join(self.system, TenantUserRole.ROLE_ADMIN, self.tenant)
         User.objects.filter(pk=self.system.pk).update(full_name="Ivan System")
 
@@ -769,7 +778,7 @@ class LinkExpenseToRequestTests(_WritesTestBase):
         foreign = BankExpense.objects.create(
             tenant=other, created_by=self.admin, row_no=1, doc_date=self.DAY, process_date=self.DAY,
             expense_year=2026, expense_month=3, expense_day=10, doc_no="X-1", debit_turnover=Decimal("500.00"),
-            payment_purpose="x",
+            payment_purpose="x", wallet=self.bank_wallet,
         )
         req = self._paid(vendor=self.vendor)
 
@@ -918,9 +927,19 @@ class LinkExpenseToRequestTests(_WritesTestBase):
 
         self.assertIn(AMOUNT_MISMATCH_WARNING, self._link(req, "card", expense, dry_run=True)["warnings"])
 
+    def _drf_request(self):
+        """A real DRF PATCH request carrying tenant and user, as the portal view passes it."""
+        from rest_framework.request import Request as DrfRequest
+        from rest_framework.test import APIRequestFactory
+
+        drf = DrfRequest(APIRequestFactory().patch("/api/requests/", {}, format="json"))
+        drf.user = self.admin
+        drf.tenant = self.tenant
+        drf._request.tenant = self.tenant
+        return drf
+
     def _portal_edit(self, req):
         """What the portal serializer writes when an admin edits the request (payment purpose only)."""
-        from types import SimpleNamespace
 
         from apps.modules.requests.serializers import PortalRequestSerializer
 
@@ -929,7 +948,7 @@ class LinkExpenseToRequestTests(_WritesTestBase):
             instance=req,
             data={"payment_purpose": "edited in portal"},
             partial=True,
-            context={"request": SimpleNamespace(tenant=self.tenant, user=self.admin)},
+            context={"request": self._drf_request()},
         )
         self.assertTrue(serializer.is_valid(), serializer.errors)
         return serializer.validated_data
