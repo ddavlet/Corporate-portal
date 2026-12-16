@@ -49,6 +49,28 @@ def _mint_service_access_token(service_user, tenant_id: int) -> str:
     return str(token)
 
 
+def _shared_host_service_key_message() -> str:
+    from django.conf import settings
+
+    base = (getattr(settings, "BASE_DOMAIN", "") or "").strip(".").lower() or "<BASE_DOMAIN>"
+    return f"Service keys work only on company hosts: https://<subdomain>.{base}/mcp"
+
+
+def reject_service_key_on_shared_host(app):
+    """Wrap outside with_service_key_auth: on the shared portal host an X-Service-Key
+    request is refused with 401 (service keys are bound to tenant hosts only)."""
+
+    async def middleware(scope, receive, send):
+        from apps.mcp_server.tenant_context import is_shared_host_mode
+
+        if scope["type"] == "http" and is_shared_host_mode() and _HEADER in dict(scope.get("headers", [])):
+            await _reject(send, _shared_host_service_key_message())
+            return
+        await app(scope, receive, send)
+
+    return middleware
+
+
 def with_service_key_auth(app):
     async def middleware(scope, receive, send):
         if scope["type"] != "http":

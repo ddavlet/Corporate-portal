@@ -68,6 +68,25 @@ class OtpMessagingGatewayTests(APITestCase):
         )
         self.assertEqual(res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE, res.content)
 
+    @patch("apps.accounts.otp.post_messaging_gateway")
+    def test_shared_send_otp_appends_escaped_purpose(self, gw_mock):
+        from apps.accounts.otp import send_otp
+
+        gw_mock.return_value = {"ok": True}
+        send_otp(user=self.user, tenant=self.tenant, ip="1.2.3.4", purpose="Подключение «<b>x</b>» → claude.ai")
+        text = gw_mock.call_args.kwargs["payload"]["text"]
+        self.assertIn("<code>", text)
+        self.assertIn("Подключение «&lt;b&gt;x&lt;/b&gt;» → claude.ai", text)
+        self.assertNotIn("<b>x</b>", text)
+
+        gw_mock.reset_mock()
+        other = User.objects.create_user(username="otp_user_2", password="x")
+        other.telegram_chat_id = 777002
+        other.save(update_fields=["telegram_chat_id"])
+        TenantMembership.objects.create(tenant=self.tenant, user=other, is_active=True)
+        send_otp(user=other, tenant=self.tenant, ip="1.2.3.4")
+        self.assertTrue(gw_mock.call_args.kwargs["payload"]["text"].endswith("Срок действия — 5 минут."))
+
 
 class OtpAdminDiagnosticLoggingTests(APITestCase):
     """Проверяет, что сбой при отправке OTP-диагностики администраторам логируется, а не глотается тихо."""

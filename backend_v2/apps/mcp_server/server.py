@@ -1,10 +1,15 @@
 """
-Kolberg MCP Server — one company (tenant) per connector.
+Kolberg MCP Server.
 
-Served over streamable HTTP at https://<tenant>.<BASE_DOMAIN>/mcp
-(see apps/mcp_server/http/app.py and config/asgi.py). The tenant comes from the
-Host subdomain; tools never take tenant_id. list_tools/call_tool expose only
-tools allowed by the tenant's enabled modules and the user's roles.
+Served over streamable HTTP (see apps/mcp_server/http/app.py and config/asgi.py):
+- https://<tenant>.<BASE_DOMAIN>/mcp — one company per connector, taken from the
+  Host subdomain;
+- https://<PORTAL_SHARED_HOST>/mcp — one connector for all of the user's companies;
+  the company of each call comes from the optional `company` argument
+  (apps/mcp_server/companies.py) and is bound only for that call.
+Tools never take tenant_id. list_tools/call_tool expose only tools allowed by the
+company's enabled modules and the user's roles (on the shared host list_tools shows
+the union over the user's companies, call_tool checks the chosen company).
 """
 
 from __future__ import annotations
@@ -13,8 +18,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from apps.mcp_server.access import Access
-from apps.mcp_server.django_tools import TOOL_ACCESS, django_mcp_tool
-from apps.mcp_server.tenant_context import current_tenant
+from apps.mcp_server.django_tools import COMPANY_PARAM, COMPANYLESS_TOOLS, TOOL_ACCESS, django_mcp_tool
+from apps.mcp_server.tenant_context import bind_call_tenant, current_tenant, is_shared_host_mode
 from apps.mcp_server.tools import (
     requests as req_tools,
     finance as fin_tools,
@@ -41,11 +46,46 @@ def _visible_tool_names_sync() -> set[str]:
         user_id = _decode_token(_get_token())
     except PermissionError:
         return set()
+    if is_shared_host_mode():
+        from apps.mcp_server.access import visible_tools_in_tenants
+        from apps.mcp_server.companies import available_companies
+
+        tenant_ids = [company.id for company in available_companies(user_id)]
+        return visible_tools_in_tenants(TOOL_ACCESS, user_id=user_id, tenant_ids=tenant_ids)
     return visible_tools(TOOL_ACCESS, user_id=user_id, tenant_id=current_tenant().id)
 
 
+def _call_company_sync(arguments) -> tuple:
+    """(company, tools allowed there) for a shared-host call; PermissionError if not available."""
+    from apps.mcp_server.access import visible_tools
+    from apps.mcp_server.auth import _decode_token, _get_token
+    from apps.mcp_server.companies import resolve_call_company
+
+    user_id = _decode_token(_get_token())
+    tenant = resolve_call_company(user_id, (arguments or {}).get(COMPANY_PARAM))
+    return tenant, visible_tools(TOOL_ACCESS, user_id=user_id, tenant_id=tenant.id)
+
+
+def _without_company_param(tool):
+    schema = tool.input_schema or {}
+    if COMPANY_PARAM not in (schema.get("properties") or {}):
+        return tool
+    schema = {
+        **schema,
+        "properties": {k: v for k, v in schema["properties"].items() if k != COMPANY_PARAM},
+    }
+    if "required" in schema:
+        schema["required"] = [r for r in schema["required"] if r != COMPANY_PARAM]
+    return tool.model_copy(update={"input_schema": schema})
+
+
 class TenantScopedMCPServer(MCPServer):
-    """Hides tools the caller may not use; a hidden tool behaves as nonexistent."""
+    """Hides tools the caller may not use; a hidden tool behaves as nonexistent.
+
+    Shared portal host: tools/list is the union over the user's companies; each call
+    runs in the company chosen by `company` and only if the tool is allowed there.
+    Tenant host: `company` is hidden from the schemas.
+    """
 
     async def _visible(self) -> set[str]:
         from asgiref.sync import sync_to_async
@@ -54,21 +94,47 @@ class TenantScopedMCPServer(MCPServer):
 
     async def list_tools(self):
         visible = await self._visible()
-        return [t for t in await super().list_tools() if t.name in visible]
+        tools = [t for t in await super().list_tools() if t.name in visible]
+        if is_shared_host_mode():
+            return tools
+        return [_without_company_param(t) for t in tools]
 
     async def call_tool(self, name, arguments, context=None):
+        if is_shared_host_mode() and name in TOOL_ACCESS and name not in COMPANYLESS_TOOLS:
+            return await self._call_tool_in_company(name, arguments, context)
         if name not in await self._visible():
             raise ToolError(f"Unknown tool: {name}")
         return await super().call_tool(name, arguments, context)
+
+    async def _call_tool_in_company(self, name, arguments, context):
+        from asgiref.sync import sync_to_async
+
+        try:
+            tenant, allowed = await sync_to_async(_call_company_sync, thread_sensitive=True)(arguments)
+        except PermissionError as exc:
+            raise ToolError(str(exc)) from exc
+        if name not in allowed:
+            raise ToolError(f"Unknown tool: {name}")
+        with bind_call_tenant(tenant):
+            return await super().call_tool(name, arguments, context)
 
 
 mcp = TenantScopedMCPServer(
     name="Kolberg Data Server",
     instructions="""
-Kolberg is a financial management platform. This connector is bound to ONE
-company (tenant); every tool works on that company only — call
-get_current_tenant() to see which one. You only see the tools the current user
-may use (enabled modules × roles). Everything is read-only except these tools:
+Kolberg is a financial management platform. A connector on a company address
+(https://<company>.kolberg.uz/mcp) is bound to ONE company (tenant); every tool
+works on that company only — call get_current_tenant() to see which one.
+You only see the tools the current user may use (enabled modules × roles).
+
+SHARED ADDRESS (https://app.kolberg.uz/mcp): one connector for all of the
+user's companies. Call list_my_companies() first, then pass `company`
+(subdomain or id) to EVERY other tool call; it may be omitted only when the
+user has exactly one company. Each call works on that one company with the
+user's roles there; a tool not allowed in that company answers "Unknown tool".
+Never mix data of different companies in one answer without naming each.
+
+Everything is read-only except these tools:
   • tasks: create_task, update_task_status, add_task_comment, edit_task, delete_task;
   • assistant actions: resend_request_approval_card,
     resend_invest_return_approval_card, resend_project_investment_approval_card,
@@ -161,11 +227,30 @@ def _parse_bool_filter(value: str) -> bool | None:
 # Discovery — call this first
 # ---------------------------------------------------------------------------
 
+@tool(access=Access.always(), read_only=True, company_scoped=False)
+def list_my_companies() -> list:
+    """List the companies you can work with through this connector.
+
+    Returns id, subdomain, name and your roles in each. On the shared address
+    (app.kolberg.uz) call this first and pass `company` (subdomain or id) to
+    every other tool. On a company address it returns that company only.
+    """
+    from apps.mcp_server.companies import list_companies_for_caller
+
+    try:
+        return list_companies_for_caller()
+    except PermissionError as e:
+        return _list_err(str(e))
+    except Exception as e:
+        return _list_err(f"Unexpected error: {e}")
+
+
 @tool(access=Access.always(), read_only=True)
 def get_current_tenant() -> dict:
-    """Return the company (tenant) this connector is bound to.
+    """Return the company (tenant) this call works on.
 
-    Every other tool works on this company only. Returns id, name, subdomain.
+    On a company address it is the connector's company; on the shared address
+    it is the one chosen by `company`. Returns id, name, subdomain.
     """
     tenant = current_tenant()
     return {"id": tenant.id, "name": tenant.name, "subdomain": tenant.subdomain}

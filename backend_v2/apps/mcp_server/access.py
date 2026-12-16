@@ -68,3 +68,32 @@ def visible_tools(registry: dict[str, Access], *, user_id: int, tenant_id: int) 
         TenantModuleConfig.objects.filter(tenant_id=tenant_id, is_enabled=True).values_list("module_key", flat=True)
     )
     return {name for name, access in registry.items() if access.allows(roles, modules)}
+
+
+def visible_tools_in_tenants(registry: dict[str, Access], *, user_id: int, tenant_ids: list[int]) -> set[str]:
+    """Union of visible_tools over several tenants, in three queries whatever their number."""
+    from apps.tenants.models import TenantMembership, TenantModuleConfig
+
+    member_ids = set(
+        TenantMembership.objects.filter(
+            user_id=user_id, user__is_active=True, tenant_id__in=tenant_ids, is_active=True
+        ).values_list("tenant_id", flat=True)
+    )
+    if not member_ids:
+        return set()
+    roles: dict[int, set[str]] = {tenant_id: set() for tenant_id in member_ids}
+    for tenant_id, role in TenantUserRole.objects.filter(
+        user_id=user_id, tenant_id__in=member_ids
+    ).values_list("tenant_id", "role"):
+        roles[tenant_id].add(role)
+    modules: dict[int, set[str]] = {tenant_id: set() for tenant_id in member_ids}
+    for tenant_id, key in TenantModuleConfig.objects.filter(
+        tenant_id__in=member_ids, is_enabled=True
+    ).values_list("tenant_id", "module_key"):
+        modules[tenant_id].add(key)
+    return {
+        name
+        for tenant_id in member_ids
+        for name, access in registry.items()
+        if access.allows(roles[tenant_id], modules[tenant_id])
+    }

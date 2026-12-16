@@ -5,11 +5,12 @@ ASGI middleware: add MCP resource_metadata hint to 401 responses (RFC 9728).
 from __future__ import annotations
 
 from apps.mcp_server.oauth.metadata import protected_resource_metadata_url
-from apps.mcp_server.tenant_context import current_tenant
+from apps.mcp_server.tenant_context import request_origin
 
 
 def with_mcp_resource_metadata(app):
-    """Wrap an ASGI app so 401 responses point to the tenant host's discovery document."""
+    """Wrap an ASGI app so 401 responses point to the request host's discovery document
+    (the tenant host, or the shared portal host)."""
 
     async def middleware(scope, receive, send):
         if scope["type"] != "http":
@@ -17,7 +18,7 @@ def with_mcp_resource_metadata(app):
             return
 
         header_name = b"www-authenticate"
-        canonical_meta = protected_resource_metadata_url(current_tenant().origin)
+        canonical_meta = protected_resource_metadata_url(request_origin())
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start" and message["status"] == 401:

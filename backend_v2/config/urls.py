@@ -11,7 +11,7 @@ from apps.accounts.views_telegram_oidc import TelegramOidcConfigView, TelegramOi
 from apps.accounts.views_telegram_webapp import TelegramWebAppAuthView
 from apps.modules.requests.views import FileGatewayView, FileDownloadView
 from apps.modules.n8n_integration.views import CashflowDataProxyView, PnlDataProxyView
-from apps.mcp_server.oauth.views import McpLoginView
+from apps.mcp_server.oauth.views import mcp_login_view
 from apps.tenants.views import (
     AccessMatrixView,
     ModuleCatalogView,
@@ -116,7 +116,8 @@ urlpatterns = [
     path("api/messaging-gateway/", include("apps.modules.telegram_approvals.urls")),
 
     # MCP OAuth login on tenant hosts (404 unless MCP_HTTP_ENABLED and Tenant.mcp_enabled)
-    path("mcp/login/", McpLoginView.as_view(), name="mcp_oauth_login"),
+    # and on the shared portal host (404 unless MCP_HTTP_ENABLED and MCP_SHARED_HOST_ENABLED)
+    path("mcp/login/", mcp_login_view, name="mcp_oauth_login"),
 ]
 
 for _n8n_seg in settings.N8N_INTEGRATION_MOUNT_PATHS:

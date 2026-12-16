@@ -310,6 +310,9 @@ N8N_INTERNAL_BASE_URL = (os.getenv("N8N_INTERNAL_BASE_URL", "") or "").strip().r
 # MCP HTTP/OAuth on tenant hosts: https://<subdomain>.<BASE_DOMAIN>/mcp (docs/MCP_SERVER.md).
 # Per-tenant switch: Tenant.mcp_enabled.
 MCP_HTTP_ENABLED = os.getenv("MCP_HTTP_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
+# MCP on the shared portal host (https://<PORTAL_SHARED_HOST>/mcp, one connector for all companies).
+# Off: /mcp and /.well-known/oauth-* there answer 404 as before; tenant hosts are not affected.
+MCP_SHARED_HOST_ENABLED = os.getenv("MCP_SHARED_HOST_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 
 # Browser Origins allowed to call /mcp (requests without Origin are server-to-server and allowed).
 _default_mcp_origins = "https://claude.ai,https://claude.com,https://chatgpt.com"
@@ -317,6 +320,14 @@ MCP_ALLOWED_ORIGINS = [
     o.strip()
     for o in (os.getenv("MCP_ALLOWED_ORIGINS", _default_mcp_origins) or _default_mcp_origins).split(",")
     if o.strip()
+]
+# Shared host only: OAuth redirect_uri must be https on one of these hosts (or loopback, see
+# apps/mcp_server/oauth/redirects.py). Its token reaches every MCP company of the user.
+_default_mcp_redirect_hosts = "claude.ai,claude.com,chatgpt.com"
+MCP_SHARED_REDIRECT_HOSTS = [
+    h.strip().lower()
+    for h in (os.getenv("MCP_SHARED_REDIRECT_HOSTS", _default_mcp_redirect_hosts) or _default_mcp_redirect_hosts).split(",")
+    if h.strip()
 ]
 
 # MCP assistant write tools (apps/mcp_server/assistant_actions.py). Daily windows are Asia/Tashkent days;

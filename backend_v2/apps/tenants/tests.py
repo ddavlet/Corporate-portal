@@ -975,9 +975,22 @@ class SharedHostTenantMiddlewareTests(TestCase):
         self.assertEqual(res.tenant_header, "")
 
     def test_integration_paths_are_unknown_tenant(self):
-        for path in ("/api/admin/", "/mcp", "/mcp/login/", "/.well-known/oauth-x"):
+        for path in ("/api/admin/", "/mcp", "/mcp/token", "/.well-known/oauth-x"):
             with self.subTest(path=path), self.assertRaises(Http404):
                 self._call(path, HTTP_X_TENANT="lemonfit")
+
+    def test_mcp_login_passes_without_tenant_and_ignores_header(self):
+        for path in ("/mcp/login/", "/mcp/login"):
+            with self.subTest(path=path):
+                res = self._call(path, HTTP_X_TENANT="lemonfit")
+                self.assertIsNone(res.tenant)
+                self.assertTrue(res.portal_shared_host)
+                self.assertEqual(res.tenant_header, "")
+
+    def test_mcp_login_on_tenant_host_resolves_tenant_as_before(self):
+        res = self._call("/mcp/login/", host="lemonfit.example.com")
+        self.assertEqual(res.tenant, self.lemonfit)
+        self.assertFalse(getattr(res, "portal_shared_host", False))
 
     def test_reserved_tenant_is_never_resolved_by_shared_host_name(self):
         Tenant.objects.create(name="App", subdomain="app", is_active=True)
