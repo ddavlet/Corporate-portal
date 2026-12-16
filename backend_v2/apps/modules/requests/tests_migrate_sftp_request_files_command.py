@@ -16,6 +16,7 @@ from django.test import TestCase
 
 from apps.modules.requests.models import Request, RequestAttachment
 from apps.modules.requests.sftp_request_files import (
+    LEGACY_SUBDOMAIN_ALIASES,
     SftpTransferSkip,
     resolve_request_file,
     transfer_legacy_file,
@@ -203,6 +204,26 @@ class MigrateSftpRequestFilesCommandTests(TestCase):
 
         self.assertFalse(RequestAttachment.objects.filter(request=req).exists())
         self.assertIn(f"{req.pk} | {OTHER_SUBDOMAIN} | пропущен: ссылка на чужой тенант", out)
+
+    def test_legacy_subdomain_alias_maps_link_to_renamed_tenant(self):
+        legacy = "sftpcmd-legacy"
+        os.makedirs(os.path.join(self.source, legacy, "requests"))
+        with open(os.path.join(self.source, legacy, "requests", "old.pdf"), "wb") as fh:
+            fh.write(b"%PDF-1.4 old host")
+        req = self._request(_link("requests/old.pdf", subdomain=legacy))
+        foreign = self._request(_link("requests/old.pdf", subdomain=legacy), tenant=self.other_tenant)
+
+        with patch.dict(LEGACY_SUBDOMAIN_ALIASES, {legacy: SUBDOMAIN}):
+            out = self._run(apply=True, report_dir=self.report_dir)
+
+        req.refresh_from_db()
+        self.assertEqual(req.file_link, f"requests/{self.tenant.pk}/{req.pk}/old.pdf")
+        self.assertTrue(RequestAttachment.objects.filter(request=req, file_name="old.pdf").exists())
+        self.assertIn(f"{foreign.pk} | {OTHER_SUBDOMAIN} | пропущен: ссылка на чужой тенант", out)
+        self.assertFalse(RequestAttachment.objects.filter(request=foreign).exists())
+
+    def test_production_legacy_subdomain_aliases(self):
+        self.assertEqual(LEGACY_SUBDOMAIN_ALIASES, {"lemonfit": "lemonone", "lemonfit2": "lemonaqua"})
 
     def test_filename_without_requests_prefix_is_skipped(self):
         open(os.path.join(self.source, SUBDOMAIN, "a.pdf"), "wb").close()

@@ -42,6 +42,12 @@ SKIP_NOT_FOUND = "файл не найден"
 SKIP_AMBIGUOUS = "несколько кандидатов"
 SKIP_LINK_CHANGED = "file_link изменился во время переноса"
 
+# n8n getfile links keep the tenant's subdomain from before the rename; the SFTP folder keeps it too.
+LEGACY_SUBDOMAIN_ALIASES = {
+    "lemonfit": "lemonone",
+    "lemonfit2": "lemonaqua",
+}
+
 _SUBDOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _WHITESPACE_RE = re.compile(r"\s+")
 _CONTROL_CHARS = ("\t", "\n", "\r")
@@ -154,10 +160,14 @@ def find_legacy_file(*, source: str, file_link: str) -> LegacyFileMatch:
 
 
 def resolve_request_file(*, source: str, request_obj: Request) -> LegacyFileMatch:
-    """find_legacy_file plus a guard that the link points at the request's own tenant folder."""
+    """find_legacy_file plus a guard that the link points at the request's own tenant folder.
+
+    The link subdomain may be an old one (LEGACY_SUBDOMAIN_ALIASES); the file is still looked up
+    in the folder named after the link subdomain.
+    """
     link = parse_legacy_link(request_obj.file_link)
     tenant_subdomain = request_obj.tenant.subdomain if request_obj.tenant_id else ""
-    if link.subdomain != tenant_subdomain:
+    if link.subdomain != tenant_subdomain and LEGACY_SUBDOMAIN_ALIASES.get(link.subdomain) != tenant_subdomain:
         raise SftpTransferSkip(SKIP_FOREIGN_TENANT, f"{link.subdomain} ≠ {tenant_subdomain}")
     return find_legacy_file(source=source, file_link=request_obj.file_link)
 
