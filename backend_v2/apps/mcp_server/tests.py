@@ -2272,7 +2272,6 @@ def _rpc_payload(response):
     return response.json()
 
 
-@override_settings(MCP_HTTP_ENABLED=True, BASE_DOMAIN="kolberg.uz", MCP_ALLOWED_ORIGINS=["https://claude.ai"])
 def _fresh_mcp_http_app():
     """Drop the lazy MCP ASGI app so the next lifespan gets a new session manager.
 
@@ -2287,6 +2286,7 @@ def _fresh_mcp_http_app():
         mcp._session_manager = None
 
 
+@override_settings(MCP_HTTP_ENABLED=True, BASE_DOMAIN="kolberg.uz", MCP_ALLOWED_ORIGINS=["https://claude.ai"])
 class McpEndToEndOAuthFlowTests(TestCase):
     """The whole connector path through the real SDK app with its lifespan running:
     register → authorize (RFC 8707 resource) → token → tools/list (filtered) →
