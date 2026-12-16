@@ -1826,6 +1826,7 @@ class McpTenantLoginViewTests(TestCase):
 
 
 EXPECTED_TOOL_ACCESS = {
+    "list_my_companies": ("always", None, False),
     "get_current_tenant": ("always", None, False),
     "get_my_role": ("always", None, False),
     "list_my_modules": ("always", None, False),
@@ -1911,7 +1912,7 @@ class ToolReadOnlyHintTests(TestCase):
     READ_TOOLS = [
         "list_requests", "get_request", "get_pnl_report",
         "list_invest_returns", "list_my_tasks", "get_current_tenant",
-        "get_request_holders", "list_assistant_actions",
+        "get_request_holders", "list_assistant_actions", "list_my_companies",
     ]
     WRITE_TOOLS = [
         "create_task", "update_task_status", "add_task_comment", "edit_task", "delete_task",
@@ -1945,6 +1946,7 @@ class DjangoMcpToolDecoratorTenantTests(TestCase):
     def test_tenant_id_is_hidden_and_injected(self):
         from asgiref.sync import async_to_sync
         from mcp.server.mcpserver import MCPServer
+        from mcp.server.mcpserver.exceptions import ToolError
         from apps.mcp_server.access import Access
         from apps.mcp_server.django_tools import django_mcp_tool
         from apps.mcp_server.tenant_context import McpTenant, reset_current_tenant, set_current_tenant
@@ -1961,11 +1963,16 @@ class DjangoMcpToolDecoratorTenantTests(TestCase):
 
         try:
             info = test_mcp._tool_manager.list_tools()[0]
-            self.assertEqual(set(info.parameters["properties"]), {"word"})
+            # `company` exists at the manager level; TenantScopedMCPServer.list_tools hides it on tenant hosts.
+            self.assertEqual(set(info.parameters["properties"]), {"word", "company"})
 
             token = set_current_tenant(McpTenant(id=42, subdomain="s", name="S"))
             try:
                 result = async_to_sync(test_mcp.call_tool)("echo_tenant", {"word": "hi"})
+                same_by_name = async_to_sync(test_mcp.call_tool)("echo_tenant", {"word": "a", "company": "S"})
+                same_by_id = async_to_sync(test_mcp.call_tool)("echo_tenant", {"word": "b", "company": 42})
+                with self.assertRaisesRegex(ToolError, "bound to company s"):
+                    async_to_sync(test_mcp.call_tool)("echo_tenant", {"word": "c", "company": "other"})
             finally:
                 reset_current_tenant(token)
         finally:
@@ -1973,6 +1980,9 @@ class DjangoMcpToolDecoratorTenantTests(TestCase):
         text = "".join(getattr(c, "text", "") for c in result.content)
         self.assertIn("42", text)
         self.assertIn("hi", text)
+        for res in (same_by_name, same_by_id):
+            self.assertFalse(res.is_error)
+            self.assertIn("42", "".join(getattr(c, "text", "") for c in res.content))
 
 
 class McpToolFilteringTests(TestCase):
@@ -2162,6 +2172,29 @@ class McpDeploymentConfigTests(TestCase):
         self.assertIn("traefik.http.routers.django-v2-tenant-mcp.rule=(${TRAEFIK_BACKEND_V2_HOST_RULE})", text)
         self.assertNotIn("routers.django-v2-mcp.", text)
         self.assertNotIn("MCP_BASE_URL", text)
+
+    def test_traefik_routes_mcp_on_shared_host_with_switch(self):
+        from pathlib import Path
+
+        compose = Path(__file__).resolve().parents[3] / "docker-compose.yml"
+        if not compose.exists():
+            self.skipTest("docker-compose.yml not available (backend_v2-only checkout)")
+        text = compose.read_text()
+        self.assertIn(
+            "traefik.http.routers.django-v2-shared-mcp.rule=Host(`${PORTAL_SHARED_HOST_ROUTER:-app.kolberg.uz}`)"
+            " && (Path(`/mcp`) || PathPrefix(`/mcp/`) || PathPrefix(`/.well-known/oauth-`))",
+            text,
+        )
+        for router in ("django-v2-tenant-mcp", "django-v2-shared-mcp"):
+            with self.subTest(router=router):
+                self.assertIn(f"traefik.http.routers.{router}.service=django-v2", text)
+                self.assertIn(f"traefik.http.routers.{router}.tls.certresolver=mytlschallenge", text)
+        self.assertIn('MCP_SHARED_HOST_ENABLED: "${MCP_SHARED_HOST_ENABLED:-true}"', text)
+
+    def test_shared_host_switch_is_on_by_default(self):
+        from django.conf import settings
+
+        self.assertIs(settings.MCP_SHARED_HOST_ENABLED, True)
 
 
 _E2E_REDIRECT = "https://claude.ai/api/mcp/auth_callback"

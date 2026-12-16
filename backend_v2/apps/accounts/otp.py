@@ -12,6 +12,7 @@ from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
 from django.core.cache import cache
 from django.utils import timezone
+from django.utils.html import escape as html_escape
 
 from apps.accounts.models import OtpChallenge, User
 from apps.modules.telegram_approvals.services import get_tenant_bot_token, post_messaging_gateway
@@ -83,8 +84,11 @@ def resolve_mcp_otp_tenant(user: User) -> Tenant:
     return tenants[0]
 
 
-def send_otp(*, user: User, tenant: Tenant | None = None, ip: str = "") -> None:
-    """Create OTP challenge and deliver code via tenant Telegram bot."""
+def send_otp(*, user: User, tenant: Tenant | None = None, ip: str = "", purpose: str = "") -> None:
+    """Create OTP challenge and deliver code via tenant Telegram bot.
+
+    purpose: optional plain-text line shown in the message (what the code is for).
+    """
     if tenant is None:
         tenant = resolve_mcp_otp_tenant(user)
 
@@ -122,6 +126,8 @@ def send_otp(*, user: User, tenant: Tenant | None = None, ip: str = "") -> None:
         f"<code>{code}</code>\n\n"
         "Срок действия — 5 минут."
     )
+    if purpose:
+        message += f"\n\n{html_escape(purpose)}"
     _send_otp_via_gateway(
         tenant=tenant,
         bot_token=bot_token,

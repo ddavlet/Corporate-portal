@@ -8,7 +8,7 @@ from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.settings import api_settings
 from rest_framework_simplejwt.utils import get_md5_hash_password
 
-from apps.accounts.authentication import MCP_TENANT_CLAIM
+from apps.accounts.authentication import is_mcp_token
 
 
 class PortalTokenRefreshSerializer(TokenRefreshSerializer):
@@ -24,7 +24,7 @@ class PortalTokenRefreshSerializer(TokenRefreshSerializer):
 
     def validate(self, attrs):
         refresh = self.token_class(attrs["refresh"])
-        if refresh.get(MCP_TENANT_CLAIM) is not None:
+        if is_mcp_token(refresh):
             raise InvalidToken("MCP connector tokens are not accepted by the portal API")
         if api_settings.CHECK_REVOKE_TOKEN:
             user_id = refresh.payload.get(api_settings.USER_ID_CLAIM)

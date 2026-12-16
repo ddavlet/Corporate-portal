@@ -3,7 +3,8 @@ JWT validation and access-rights checking for the MCP server.
 
 The token is set per request via the _request_token contextvar (populated by
 KolbergOAuthProvider.load_access_token, or by the service-key middleware) and is
-valid only for the tenant of the request host (claim mcp_tenant_id).
+valid only for the tenant of the request host (claim mcp_tenant_id) or, for a
+user-scoped token (claim mcp_user_scope), only on the shared portal host.
 
 All public functions raise PermissionError on failure so tool handlers can
 catch a single exception type and return a clean error message.
@@ -36,16 +37,26 @@ def _get_token() -> str:
 
 
 def _decode_token(token: str) -> int:
-    """user_id from a valid MCP access token bound to the current tenant, else PermissionError."""
-    from apps.accounts.authentication import MCP_TENANT_CLAIM
-    from apps.mcp_server.tenant_context import current_tenant
+    """user_id from a valid MCP access token for the current host, else PermissionError.
+
+    Token kinds never mix: a user-scoped token (mcp_user_scope, no mcp_tenant_id) is
+    valid only on the shared portal host; a tenant token (mcp_tenant_id) only on the
+    host of that tenant. The company of a shared-host call is checked by require_*.
+    """
+    from apps.accounts.authentication import MCP_TENANT_CLAIM, MCP_USER_CLAIM
+    from apps.mcp_server.tenant_context import current_tenant, is_shared_host_mode
 
     try:
         payload = AccessToken(token)
         user_id = int(payload["user_id"])
         token_tenant = payload.get(MCP_TENANT_CLAIM)
+        user_scope = bool(payload.get(MCP_USER_CLAIM))
     except (TokenError, KeyError, ValueError) as exc:
         raise PermissionError(f"Invalid or expired token: {exc}") from exc
+    if user_scope or is_shared_host_mode():
+        if not (user_scope and is_shared_host_mode() and token_tenant is None):
+            raise PermissionError("Token is not valid for this company")
+        return user_id
     if token_tenant is None or int(token_tenant) != current_tenant().id:
         raise PermissionError("Token is not valid for this company")
     return user_id

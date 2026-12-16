@@ -44,7 +44,11 @@ _EXPECTED_SHARED_ROUTERS = {
     "django-v2-shared-tg-bot-setup",
     "frontend-v2-shared",
     "frontend-v2-shared-root",
+    "django-v2-shared-mcp",
 }
+# The only shared-host router allowed to match MCP paths, and only these positive matchers.
+_SHARED_MCP_ROUTER = "django-v2-shared-mcp"
+_SHARED_MCP_MATCHERS = {("Path", "/mcp"), ("PathPrefix", "/mcp/"), ("PathPrefix", "/.well-known/oauth-")}
 
 
 class SharedHostRoutersSetTests(SimpleTestCase):
@@ -73,6 +77,8 @@ class SharedHostRoutersSetTests(SimpleTestCase):
 
     def test_shared_rules_match_the_host_and_never_n8n_mcp_or_webhook(self):
         for name, router in self._on_shared_host().items():
+            if name == _SHARED_MCP_ROUTER:
+                continue  # test_shared_mcp_router_matches_mcp_paths_only
             with self.subTest(router=name):
                 rule = router["rule"]
                 self.assertIn("Host(`${" + _SHARED_ROUTER_VAR, rule)
@@ -87,3 +93,15 @@ class SharedHostRoutersSetTests(SimpleTestCase):
                 continue
             with self.subTest(router=name):
                 self.assertNotIn(_SHARED_ROUTER_VAR, router.get("rule", ""))
+
+    def test_shared_mcp_router_matches_mcp_paths_only(self):
+        router = self._on_shared_host()[_SHARED_MCP_ROUTER]
+        rule = router["rule"]
+        self.assertIn("Host(`${" + _SHARED_ROUTER_VAR, rule)
+        matchers = set(re.findall(r"(?<![!\w])(Path|PathPrefix)\(`([^`]*)`\)", rule))
+        self.assertEqual(matchers, _SHARED_MCP_MATCHERS)
+        self.assertNotIn("!", rule)
+        for forbidden in ("/api", "/static", "/app", "/api/n8n", "/api/admin", "/api/messaging-gateway"):
+            self.assertNotIn(forbidden, rule)
+        self.assertEqual(router.get("service"), "django-v2")
+        self.assertEqual(router.get("priority"), "1300")

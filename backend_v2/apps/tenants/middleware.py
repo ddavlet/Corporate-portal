@@ -109,8 +109,10 @@ class SharedHostTenantMiddleware(TenantSubdomainMiddleware):
 
     - Other hosts (tenant subdomains): base behavior; ``X-Tenant`` is ignored, a mismatch
       with the subdomain is only logged.
-    - Shared host, integration path (n8n, messaging-gateway webhook/events, admin, MCP,
-      .well-known): treated as a host without subdomain; ``X-Tenant`` is never read and the
+    - Shared host, ``/mcp/login/``: ``request.tenant = None``, ``portal_shared_host = True``,
+      ``X-Tenant`` is not read (MCP OAuth login of the shared host).
+    - Shared host, integration path (n8n, messaging-gateway webhook/events, admin, other MCP
+      paths, .well-known): treated as a host without subdomain; ``X-Tenant`` is never read and the
       tenant is never resolved from the shared host name.
     - Shared host, any other path: ``request.tenant = None``; the requested company is kept
       in ``request.tenant_header`` and attached only by ``SharedHostPortalJWTAuthentication``
@@ -128,6 +130,13 @@ class SharedHostTenantMiddleware(TenantSubdomainMiddleware):
 
         self._log_reserved_tenant_once()
         path = request.path or ""
+        if sh.is_shared_mcp_login_path(path):
+            # MCP OAuth login of the shared host (SharedHostMcpLoginView): no company and
+            # X-Tenant is never read; the view works with the user's MCP companies itself.
+            request.tenant = None
+            request.portal_shared_host = True
+            request.tenant_header = ""
+            return self.get_response(request)
         if sh.is_excluded_path(path):
             # Same as a host without subdomain: only an already resolved tenant (n8n
             # middleware) or the internal messaging callbacks pass; never a Host lookup.

@@ -11,12 +11,20 @@ from apps.tenants.shared_host import is_tenantless_path, resolve_member_tenant
 # Set on every JWT issued for an MCP connector (apps/mcp_server/oauth/tokens.py,
 # apps/mcp_server/http/service_key.py). Its presence marks a token as MCP-only.
 MCP_TENANT_CLAIM = "mcp_tenant_id"
+# Set on JWTs issued by the MCP OAuth flow on the shared portal host (PORTAL_SHARED_HOST): the token
+# is bound to the user, not to one company; the company is picked per tool call.
+MCP_USER_CLAIM = "mcp_user_scope"
+
+
+def is_mcp_token(token) -> bool:
+    """True for any MCP connector token: tenant-bound (mcp_tenant_id) or user-scoped (mcp_user_scope)."""
+    return token.get(MCP_TENANT_CLAIM) is not None or bool(token.get(MCP_USER_CLAIM))
 
 
 class RejectMcpTokenMixin:
     def get_validated_token(self, raw_token):
         token = super().get_validated_token(raw_token)
-        if token.get(MCP_TENANT_CLAIM) is not None:
+        if is_mcp_token(token):
             raise InvalidToken("MCP connector tokens are not accepted by the portal API")
         return token
 

@@ -78,6 +78,11 @@ def is_excluded_path(path: str) -> bool:
     return _path_matches(path, SHARED_HOST_EXCLUDED_PREFIXES) or _path_matches(path, _n8n_prefixes())
 
 
+def is_shared_mcp_login_path(path: str) -> bool:
+    """/mcp/login/ of the MCP OAuth flow on the shared host (the only MCP path Django serves there)."""
+    return (path or "").rstrip("/") == "/mcp/login"
+
+
 def is_tenantless_path(path: str) -> bool:
     return _path_matches(path, SHARED_HOST_TENANTLESS_PREFIXES)
 

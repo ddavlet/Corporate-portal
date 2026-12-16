@@ -1,10 +1,12 @@
 """
-MCP routing on tenant hosts (https://<subdomain>.<BASE_DOMAIN>).
+MCP routing on tenant hosts (https://<subdomain>.<BASE_DOMAIN>) and on the shared
+portal host (https://<PORTAL_SHARED_HOST>, same paths, no tenant; config/asgi.py
+_shared_mcp, switched by MCP_SHARED_HOST_ENABLED).
 
   /.well-known/oauth-*[/mcp] → OAuth discovery JSON for the host (config/asgi.py);
                                the SDK-relative /mcp/.well-known/* variants too, so the
                                SDK's placeholder issuer is never advertised
-  /mcp/login/                → Django OTP login bound to the tenant
+  /mcp/login/                → Django OTP login bound to the tenant (shared host: to the user)
   /mcp, /mcp/*               → MCP app (protocol + OAuth endpoints)
 """
 
@@ -36,6 +38,11 @@ def path_normalized(path: str) -> str:
 def mcp_http_enabled() -> bool:
     """HTTP/OAuth MCP surface is off unless MCP_HTTP_ENABLED is set."""
     return bool(getattr(settings, "MCP_HTTP_ENABLED", False))
+
+
+def mcp_shared_host_enabled() -> bool:
+    """MCP on the shared portal host (PORTAL_SHARED_HOST); MCP_SHARED_HOST_ENABLED, on by default."""
+    return bool(getattr(settings, "MCP_SHARED_HOST_ENABLED", True))
 
 
 def is_well_known_authorization_server_path(path: str) -> bool:

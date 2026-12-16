@@ -45,6 +45,14 @@
       color: #cf1322;
       margin-bottom: 16px;
     }
+    .client {
+      background: #f6f8fa;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13px;
+      color: #444;
+      margin-bottom: 20px;
+    }
     .field { margin-bottom: 20px; }
     button {
       width: 100%;
@@ -68,6 +76,11 @@
     <p class="subtitle">
       {% if step == "username" %}Войдите для подключения MCP-клиента{% else %}Введите код из Telegram{% endif %}
     </p>
+    <div class="client">
+      Доступ запрашивает <strong>{{ client_name }}</strong>.
+      После входа код авторизации уйдёт на <strong>{{ redirect_host }}</strong>.
+      Если вы не подключали этот клиент сами, не вводите код.
+    </div>
 
     {% if error %}
       <div class="error">{{ error }}</div>

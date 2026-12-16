@@ -8,8 +8,8 @@ Source: [`backend_v2/apps/mcp_server/`](../backend_v2/apps/mcp_server/) · Desig
 
 ## 1. Overview
 
-- **One connector = one company.** The server lives on every tenant host: `https://<subdomain>.kolberg.uz/mcp` (e.g. `https://lemonfit.kolberg.uz/mcp`). The tenant comes from the host; no tool takes `tenant_id`.
-- **53 tools** (count pinned by `McpToolAccessRegistryTests`). Everything is read-only except the tasks tools (`create_task`, `update_task_status`, `add_task_comment`, `edit_task`, `delete_task`) and the assistant action tools (§7.14).
+- **Two ways to connect.** On a company host, `https://<subdomain>.kolberg.uz/mcp` (e.g. `https://lemonfit.kolberg.uz/mcp`), one connector = one company; the tenant comes from the host. On the shared portal host, `https://<PORTAL_SHARED_HOST>/mcp` (`app.kolberg.uz`), one connector serves all the user's companies (§2.1). No tool takes `tenant_id`.
+- **54 tools** (count pinned by `McpToolAccessRegistryTests`). Everything is read-only except the tasks tools (`create_task`, `update_task_status`, `add_task_comment`, `edit_task`, `delete_task`) and the assistant action tools (§7.14).
 - **Filtered per user.** `list_tools` returns only the tools allowed by the company's enabled modules and the user's roles (§5). Calling a hidden tool behaves exactly like calling a nonexistent one (`Unknown tool: <name>`).
 - **Transport:** streamable HTTP (stateless). **Framework:** `MCPServer` from the `mcp` Python SDK 2.x, running inside the Django project (same ORM, same tenant rules as the web API).
 
@@ -25,7 +25,18 @@ The former shared endpoint `https://api.kolberg.uz/mcp` and the stdio mode (`run
 
 The client discovers OAuth automatically and opens the company's login page (`https://<subdomain>.kolberg.uz/mcp/login/`). The user enters their portal username and the one-time code sent by **that company's** Telegram bot. Requirements: the company has MCP enabled (§3) and the user is an active member of it.
 
-A user who works in several companies adds one connector per company.
+A user who works in several companies either adds one connector per company, or one connector on the shared host (§2.1).
+
+### 2.1 Shared host (one connector for all companies)
+
+URL `https://app.kolberg.uz/mcp` (the host from `PORTAL_SHARED_HOST`). Login at `/mcp/login/`: portal username and a Telegram one-time code; the code is sent by a company of the user that has MCP and Telegram OTP enabled. The access token is bound to the user, not to a company (claim `mcp_user_scope`).
+
+- Every company tool accepts an optional `company` argument (subdomain, case-insensitive, or numeric id; a subdomain wins over an id). With one available company it can be omitted; with several it is required. Unknown, foreign, inactive and MCP-disabled companies give the same error.
+- `list_my_companies()` returns the user's available companies with roles. Call it first.
+- `list_tools` is the union of tools visible in any of the user's companies; rights and modules are re-checked on each call in the chosen company.
+- `X-Service-Key` is rejected on the shared host: service keys work only on company hosts.
+- OAuth `redirect_uri` is restricted by `MCP_SHARED_REDIRECT_HOSTS` (§3). The login page and the OTP message name the client and the host the code goes to.
+- Off switch: `MCP_SHARED_HOST_ENABLED=false` (§3).
 
 ---
 
@@ -37,6 +48,8 @@ A user who works in several companies adds one connector per company.
 | `Tenant.mcp_enabled` | Django admin / DB | Per company. Off (or tenant inactive / unknown subdomain) → 404 on that host. |
 | `MCP_ASSISTANT_*` | env (`config/settings.py`) | Limits of the assistant action tools, see §7.14. Emergency stop: set the `*_PER_TENANT_DAY` limits and `MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY` to `0`, restart `backend_v2`. |
 | `MCP_ALLOWED_ORIGINS` | env, default `https://claude.ai,https://claude.com,https://chatgpt.com` | Browser `Origin`s allowed to call `/mcp`. Requests without `Origin` (server-to-server) are allowed; any other `Origin` → 403. |
+| `MCP_SHARED_HOST_ENABLED` | `docker-compose.yml` (`backend_v2` env), default `true` | Shared host only: off → `/mcp` and `/.well-known/oauth-*` on `PORTAL_SHARED_HOST` return 404; company hosts are not affected. |
+| `MCP_SHARED_REDIRECT_HOSTS` | env, default `claude.ai,claude.com,chatgpt.com` | Shared host only: OAuth `redirect_uri` must be `https` on one of these hosts (exact match) or a loopback address; otherwise `/mcp/register` → 400 `invalid_redirect_uri`, `/mcp/authorize` → `unauthorized_client`. Tenant hosts are not checked. |
 
 ---
 
@@ -57,7 +70,9 @@ Flow and checks:
 3. `token` — a code issued for another tenant is rejected. Issued JWTs carry the claim **`mcp_tenant_id`**.
 4. Every MCP request — the access token's `mcp_tenant_id` must equal the host tenant, otherwise 401. Refresh tokens are exchanged only on their own host.
 
-Token isolation: tokens without `mcp_tenant_id` (portal tokens, tokens from the old shared endpoint) are not accepted by MCP, and the portal API (`PortalJWTAuthentication`, also the n8n integration auth) **rejects** tokens that have `mcp_tenant_id`. A leaked connector token cannot be used against the portal API.
+On the shared host (§2.1) the flow is the same without a tenant in the login parameters; tokens carry **`mcp_user_scope`** instead of `mcp_tenant_id` and are accepted only there. A token with both claims is rejected. Refresh rotation does not revoke old refresh tokens (`token_blacklist` is not installed): a leaked user-scope refresh token works in all the user's companies until it expires.
+
+Token isolation: tokens with neither claim (portal tokens, tokens from the old shared endpoint) are not accepted by MCP, and the portal API (`PortalJWTAuthentication`, also the n8n integration auth) **rejects** tokens that have `mcp_tenant_id` or `mcp_user_scope`. A leaked connector token cannot be used against the portal API.
 
 Lifetimes: access `MCP_ACCESS_TOKEN_MINUTES` (default 60), refresh `MCP_REFRESH_TOKEN_DAYS` (default 7).
 
@@ -103,10 +118,11 @@ All tools return `{"error": "..."}` (or `[{"error": "..."}]` for list tools) ins
 
 ## 7. Tools reference
 
-No tool takes `tenant_id` — every tool works on the connector's company. Date filters use **`YYYY-MM-DD`** only. `limit` is clamped to its valid range (out-of-range values are silently corrected, not rejected). Who can see each tool: §5.
+No tool takes `tenant_id` — every tool works on the connector's company (on the shared host, the one given by the optional `company` argument, §2.1). Date filters use **`YYYY-MM-DD`** only. `limit` is clamped to its valid range (out-of-range values are silently corrected, not rejected). Who can see each tool: §5.
 
 ### 7.0 Context
 
+- `list_my_companies()` — companies of the current user available through this connector: `id`, `name`, `subdomain`, `roles` (on a company host, only that company). Takes no `company`.
 - `get_current_tenant()` — the connector's company: `id`, `name`, `subdomain`.
 - `get_my_role()` — the current user's roles in the company.
 - `list_my_modules()` — modules that are enabled **and** accessible to the current user.
@@ -398,15 +414,17 @@ A `Wallet` is the money container for a channel. Its `wallet_type` is `cash`, `b
 
 ## 10. Routing & file layout
 
-- Traefik router `django-v2-tenant-mcp` (`docker-compose.yml`): tenant hosts × (`/mcp`, `/mcp/*`, `/.well-known/oauth-*`) → `django-v2`.
+- Traefik router `django-v2-tenant-mcp` (`docker-compose.yml`): tenant hosts × (`/mcp`, `/mcp/*`, `/.well-known/oauth-*`) → `django-v2`; router `django-v2-shared-mcp`: the same paths on `PORTAL_SHARED_HOST_ROUTER`.
+- `config/asgi.py` `_shared_mcp`: the same for the shared host (404 if `MCP_SHARED_HOST_ENABLED` is off); no tenant is bound, the company is chosen per call (`companies.py`).
 - `config/asgi.py` `_tenant_mcp`: resolves the tenant from `Host` (404 if unknown/disabled), checks `Origin` (403), binds the tenant contextvar, then serves discovery JSON, sends `/mcp/login/` to Django, or `/mcp/*` to the MCP app.
 
 ```
 backend_v2/apps/mcp_server/
-├── server.py            TenantScopedMCPServer + the 53 @tool(access=...) wrappers
+├── server.py            TenantScopedMCPServer + the 54 @tool(access=...) wrappers
 ├── access.py            Access rules + visible_tools() (list_tools filtering)
 ├── django_tools.py      @tool decorator: hides tenant_id, sync_to_async, TOOL_ACCESS
 ├── tenant_context.py    tenant from Host, contextvar, Origin check
+├── companies.py         `company` argument → tenant on the shared host, list_my_companies
 ├── routing.py           path predicates used by config/asgi.py
 ├── auth.py              tenant-bound JWT decode + tenant/role/module checks
 ├── assistant_actions.py journal, limits, locks, message mark for assistant write tools
@@ -420,7 +438,8 @@ backend_v2/apps/mcp_server/
 │   ├── provider.py      KolbergOAuthProvider (tenant-bound codes and tokens)
 │   ├── views.py         /mcp/login/ OTP login
 │   ├── metadata.py      per-host discovery documents
-│   └── tokens.py        JWT pair with mcp_tenant_id
+│   ├── redirects.py     redirect_uri allowlist of the shared host
+│   └── tokens.py        JWT pair with mcp_tenant_id or mcp_user_scope
 └── tools/               query logic per domain (requests, finance, directories,
                          investments, budgets, tasks, assistant, tenant_config, integrations)
 ```
