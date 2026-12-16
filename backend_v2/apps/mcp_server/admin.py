@@ -10,10 +10,10 @@ class AssistantActionLogAdmin(admin.ModelAdmin):
     """Read-only audit trail of assistant write tools (apps/mcp_server/assistant_actions.py)."""
 
     list_display = (
-        "id", "created_at", "tenant", "action", "result", "channel", "actor_user",
+        "id", "created_at", "tenant", "action", "phase", "result", "channel", "actor_user",
         "target_type", "target_id", "recipient_user", "delivery_attempted",
     )
-    list_filter = ("action", "result", "channel")
+    list_filter = ("action", "phase", "result", "channel")
     list_select_related = ("tenant", "actor_user", "recipient_user")
     ordering = ("-created_at", "-id")
 

@@ -269,7 +269,7 @@ Response shape (`aggregate=true`): same four keys, each `{ total, count, by_mont
 
 ### 7.14 Assistant actions — admin only
 
-Write tools for an AI assistant (`tools/assistant.py`, `assistant_actions.py`). Use only on a direct instruction from the user. Every call (ok, error or limited) is written to the journal `AssistantActionLog` (migration `0002`, read-only in Django admin).
+Write tools for an AI assistant (`tools/assistant.py`, `assistant_actions.py`). Use only on a direct instruction from the user. Every call (ok, error or limited) is written to the journal `AssistantActionLog` (migrations `0002`, `0004`; read-only in Django admin). Rows of the confirmed actions below carry `phase` (`preview` or `execute`).
 
 - `get_request_holders(request_id)` — read-only: pending approvers of the current step (`approval_id`, `user_id`, `has_card`, `card_in_private_chat`, `resend_count`, `resend_available_at`, `can_resend`, `can_message`). Module `requests`.
 - `resend_request_approval_card(request_id, approval_id)` — re-sends the Telegram card (old buttons removed). Module `requests`.
@@ -277,19 +277,28 @@ Write tools for an AI assistant (`tools/assistant.py`, `assistant_actions.py`). 
 - `send_message_to_approver(request_id, user_id, text)` — reply to the approver's card in their private chat (needs `can_message=true`); text up to 1000 characters, HTML escaped, starts with the mark `Ассистент Kolberg по поручению <name>:`.
 - `add_request_comment(request_id, body)` — comment on a request with the prefix `Ассистент: `, written under the current user. Module `requests`.
 - `notify_me(text)` — message to the caller's own private Telegram chat only; HTML as in bot notifications (`<b>`, `<i>`), up to 4000 characters.
-- `list_assistant_actions(request_id, days, action, limit)` — read-only journal, newest first (`days` 1–90, `limit` 1–200); `result` is `ok | error | limited`. Any admin of the company sees all rows, including full message texts.
+- `list_assistant_actions(request_id, days, action, limit)` — read-only journal, newest first (`days` 1–90, `limit` 1–200); `result` is `ok | error | limited`, `phase` is `preview | execute` for confirmed actions. Any admin of the company sees all rows, including full message texts.
 
-Limits count Asia/Tashkent days and every attempt that reached the side effect. Exceeding a limit returns an error (`... limit reached ...`) and is journaled as `limited`. Checks run under `pg_advisory_xact_lock`, so parallel calls cannot bypass them; if the journal row cannot be written, nothing is sent.
+Confirmed actions (`tools/assistant_writes.py`). Callable only by a live tenant admin: a technical account (pk=1, user `app`, `mcp-service-*`), an inactive user, a user without an active membership in the company or without a linked Telegram chat is refused. Each changing tool has `dry_run` (default `true`): the preview changes nothing and shows what will happen; `dry_run=false` executes. The owner's "yes" to the preview is required by the tool descriptions and the server prompt, not enforced by a code or token.
+
+- `find_company_user(query, limit)` — read-only: active members by name or username (`user_id`, `name`, `username`, `roles`, `has_telegram`).
+- `send_message_to_user(user_id, text, dry_run)` — message to a member's private chat through the company bot, with the same mark and limits as `send_message_to_approver`.
+- `reject_request(request_id, reason, dry_run)` — rejects a request in work on behalf of the caller, as an admin rejection in the portal (`apps/modules/requests/admin_rejection.py`): status `REJECTED`, the reason (up to 1000 characters, prefix `Ассистент: `) goes to the comment of the caller's approval row. Module `requests`.
+- `link_expense_to_request(request_id, expense_type, expense_id, allow_mismatch, replace_existing, dry_run)` — links a paid request to a bank, cash or card expense (`expense_type` = `bank | cash | card`) and adds a system comment. The preview lists discrepancies (`amount`, `date_window`, `vendor`), current links and warnings. Without `allow_mismatch` a link with discrepancies is refused; without `replace_existing` the request's existing link (including a hand-typed document number) is refused. Warnings: a link with an amount mismatch is not seen by the compliance report; the portal drops a link that it cannot re-resolve when the request is edited; for a card, a missing `track_from` of the account link may double count days. Module `requests`.
+
+Limits count Asia/Tashkent days and every attempt that reached the side effect (for `reject_request` and `link_expense_to_request` — only executed calls; the limit is checked only with `dry_run=false`). Exceeding a limit returns an error (`... limit reached ...`) and is journaled as `limited`. Checks run under `pg_advisory_xact_lock`, so parallel calls cannot bypass them; if the journal row cannot be written, nothing is sent.
 
 | Setting | Default | Limit |
 |---|---|---|
 | `MCP_ASSISTANT_MSG_PER_REQUEST_RECIPIENT_DAY` | 3 | messages per request and approver |
-| `MCP_ASSISTANT_MSG_PER_RECIPIENT_DAY` | 20 | messages per approver |
-| `MCP_ASSISTANT_MSG_PER_TENANT_DAY` | 100 | messages per company |
-| `MCP_ASSISTANT_MSG_RECIPIENT_COOLDOWN_SECONDS` | 60 | pause between messages to one person |
+| `MCP_ASSISTANT_MSG_PER_RECIPIENT_DAY` | 20 | messages per person (`send_message_to_approver` and `send_message_to_user` together) |
+| `MCP_ASSISTANT_MSG_PER_TENANT_DAY` | 100 | messages per company (both message tools together) |
+| `MCP_ASSISTANT_MSG_RECIPIENT_COOLDOWN_SECONDS` | 60 | pause between messages to one person (both message tools) |
 | `MCP_ASSISTANT_MESSAGE_MAX_CHARS` | 1000 | message length |
 | `MCP_ASSISTANT_RESEND_PER_TENANT_DAY` | 50 | card re-sends per company (all kinds); per card also 3 re-sends, 10 s apart |
 | `MCP_ASSISTANT_COMMENT_PER_TENANT_DAY` | 50 | comments per company |
+| `MCP_ASSISTANT_REJECT_PER_TENANT_DAY` | 20 | executed `reject_request` per company; 0 switches the tool off |
+| `MCP_ASSISTANT_LINK_PER_TENANT_DAY` | 50 | executed `link_expense_to_request` per company; 0 switches the tool off |
 | `MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY` | 10 | `notify_me` per user across companies |
 | `MCP_ASSISTANT_NOTIFY_ME_MAX_CHARS` | 4000 | `notify_me` length |
 | `MCP_ASSISTANT_ACTIONS_MAX_DAYS` | 90 | journal look-back |

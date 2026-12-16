@@ -11,6 +11,17 @@ Shared plumbing for the assistant write tools (apps/mcp_server/tools/assistant.p
   (delivery_attempted=True), whatever its result.
 - service_error_text: flattens DRF errors of the resend services into one line.
 - message_prefix / COMMENT_PREFIX: the fixed assistant marks shown to people.
+
+Package 2 (apps/mcp_server/tools/assistant_writes.py):
+- ensure_live_admin: ensure_admin plus a live person (not "Система" pk=1, not "app")
+  with an active membership and a linked Telegram chat.
+- journaled_effect: a database side effect and the journal row of its call in one
+  transaction; if the effect rolls back, action_log writes an error row instead.
+- check_user_message_limits: send_message_to_user limits, executed sends only; shared with
+  send_message_to_approver (MESSAGE_ACTIONS).
+- check_reject_tenant_limit / check_link_tenant_limit + check_under_lock: daily ceilings of
+  executed rejects and links, checked under the tenant lock inside journaled_effect.
+- *_comment_text: Russian texts of the request comments and approval decisions.
 """
 
 from __future__ import annotations
@@ -46,6 +57,11 @@ RESEND_ACTIONS = (
     AssistantActionLog.ACTION_RESEND_REQUEST_CARD,
     AssistantActionLog.ACTION_RESEND_INVEST_RETURN_CARD,
     AssistantActionLog.ACTION_RESEND_PROJECT_INVESTMENT_CARD,
+)
+# Messages to a person through either tool share the per-person, per-tenant and cooldown limits.
+MESSAGE_ACTIONS = (
+    AssistantActionLog.ACTION_SEND_MESSAGE,
+    AssistantActionLog.ACTION_SEND_USER_MESSAGE,
 )
 
 
@@ -119,6 +135,7 @@ class ActionEntry:
     action: str = ""
     target_type: str = ""
     row_id: int | None = None
+    phase: str = ""
 
 
 @contextmanager
@@ -167,6 +184,7 @@ def _row_fields(entry: ActionEntry, *, result: str, error: str) -> dict[str, Any
     return {
         "tenant": entry.tenant,
         "action": entry.action,
+        "phase": entry.phase,
         "result": result,
         "actor_user": entry.user,
         "channel": entry.channel,
@@ -233,17 +251,23 @@ def _attempts_today(tenant):
 
 
 def check_message_limits(*, tenant, request_id: int, recipient_user_id: int) -> None:
-    """Raise AssistantLimitExceeded when a send_message would break a limit or the cooldown."""
+    """Raise AssistantLimitExceeded when a send_message would break a limit or the cooldown.
+
+    per_request_recipient counts send_message_to_approver only; per_recipient, per_tenant and
+    the cooldown count messages of send_message_to_approver and send_message_to_user together.
+    """
     messages = AssistantActionLog.objects.filter(
         tenant=tenant,
-        action=AssistantActionLog.ACTION_SEND_MESSAGE,
+        action__in=MESSAGE_ACTIONS,
         delivery_attempted=True,
     )
     today = messages.filter(created_at__gte=_day_start())
     to_recipient = today.filter(recipient_user_id=recipient_user_id)
 
     per_request = to_recipient.filter(
-        target_type=AssistantActionLog.TARGET_REQUEST, target_id=request_id
+        action=AssistantActionLog.ACTION_SEND_MESSAGE,
+        target_type=AssistantActionLog.TARGET_REQUEST,
+        target_id=request_id,
     ).count()
     if per_request >= settings.MCP_ASSISTANT_MSG_PER_REQUEST_RECIPIENT_DAY:
         raise AssistantLimitExceeded("Message limit reached: per_request_recipient")
@@ -318,3 +342,185 @@ def _flatten(value):
         text = str(value).strip()
         if text:
             yield text
+
+
+# ---------------------------------------------------------------------------
+# Package 2: live admins, journaled effects, user messages, comment texts
+# ---------------------------------------------------------------------------
+
+SYSTEM_USER_PK = 1  # displayed as "Система" (apps.modules.requests.command_options.system_user)
+TECHNICAL_USERNAMES = frozenset({"app"})
+
+
+def is_technical_user(user) -> bool:
+    """The system account (pk=1) and the technical "app" user act for no person."""
+    if user is None:
+        return True
+    username = (getattr(user, "username", "") or "").strip().lower()
+    return user.pk == SYSTEM_USER_PK or username in TECHNICAL_USERNAMES
+
+
+def ensure_live_admin(user, tenant, module_key: str | None) -> None:
+    """ensure_admin plus: a live person with an active membership and a linked Telegram chat."""
+    from apps.tenants.models import TenantMembership
+
+    ensure_admin(user, tenant, module_key)
+    if is_technical_user(user):
+        raise PermissionError("Technical accounts may not use this tool")
+    if not user.is_active or not TenantMembership.objects.filter(
+        user=user, tenant=tenant, is_active=True
+    ).exists():
+        raise PermissionError("Active membership in this company is required")
+    if not user.telegram_chat_id:
+        raise PermissionError("Your user has no Telegram chat linked")
+
+
+@contextmanager
+def journaled_effect(entry: ActionEntry):
+    """Run a database side effect and write the journal row of this call in one transaction.
+
+    The row (result=ok, delivery_attempted=True) is committed together with the effect;
+    action_log then finishes it. If the effect or the row fails, both roll back and
+    action_log writes a separate error row, so an effect never stays without a trace.
+    """
+    try:
+        with transaction.atomic():
+            yield
+            entry.delivery_attempted = True
+            row = AssistantActionLog.objects.create(
+                **_row_fields(entry, result=AssistantActionLog.RESULT_OK, error="")
+            )
+    except Exception:
+        entry.delivery_attempted = False
+        raise
+    entry.row_id = row.pk
+
+
+def check_user_message_limits(*, tenant, recipient_user_id: int) -> None:
+    """Limits of send_message_to_user (same settings as send_message_to_approver).
+
+    Only executed sends count (delivery_attempted=True); dry_run previews never do. Messages of
+    send_message_to_approver count too, so switching tools does not bypass a limit.
+    """
+    messages = AssistantActionLog.objects.filter(
+        tenant=tenant,
+        action__in=MESSAGE_ACTIONS,
+        delivery_attempted=True,
+    )
+    today = messages.filter(created_at__gte=_day_start())
+    if today.filter(recipient_user_id=recipient_user_id).count() >= settings.MCP_ASSISTANT_MSG_PER_RECIPIENT_DAY:
+        raise AssistantLimitExceeded("Message limit reached: per_recipient")
+    if today.count() >= settings.MCP_ASSISTANT_MSG_PER_TENANT_DAY:
+        raise AssistantLimitExceeded("Message limit reached: per_tenant")
+
+    cooldown = settings.MCP_ASSISTANT_MSG_RECIPIENT_COOLDOWN_SECONDS
+    if cooldown > 0:
+        now = timezone.now()
+        last = (
+            messages.filter(
+                recipient_user_id=recipient_user_id,
+                created_at__gte=now - datetime.timedelta(seconds=cooldown),
+            )
+            .order_by("-created_at")
+            .values_list("created_at", flat=True)
+            .first()
+        )
+        if last is not None:
+            wait = int(cooldown - (now - last).total_seconds()) + 1
+            raise AssistantLimitExceeded(f"Message limit reached: cooldown, retry in {wait} s")
+
+
+def _executed_today(tenant, action: str):
+    return _attempts_today(tenant).filter(action=action, phase=AssistantActionLog.PHASE_EXECUTE)
+
+
+def check_reject_tenant_limit(*, tenant) -> None:
+    """Daily ceiling on executed reject_request calls per tenant (0 = tool switched off)."""
+    if _executed_today(tenant, AssistantActionLog.ACTION_REJECT_REQUEST).count() >= (
+        settings.MCP_ASSISTANT_REJECT_PER_TENANT_DAY
+    ):
+        raise AssistantLimitExceeded("Reject limit reached for tenant")
+
+
+def check_link_tenant_limit(*, tenant) -> None:
+    """Daily ceiling on executed link_expense_to_request calls per tenant (0 = tool switched off)."""
+    if _executed_today(tenant, AssistantActionLog.ACTION_LINK_EXPENSE).count() >= (
+        settings.MCP_ASSISTANT_LINK_PER_TENANT_DAY
+    ):
+        raise AssistantLimitExceeded("Link limit reached for tenant")
+
+
+def check_under_lock(*, lock_key: tuple[int, int], check: Callable[[], None]) -> None:
+    """Run `check` under pg_advisory_xact_lock(lock_key) in the caller's open transaction.
+
+    Called first inside journaled_effect: the lock is held until the effect and its journal
+    row commit, so a concurrent call waits and then counts this one.
+    """
+    if not connection.in_atomic_block:
+        raise RuntimeError("check_under_lock must run inside a transaction")
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(%s::int4, %s::int4)", list(lock_key))
+    check()
+
+
+def rejection_comment_text(reason: str) -> str:
+    """Comment of the admin's rejecting approval row (the reason the owner gave)."""
+    return COMMENT_PREFIX + reason
+
+
+_DISCREPANCY_RU = {
+    "amount": "сумма расхода {expense} ≠ сумма заявки {request}",
+    "date_window": "дата расхода {expense} далеко от даты оплаты заявки {request}",
+    "vendor": "контрагент расхода «{expense}» ≠ контрагент заявки «{request}»",
+}
+
+
+def _discrepancies_ru(discrepancies) -> str:
+    parts = [
+        _DISCREPANCY_RU[d["kind"]].format(expense=d.get("expense") or "—", request=d.get("request") or "—")
+        for d in discrepancies
+        if d.get("kind") in _DISCREPANCY_RU
+    ]
+    return "; ".join(parts)
+
+
+def expense_link_comment_text(*, actor_name: str, expense_label: str, discrepancies, previous_label: str = "") -> str:
+    """Comment from "Система" on a request linked to an expense by the assistant."""
+    text = f"Заявка привязана к расходу {expense_label} вручную по поручению {actor_name} (ассистент)."
+    if previous_label:
+        text += f" Прежняя привязка: {previous_label}."
+    details = _discrepancies_ru(discrepancies)
+    if details:
+        text += f" Расхождения: {details}."
+    return text
+
+
+def expense_unlink_comment_text(*, actor_name: str, expense_label: str, new_request_id: int) -> str:
+    """Comment from "Система" on a request whose expense was moved to another request."""
+    return (
+        f"Привязка к расходу {expense_label} снята: расход привязан к заявке #{new_request_id} "
+        f"вручную по поручению {actor_name} (ассистент)."
+    )
+
+
+_EXPENSE_KIND_RU = {"bank": "банка", "cash": "кассы", "card": "карты"}
+
+
+def expense_number_label_text(doc_no: str) -> str:
+    """Label of a document number typed into a request but never resolved to an expense."""
+    return f"№{doc_no} (номер документа без найденного расхода)"
+
+
+def expense_label_text(*, kind: str, expense_id, doc_no: str = "", day=None, amount=None) -> str:
+    """Human label of an expense in comments, e.g. "расход банка #12 (№34 от 01.02.2026, 100.00)"."""
+    label = f"расход {_EXPENSE_KIND_RU.get(kind, kind)} #{expense_id}"
+    details = []
+    if doc_no:
+        details.append(f"№{doc_no}")
+    if day is not None:
+        details.append(f"от {day:%d.%m.%Y}")
+    if amount is not None:
+        details.append(str(amount))
+    if details:
+        label += " (" + ", ".join(details) + ")"
+    return label
