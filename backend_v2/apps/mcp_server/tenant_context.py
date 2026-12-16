@@ -1,7 +1,7 @@
 """Tenant of the current MCP request, resolved from the Host subdomain.
 
 config/asgi.py binds it for every /mcp and /.well-known/oauth-* request on a
-tenant host; tools, the OAuth provider and the service-key middleware read it.
+tenant host; tools and the OAuth provider read it.
 
 On the shared portal host (PORTAL_SHARED_HOST, e.g. app.kolberg.uz) no tenant is
 bound per request: config/asgi.py switches on the shared-host mode instead, and

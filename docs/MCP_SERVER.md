@@ -1,6 +1,6 @@
 # Kolberg MCP Server
 
-Reference documentation for the **Kolberg Data Server** — a [Model Context Protocol](https://modelcontextprotocol.io) server that lets AI assistants (Claude, ChatGPT, n8n agents) work with **one company's** Kolberg data: requests, finances, reports, payroll, investments, budgets, tasks and directories.
+Reference documentation for the **Kolberg Data Server** — a [Model Context Protocol](https://modelcontextprotocol.io) server that lets AI assistants (Claude, ChatGPT, the portal's Telegram AI assistant) work with **one company's** Kolberg data: requests, finances, reports, payroll, investments, budgets, tasks and directories.
 
 Source: [`backend_v2/apps/mcp_server/`](../backend_v2/apps/mcp_server/) · Design: [`docs/superpowers/specs/2026-09-30-tenant-mcp-design.md`](superpowers/specs/2026-09-30-tenant-mcp-design.md)
 
@@ -34,7 +34,6 @@ URL `https://app.kolberg.uz/mcp` (the host from `PORTAL_SHARED_HOST`). Login at 
 - Every company tool accepts an optional `company` argument (subdomain, case-insensitive, or numeric id; a subdomain wins over an id). With one available company it can be omitted; with several it is required. Unknown, foreign, inactive and MCP-disabled companies give the same error.
 - `list_my_companies()` returns the user's available companies with roles. Call it first.
 - `list_tools` is the union of tools visible in any of the user's companies; rights and modules are re-checked on each call in the chosen company.
-- `X-Service-Key` is rejected on the shared host: service keys work only on company hosts.
 - OAuth `redirect_uri` is restricted by `MCP_SHARED_REDIRECT_HOSTS` (§3). The login page and the OTP message name the client and the host the code goes to.
 - Off switch: `MCP_SHARED_HOST_ENABLED=false` (§3).
 
@@ -76,9 +75,13 @@ Token isolation: tokens with neither claim (portal tokens, tokens from the old s
 
 Lifetimes: access `MCP_ACCESS_TOKEN_MINUTES` (default 60), refresh `MCP_REFRESH_TOKEN_DAYS` (default 7).
 
-### 4.2 Service keys (n8n and other bots)
+### 4.2 Telegram AI assistant (internal)
 
-Header `X-Service-Key: <key>` on `https://<subdomain>.kolberg.uz/mcp`. The key (model `McpServiceCredential`, managed in Django admin; only its hash is stored) works **only on hosts of the tenants it is bound to**. The middleware mints a short-lived token for the key's synthetic admin user with `svc=True` and `mcp_tenant_id=<host tenant>`. An unknown, inactive or unbound key gets the same `401 {"error": "Invalid or inactive service key"}`. A service key sees every tool enabled for the company (synthetic admin).
+The Telegram AI assistant (`apps/modules/ai_assistant/mcp_client.py`) calls MCP over the internal Docker network (`MCP_INTERNAL_URL`) with the company subdomain as `Host`. It mints a short-lived access token (no refresh token) for **the user who asked**, with `mcp_tenant_id=<company>`; the token is checked like an OAuth token (§4.1), so the assistant sees exactly what this user may see.
+
+### 4.3 No other ways in
+
+The only ways in are OAuth on a company host, OAuth on the shared host (§2.1) and the assistant's internal token (§4.2). Service keys (`X-Service-Key`, model `McpServiceCredential`) were removed in December 2026: the header is ignored, and a request without a valid bearer token gets 401.
 
 ---
 
@@ -272,7 +275,7 @@ Write tools for an AI assistant (`tools/assistant.py`, `assistant_actions.py`). 
 - `resend_request_approval_card(request_id, approval_id)` — re-sends the Telegram card (old buttons removed). Module `requests`.
 - `resend_invest_return_approval_card(approval_id)`, `resend_project_investment_approval_card(approval_id)` — same for investment payouts and project investments; an undelivered first card is sent for the first time (`first_send=true`). Module `investments`.
 - `send_message_to_approver(request_id, user_id, text)` — reply to the approver's card in their private chat (needs `can_message=true`); text up to 1000 characters, HTML escaped, starts with the mark `Ассистент Kolberg по поручению <name>:`.
-- `add_request_comment(request_id, body)` — comment on a request with the prefix `Ассистент: `, written under the current user (for a service key — its service user). Module `requests`.
+- `add_request_comment(request_id, body)` — comment on a request with the prefix `Ассистент: `, written under the current user. Module `requests`.
 - `notify_me(text)` — message to the caller's own private Telegram chat only; HTML as in bot notifications (`<b>`, `<i>`), up to 4000 characters.
 - `list_assistant_actions(request_id, days, action, limit)` — read-only journal, newest first (`days` 1–90, `limit` 1–200); `result` is `ok | error | limited`. Any admin of the company sees all rows, including full message texts.
 
@@ -428,12 +431,10 @@ backend_v2/apps/mcp_server/
 ├── routing.py           path predicates used by config/asgi.py
 ├── auth.py              tenant-bound JWT decode + tenant/role/module checks
 ├── assistant_actions.py journal, limits, locks, message mark for assistant write tools
-├── models.py            McpServiceCredential, AssistantActionLog
-├── services.py          service-key provisioning and verification
+├── models.py            AssistantActionLog
 ├── http/
 │   ├── app.py           MCP ASGI app (SDK auth wiring)
-│   ├── middleware.py    401 → per-host resource_metadata
-│   └── service_key.py   X-Service-Key → tenant-bound token
+│   └── middleware.py    401 → per-host resource_metadata
 ├── oauth/
 │   ├── provider.py      KolbergOAuthProvider (tenant-bound codes and tokens)
 │   ├── views.py         /mcp/login/ OTP login

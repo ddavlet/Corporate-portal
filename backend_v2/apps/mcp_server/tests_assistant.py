@@ -308,18 +308,17 @@ class AssistantActionsServiceTests(_AssistantTestBase):
 
         self.assertEqual(caller_context(self.director), (AssistantActionLog.CHANNEL_USER, ""))
 
-    def test_caller_context_for_service_token(self):
+    def test_caller_context_ignores_legacy_svc_claim(self):
+        from rest_framework_simplejwt.tokens import AccessToken
         from apps.mcp_server.assistant_actions import caller_context
         from apps.mcp_server.auth import set_request_token
-        from apps.mcp_server.http.service_key import _mint_service_access_token
-        from apps.mcp_server.services import provision_service_credential
 
-        credential, _ = provision_service_credential("night-assistant", [self.tenant.id])
-        set_request_token(_mint_service_access_token(credential.service_user, self.tenant.id))
-        self.assertEqual(
-            caller_context(credential.service_user),
-            (AssistantActionLog.CHANNEL_SERVICE_KEY, "night-assistant"),
-        )
+        token = AccessToken.for_user(self.director)
+        token["svc"] = True
+        token["mcp_tenant_id"] = self.tenant.id
+        set_request_token(str(token))
+        self.addCleanup(set_request_token, "")
+        self.assertEqual(caller_context(self.director), (AssistantActionLog.CHANNEL_USER, ""))
 
     def test_message_prefix_names_the_caller(self):
         from apps.mcp_server.assistant_actions import message_prefix

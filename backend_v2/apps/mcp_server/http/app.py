@@ -4,7 +4,7 @@ and the shared portal host.
 
 config/asgi.py mounts it under /mcp/ on https://<tenant>.<BASE_DOMAIN> after
 binding the tenant, and on https://<PORTAL_SHARED_HOST> after switching on the
-shared-host mode (no tenant; X-Service-Key refused there); paths below are relative to /mcp:
+shared-host mode (no tenant); paths below are relative to /mcp:
   /           → MCP protocol
   /authorize  → OAuth authorize (redirects to /mcp/login/, Django)
   /token      → OAuth token
@@ -57,7 +57,6 @@ def get_mcp_asgi_app():
     from mcp.server.transport_security import TransportSecuritySettings
 
     from apps.mcp_server.http.middleware import with_mcp_resource_metadata
-    from apps.mcp_server.http.service_key import reject_service_key_on_shared_host, with_service_key_auth
     from apps.mcp_server.oauth.provider import KolbergOAuthProvider
     from apps.mcp_server.server import mcp
 
@@ -66,11 +65,11 @@ def get_mcp_asgi_app():
     mcp._auth_server_provider = provider
     mcp._token_verifier = ProviderTokenVerifier(provider)
 
-    _mcp_asgi_app = with_mcp_resource_metadata(reject_service_key_on_shared_host(with_service_key_auth(
+    _mcp_asgi_app = with_mcp_resource_metadata(
         mcp.streamable_http_app(
             streamable_http_path="/",
             stateless_http=True,
             transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         )
-    )))
+    )
     return _mcp_asgi_app

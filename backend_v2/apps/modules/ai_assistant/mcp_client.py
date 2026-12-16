@@ -1,8 +1,8 @@
 """MCP-клиент агента: короткий токен спросившего пользователя и сессия к MCP портала.
 
 MCP вызывается по внутренней сети Docker (config.MCP_INTERNAL_URL); тенант MCP
-определяет по Host, поэтому Host — поддомен тенанта. Токен — только access
-(как в apps/mcp_server/http/service_key.py), без записи refresh-токена.
+определяет по Host, поэтому Host — поддомен тенанта. Токен — только access,
+без записи refresh-токена.
 """
 
 import json

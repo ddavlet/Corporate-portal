@@ -8,8 +8,8 @@ from rest_framework_simplejwt.exceptions import InvalidToken
 
 from apps.tenants.shared_host import is_tenantless_path, resolve_member_tenant
 
-# Set on every JWT issued for an MCP connector (apps/mcp_server/oauth/tokens.py,
-# apps/mcp_server/http/service_key.py). Its presence marks a token as MCP-only.
+# Set on every tenant-bound MCP JWT (apps/mcp_server/oauth/tokens.py,
+# apps/modules/ai_assistant/mcp_client.py). Its presence marks a token as MCP-only.
 MCP_TENANT_CLAIM = "mcp_tenant_id"
 # Set on JWTs issued by the MCP OAuth flow on the shared portal host (PORTAL_SHARED_HOST): the token
 # is bound to the user, not to one company; the company is picked per tool call.

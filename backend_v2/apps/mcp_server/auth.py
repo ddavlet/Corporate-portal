@@ -2,7 +2,7 @@
 JWT validation and access-rights checking for the MCP server.
 
 The token is set per request via the _request_token contextvar (populated by
-KolbergOAuthProvider.load_access_token, or by the service-key middleware) and is
+KolbergOAuthProvider.load_access_token) and is
 valid only for the tenant of the request host (claim mcp_tenant_id) or, for a
 user-scoped token (claim mcp_user_scope), only on the shared portal host.
 
@@ -29,7 +29,7 @@ def set_request_token(token: str) -> None:
 
 
 def _get_token() -> str:
-    """JWT of the current request (set by the OAuth provider / service-key middleware)."""
+    """JWT of the current request (set by the OAuth provider)."""
     token = _request_token.get("").strip()
     if not token:
         raise PermissionError("Not authenticated: connect this MCP server via OAuth.")
@@ -62,26 +62,7 @@ def _decode_token(token: str) -> int:
     return user_id
 
 
-def _is_service_claim(token: str) -> bool:
-    """True if `token` was minted by the service-key middleware (custom `svc` claim)."""
-    try:
-        return bool(AccessToken(token).payload.get("svc", False))
-    except TokenError:
-        return False
-
-
-def _get_user_and_tenant(user_id: int, tenant_id: int, *, service_mode: bool = False):
-    try:
-        return _get_user_and_tenant_unchecked(user_id, tenant_id)
-    except PermissionError:
-        if service_mode:
-            raise PermissionError(
-                f"Access denied: tenant {tenant_id} is not accessible with this key"
-            )
-        raise
-
-
-def _get_user_and_tenant_unchecked(user_id: int, tenant_id: int):
+def _get_user_and_tenant(user_id: int, tenant_id: int):
     from apps.accounts.models import User
     from apps.tenants.models import Tenant, TenantMembership
 
@@ -114,7 +95,7 @@ def require_module_access(tenant_id: int, module_key: str):
     """
     token = _get_token()
     user_id = _decode_token(token)
-    user, tenant = _get_user_and_tenant(user_id, tenant_id, service_mode=_is_service_claim(token))
+    user, tenant = _get_user_and_tenant(user_id, tenant_id)
 
     from apps.tenants.permissions import has_effective_module_access
 
@@ -134,7 +115,7 @@ def require_admin_access(tenant_id: int):
     """
     token = _get_token()
     user_id = _decode_token(token)
-    user, tenant = _get_user_and_tenant(user_id, tenant_id, service_mode=_is_service_claim(token))
+    user, tenant = _get_user_and_tenant(user_id, tenant_id)
 
     from apps.tenants.models import TenantUserRole
 
@@ -150,7 +131,7 @@ def require_admin_or_director(tenant_id: int):
     """Validate the env token and ensure the user is admin or director."""
     token = _get_token()
     user_id = _decode_token(token)
-    user, tenant = _get_user_and_tenant(user_id, tenant_id, service_mode=_is_service_claim(token))
+    user, tenant = _get_user_and_tenant(user_id, tenant_id)
 
     from apps.tenants.models import TenantUserRole
 
@@ -172,4 +153,4 @@ def require_member(tenant_id: int):
     """
     token = _get_token()
     user_id = _decode_token(token)
-    return _get_user_and_tenant(user_id, tenant_id, service_mode=_is_service_claim(token))
+    return _get_user_and_tenant(user_id, tenant_id)
