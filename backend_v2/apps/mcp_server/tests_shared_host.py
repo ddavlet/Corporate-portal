@@ -344,13 +344,15 @@ class McpTokenKindTests(TestCase):
         with self.assertRaises(PermissionError):
             _decode_token(str(both))
 
-    def test_service_and_portal_tokens_rejected_on_shared_host(self):
+    def test_legacy_service_and_portal_tokens_rejected_on_shared_host(self):
         from rest_framework_simplejwt.tokens import AccessToken
         from apps.mcp_server.auth import _decode_token
-        from apps.mcp_server.http.service_key import _mint_service_access_token
 
+        legacy_service = AccessToken.for_user(self.user)
+        legacy_service["svc"] = True
+        legacy_service["mcp_tenant_id"] = self.a.id
         with _shared_mode():
-            for token in (_mint_service_access_token(self.user, self.a.id), str(AccessToken.for_user(self.user))):
+            for token in (str(legacy_service), str(AccessToken.for_user(self.user))):
                 with self.subTest(token=token[:12]), self.assertRaises(PermissionError):
                     _decode_token(token)
 
@@ -879,38 +881,6 @@ class SharedHostOAuthProviderTests(TestCase):
         header = dict(sent[0]["headers"])[b"www-authenticate"].decode()
         self.assertIn(f'resource_metadata="https://{SHARED}/.well-known/oauth-protected-resource"', header)
 
-    def test_service_key_refused_on_shared_host_only(self):
-        import json
-        from asgiref.sync import async_to_sync
-        from apps.mcp_server.http.service_key import reject_service_key_on_shared_host
-
-        reached = []
-
-        async def inner(scope, receive, send):
-            reached.append(True)
-            await send({"type": "http.response.start", "status": 200, "headers": []})
-
-        scope = {"type": "http", "headers": [(b"x-service-key", b"anything")]}
-        sent = []
-
-        async def send(message):
-            sent.append(message)
-
-        with _shared_mode():
-            async_to_sync(reject_service_key_on_shared_host(inner))(scope, None, send)
-        self.assertEqual(reached, [])
-        self.assertEqual(sent[0]["status"], 401)
-        self.assertEqual(
-            json.loads(sent[1]["body"]),
-            {"error": "Service keys work only on company hosts: https://<subdomain>.kolberg.uz/mcp"},
-        )
-
-        sent.clear()
-        _bind_tenant(self.a)
-        async_to_sync(reject_service_key_on_shared_host(inner))(scope, None, send)
-        self.assertEqual(reached, [True])
-        self.assertEqual(sent[0]["status"], 200)
-
 
 # ---------------------------------------------------------------------------
 # Step 7 — /mcp/login/ on the shared host
@@ -1180,18 +1150,17 @@ class SharedHostMcpAsgiTests(TestCase):
             f"https://{SHARED}/.well-known/oauth-protected-resource", resp_headers[b"www-authenticate"].decode()
         )
 
-    def test_real_app_refuses_service_key(self):
-        credential, raw_key = _provision(self.tenant)
+    def test_real_app_treats_service_key_header_as_unauthenticated(self):
         headers = [
             (b"content-type", b"application/json"),
             (b"accept", b"application/json, text/event-stream"),
-            (b"x-service-key", raw_key.encode()),
+            (b"x-service-key", b"svc_0123456789abcdef_anything"),
         ]
-        status, body, _ = _asgi(SHARED, "/mcp/", method="POST", headers=headers, body=b"{}")
+        status, _, resp_headers = _asgi(SHARED, "/mcp/", method="POST", headers=headers, body=b"{}")
         self.assertEqual(status, 401)
-        self.assertEqual(body, {"error": "Service keys work only on company hosts: https://<subdomain>.kolberg.uz/mcp"})
-        credential.refresh_from_db()
-        self.assertIsNone(credential.last_used_at)
+        self.assertIn(
+            f"https://{SHARED}/.well-known/oauth-protected-resource", resp_headers[b"www-authenticate"].decode()
+        )
 
     def test_login_page_via_asgi(self):
         status, _, _ = _asgi(SHARED, "/mcp/login/", query=f"t={_signed(None)}".encode())
@@ -1199,13 +1168,6 @@ class SharedHostMcpAsgiTests(TestCase):
 
     def test_non_mcp_paths_unchanged(self):
         self.assertEqual(_asgi(SHARED, "/api/portal/config/")[0], 200)
-
-
-def _provision(tenant):
-    """(credential, raw key) of a service key bound to `tenant`."""
-    from apps.mcp_server.services import provision_service_credential
-
-    return provision_service_credential("shared-host-test", [tenant.id])
 
 
 @override_settings(**_SHARED_SETTINGS)
@@ -1450,23 +1412,16 @@ class TenantHostUnchangedTests(TestCase):
         text = _text(async_to_sync(mcp.call_tool)("get_current_tenant", {}))
         self.assertIn('"thu-a"', text)
 
-    def test_service_key_still_works_on_tenant_host(self):
-        from asgiref.sync import async_to_sync
-        from apps.mcp_server.http.service_key import reject_service_key_on_shared_host, with_service_key_auth
-        _, raw_key = _provision(self.tenant)
-        seen = {}
-
-        async def inner(scope, receive, send):
-            seen["auth"] = dict(scope["headers"]).get(b"authorization", b"").decode()
-            await send({"type": "http.response.start", "status": 200, "headers": []})
-
-        sent = []
-
-        async def send(message):
-            sent.append(message)
-
-        _bind_tenant(self.tenant)
-        app = reject_service_key_on_shared_host(with_service_key_auth(inner))
-        async_to_sync(app)({"type": "http", "headers": [(b"x-service-key", raw_key.encode())]}, None, send)
-        self.assertEqual(sent[0]["status"], 200)
-        self.assertTrue(seen["auth"].startswith("Bearer "))
+    def test_service_key_header_on_tenant_host_is_unauthenticated(self):
+        # Service keys were removed: X-Service-Key must not authenticate anyone on /mcp.
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"accept", b"application/json, text/event-stream"),
+            (b"x-service-key", b"svc_0123456789abcdef_anything"),
+        ]
+        status, _, resp_headers = _asgi("thu-a.kolberg.uz", "/mcp/", method="POST", headers=headers, body=b"{}")
+        self.assertEqual(status, 401)
+        self.assertIn(
+            "https://thu-a.kolberg.uz/.well-known/oauth-protected-resource",
+            resp_headers[b"www-authenticate"].decode(),
+        )

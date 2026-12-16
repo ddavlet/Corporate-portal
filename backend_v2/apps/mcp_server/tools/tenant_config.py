@@ -10,7 +10,6 @@ from apps.mcp_server.auth import (
     _get_token,
     _decode_token,
     _get_user_and_tenant,
-    _is_service_claim,
 )
 from apps.mcp_server.utils import json_safe
 
@@ -23,7 +22,7 @@ def get_my_role(tenant_id: int) -> dict[str, Any]:
     """
     token = _get_token()
     user_id = _decode_token(token)
-    user, tenant = _get_user_and_tenant(user_id, tenant_id, service_mode=_is_service_claim(token))
+    user, tenant = _get_user_and_tenant(user_id, tenant_id)
 
     from apps.tenants.models import TenantUserRole
 
@@ -48,7 +47,7 @@ def list_my_modules(tenant_id: int) -> list[dict[str, Any]]:
     """
     token = _get_token()
     user_id = _decode_token(token)
-    user, tenant = _get_user_and_tenant(user_id, tenant_id, service_mode=_is_service_claim(token))
+    user, tenant = _get_user_and_tenant(user_id, tenant_id)
 
     from apps.tenants.models import TenantModuleConfig
     from apps.tenants.permissions import has_effective_module_access

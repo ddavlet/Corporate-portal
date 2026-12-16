@@ -77,20 +77,11 @@ def ensure_admin(user, tenant, module_key: str | None) -> None:
 
 
 def caller_context(user) -> tuple[str, str]:
-    """(channel, credential_name) of the current token: service key name or a human user."""
-    from apps.mcp_server.models import McpServiceCredential
+    """(channel, credential_name) of the caller: every MCP token belongs to a human user.
 
-    try:
-        token = auth._get_token()
-    except PermissionError:
-        token = ""
-    if token and auth._is_service_claim(token):
-        name = (
-            McpServiceCredential.objects.filter(service_user_id=getattr(user, "pk", None))
-            .values_list("name", flat=True)
-            .first()
-        )
-        return AssistantActionLog.CHANNEL_SERVICE_KEY, name or ""
+    CHANNEL_SERVICE_KEY stays in AssistantActionLog only for rows written before service keys
+    were removed.
+    """
     return AssistantActionLog.CHANNEL_USER, ""
 
 
