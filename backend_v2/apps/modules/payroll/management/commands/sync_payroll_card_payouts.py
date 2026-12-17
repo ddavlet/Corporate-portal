@@ -7,6 +7,7 @@ import datetime as dt
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
+from apps.modules.kapitalbank.window import in_exchange_window, outside_window_warning
 from apps.modules.payroll import card_sync
 
 MAX_MANUAL_DAYS = 120
@@ -30,12 +31,23 @@ class Command(BaseCommand):
         mode = options["mode"]
         now = self._parse_now(options.get("now"))
         since = self._parse_since(mode, options.get("since"), now)
+        if mode == "manual" and not in_exchange_window(now):
+            self.stderr.write(self.style.WARNING(outside_window_warning(now)))
         report = card_sync.sync(
             mode=mode, now=now, since=since, tenant_subdomain=options.get("tenant"), dry_run=options["dry_run"]
         )
+        if report.skipped_window:
+            self.stdout.write("Outside the Kapitalbank exchange window (Mon–Fri 07:00–19:00 Tashkent); nothing was sent to the bank.")
+            return
         if report.skipped_locked:
             self.stdout.write("Another payroll card sync holds the lock; this run was skipped.")
             return
+        if report.paused:
+            self.stderr.write(
+                self.style.ERROR(
+                    f"The bank refused the login of {report.paused} connection(s): paused (make kapitalbank-status)."
+                )
+            )
         # Counters only: no names, card accounts or amounts per person.
         self.stdout.write(
             f"Payroll card sync{' (dry-run)' if options['dry_run'] else ''}: "

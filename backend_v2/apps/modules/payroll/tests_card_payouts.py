@@ -310,18 +310,117 @@ class CardSyncTests(_SyncMixin, TestCase):
 
     def test_bank_error_is_event_without_secrets(self):
         # Criterion 20.
-        self.bank.errors["GetDoc1C"] = {"error": {"code": 61002, "message": "IP не разрешён"}}
+        # A non-authorization error (61002 IP and the other login codes pause the connection instead).
+        self.bank.errors["GetDoc1C"] = {"error": {"code": 60009, "message": "Неверный формат запроса"}}
         with self.assertLogs("apps.modules.payroll.card_sync", level="WARNING") as logs:
             report = self.run_sync()
         self.assertEqual(report.accounts_failed, 1)
         event = SyncEvent.objects.get(kind=SyncEvent.ERROR)
         self.assertEqual(event.payload["source"], "payroll_card")
-        self.assertEqual(event.payload["code"], 61002)
+        self.assertEqual(event.payload["code"], 60009)
         blob = f"{event.message} {event.payload} {logs.output}"
         for secret in (PASSWORD, LOGIN):
             self.assertNotIn(secret, blob)
         self.run_sync()
         self.assertEqual(SyncEvent.objects.filter(kind=SyncEvent.ERROR).count(), 1)  # one per day
+
+    @patch("apps.modules.kapitalbank.alerts._send_text", return_value=True)
+    def test_refused_login_pauses_connection_and_stops_requests(self, send):
+        # 16.12.2026: the bank locked the logins after 5 wrong attempts sent within a second.
+        self.bank.errors["GetDoc1C"] = {"error": {"code": 61003, "message": "Логин или пароль указаны не верно. Попытка 1"}}
+        report = self.run_sync("nightly")  # 40 days and the payroll directory: many requests without the stop
+        self.assertEqual(report.paused, 1)
+        self.assertEqual([m for m, _ in self.bank.calls], ["APILogin", "GetDoc1C"])
+        self.conn.refresh_from_db()
+        self.assertIsNotNone(self.conn.paused_at)
+        self.assertIn("61003", self.conn.pause_reason)
+        self.assertEqual(send.call_count, 1)
+        self.assertIn("make kapitalbank-resume TENANT=", send.call_args.kwargs["text"])
+        blob = f"{self.conn.pause_reason} {list(SyncEvent.objects.values_list('message', 'payload'))} {send.call_args_list}"
+        for secret in (PASSWORD, LOGIN, "example-session-id"):
+            self.assertNotIn(secret, blob)
+        self.assertEqual(SyncEvent.objects.filter(kind=SyncEvent.ERROR, payload__stage="auth_pause").count(), 1)
+
+        self.run_sync()
+        self.run_sync("nightly")
+        self.assertEqual(len(self.bank.calls), 2)  # paused: no request and no new message
+        self.assertEqual(send.call_count, 1)
+
+    @patch("apps.modules.kapitalbank.alerts._send_text", return_value=True)
+    def test_refused_login_shared_by_two_tenants_is_tried_once(self, send):
+        # lemonfit / lemonhavo: two connections, one bank login (the same LOGIN here).
+        havo = Tenant.objects.create(name="Havo", subdomain="havo", is_active=True)
+        havo_conn = self._connection(havo)
+        self._transit_link(havo)
+        self.bank.errors["GetDoc1C"] = {"error": {"code": 61003, "message": "Логин или пароль указаны не верно. Попытка 1"}}
+        report = self.run_sync("nightly")
+        self.assertEqual([m for m, _ in self.bank.calls], ["APILogin", "GetDoc1C"])
+        self.assertEqual(report.paused, 1)
+        for conn in (self.conn, havo_conn):
+            conn.refresh_from_db()
+            self.assertIsNotNone(conn.paused_at)
+        self.assertEqual(send.call_count, 1)  # one message names both companies
+        self.assertIn("havo", send.call_args.kwargs["text"])
+
+    @patch("apps.modules.kapitalbank.alerts._send_text", return_value=True)
+    def test_refused_login_is_paused_at_once_not_after_the_run(self, send):
+        # The import may start meanwhile: it must already see the pause and not try the password.
+        self.bank.errors["GetDoc1C"] = {"error": {"code": 61003, "message": "Попытка 1"}}
+        seen = []
+
+        def directory(ctx, transits):
+            seen.append(KapitalbankConnection.objects.get(pk=self.conn.pk).paused_at)
+
+        with patch("apps.modules.payroll.card_sync._sync_directory", directory):
+            report = self.run_sync("nightly")
+        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(seen[0])  # paused before the run went on to the next step
+        self.assertEqual((report.paused, send.call_count), (1, 1))
+
+    def test_pause_between_two_days_stops_further_requests(self):
+        # make kapitalbank-pause (or the import's refused login) while the 40-day nightly run goes.
+        original = self.bank.post
+
+        def pause_after_first_statement(url, json=None, headers=None, timeout=None):
+            reply = original(url, json=json, headers=headers, timeout=timeout)
+            if url.endswith("/GetDoc1C"):
+                KapitalbankConnection.objects.filter(pk=self.conn.pk).update(paused_at=NOW, pause_reason="вручную")
+            return reply
+
+        self.bank.post = pause_after_first_statement
+        report = self.run_sync("nightly")
+        self.assertEqual([m for m, _ in self.bank.calls], ["APILogin", "GetDoc1C"])
+        self.assertEqual(report.paused, 0)
+        self.conn.refresh_from_db()
+        self.assertEqual(self.conn.pause_reason, "вручную")
+
+    @patch("apps.modules.kapitalbank.alerts._send_text", return_value=True)
+    def test_refused_login_in_dry_run_still_pauses(self, send):
+        self.bank.login = {"error": {"code": 60103, "message": "Учетная запись заблокирована"}, "result": None}
+        report = self.run_sync(dry_run=True, tenant_subdomain=self.tenant.subdomain)
+        self.assertEqual(report.paused, 1)
+        self.assertEqual([m for m, _ in self.bank.calls], ["APILogin"])
+        self.conn.refresh_from_db()
+        self.assertIn("60103", self.conn.pause_reason)
+        self.assertEqual(send.call_count, 1)
+
+    def test_outside_window_scheduled_sync_sends_nothing(self):
+        for mode, hour in (("hourly", 6), ("hourly", 19), ("nightly", 5), ("nightly", 22)):
+            with self.subTest(mode=mode, hour=hour):
+                report = self.run_sync(mode, now=NOW.replace(hour=hour - 5))  # NOW is UTC, Tashkent is UTC+5
+                self.assertTrue(report.skipped_window)
+        for days in (1, 2):  # NOW is a Friday: Saturday and Sunday at 12:00
+            for mode in ("hourly", "nightly"):
+                self.assertTrue(self.run_sync(mode, now=NOW + timedelta(days=days)).skipped_window)
+        self.assertEqual(self.bank.calls, [])
+
+    def test_manual_sync_outside_window_goes_with_warning(self):
+        evening = NOW.replace(hour=16)  # 21:00 in Tashkent
+        with self.assertLogs("apps.modules.payroll.card_sync", level="WARNING") as logs:
+            report = self.run_sync("manual", now=evening, since=PAY_DAY)
+        self.assertFalse(report.skipped_window)
+        self.assertGreater(len(self.bank.calls), 0)
+        self.assertIn("вне окна обмена", "\n".join(logs.output))
 
     def test_rows_regrouped_when_sheet_completes_on_later_run(self):
         # The bank does not order content and may return part of the day: no sheet until the sums match.
@@ -1178,7 +1277,7 @@ class CardCommandTests(_SyncMixin, TestCase):
         self.setup_sync()
         patcher = patch(
             "apps.modules.payroll.card_sync.KapitalbankClient",
-            side_effect=lambda login, password: KapitalbankClient(login, password, session=self.bank),
+            side_effect=lambda login, password, **kwargs: KapitalbankClient(login, password, session=self.bank),
         )
         patcher.start()
         self.addCleanup(patcher.stop)

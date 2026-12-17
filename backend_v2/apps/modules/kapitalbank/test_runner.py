@@ -12,9 +12,17 @@ from apps.modules.vendors.models import Vendor
 from apps.modules.wallets.calendar_utils import TASHKENT, start_of_year_utc
 from apps.modules.wallets.models import BankAccount, CorporateCardAccount, Wallet
 from apps.modules.wallets.resolution import get_or_create_bank_wallet_for_account
+from apps.tenants.models import Tenant, TenantModuleConfig
 
 from .classification import OTHER_CURRENCY, SERVICE_IGNORE_REASON
-from .client import BankListedAccount, KapitalbankError, Statement, StatementDoc
+from .client import (
+    BankListedAccount,
+    KapitalbankAuthError,
+    KapitalbankError,
+    KapitalbankLoginError,
+    Statement,
+    StatementDoc,
+)
 from .fixtures import ACCOUNT_1, ACCOUNT_2, MFO, KapitalbankFixtures
 from .ingest import IngestResult
 from .models import AccountSyncState, BankAccountLink, KapitalbankAlertSettings, KapitalbankConnection, SyncEvent
@@ -28,6 +36,7 @@ NEW_ACCOUNT = "20208000904843803011"
 SERVICE_ACCOUNT = "20208000000000000001"
 # Placeholder numbers whose balance-account prefix gives the kind (classification.PREFIX_KINDS).
 NEW_ACCOUNT_2 = "20208000904843803012"
+HAVO_ACCOUNT = "20208000704843803020"
 NEW_SERVICE_ACCOUNT = "22613000900000000001"
 NEW_CARD_ACCOUNT = "22620000900000000001"
 COUNTERPARTY = "20208840100400002020"
@@ -755,6 +764,172 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertIn("на паузе", report.error)
         self.assertEqual(self.factory_calls, 0)
         self.assertEqual(self.fake.list_calls, 0)
+
+    # --- authorization errors and the exchange window ---------------------------------------
+
+    def test_refused_login_stops_tenant_pauses_and_alerts_once(self):
+        # 16.12.2026: every account × day was a separate request, 5 wrong attempts locked the login.
+        self.fake.errors[ACCOUNT_2] = KapitalbankAuthError(61003, f"Логин или пароль указаны не верно. Попытка 1 {LOGIN}")
+
+        report = self.run_import("daytime")
+
+        self.assertEqual(self.fake.calls, [(ACCOUNT_2, TODAY)])  # …3004 first; …3001 never asked
+        self.assertEqual(report.paused, 1)
+        self.assertEqual(report.accounts_failed, 2)
+        self.conn.refresh_from_db()
+        self.assertIsNotNone(self.conn.paused_at)
+        self.assertIn("61003", self.conn.pause_reason)
+        texts = self.texts()
+        self.assertEqual(len(texts), 1)  # the pause message only: no down alert per account
+        self.assertIn("обмен на паузе", texts[0])
+        self.assertIn("make kapitalbank-resume TENANT=kp", texts[0])
+        event = SyncEvent.objects.get(kind=SyncEvent.ERROR)
+        self.assertEqual((event.payload["code"], event.payload["stage"]), (61003, "auth_pause"))
+        self.assertFalse(AccountSyncState.objects.filter(consecutive_failures__gt=0).exists())
+        blob = f"{self.conn.pause_reason} {texts} {list(SyncEvent.objects.values_list('message', 'payload'))}"
+        for secret in (PASSWORD, LOGIN, BASIC_TOKEN):
+            self.assertNotIn(secret, blob)
+
+        self.run_import("daytime")
+        self.run_import("nightly")
+
+        self.assertEqual(self.fake.calls, [(ACCOUNT_2, TODAY)])  # paused: no request until resume
+        self.assertEqual(len(self.texts()), 1)
+
+    def test_refused_login_pauses_other_company_on_same_bank_login(self):
+        # Lemonfit ONE and Lemonfit Havo: one bank login, one attempt counter at the bank.
+        havo = Tenant.objects.create(name="Havo", subdomain="havo", is_active=True)
+        TenantModuleConfig.objects.create(tenant=havo, module_key="bank", is_enabled=True)
+        havo_conn = KapitalbankConnection(tenant=havo, login=LOGIN, is_enabled=True)
+        havo_conn.set_password(PASSWORD)
+        havo_conn.save()
+        wallet = get_or_create_bank_wallet_for_account(tenant=havo, account_no=HAVO_ACCOUNT, mfo=MFO)
+        BankAccountLink.objects.create(
+            tenant=havo, account_no=HAVO_ACCOUNT, branch=MFO, name="Havo",
+            decision=BankAccountLink.LINKED, bank_account=wallet.bank_account,
+        )
+        self.fake.errors[ACCOUNT_2] = KapitalbankAuthError(61003, "Логин или пароль указаны не верно. Попытка 1")
+
+        report = self.run_import("daytime")
+
+        self.assertEqual(self.fake.calls, [(ACCOUNT_2, TODAY)])  # Havo never asked the bank
+        self.assertEqual(report.paused, 1)
+        havo_conn.refresh_from_db()
+        self.assertIsNotNone(havo_conn.paused_at)
+        texts = self.texts()
+        self.assertEqual(len(texts), 1)  # one message names both companies
+        self.assertIn("TENANT=", texts[0])
+        self.assertIn("havo", texts[0])
+        self.assertNotIn(LOGIN, f"{texts} {list(SyncEvent.objects.values_list('message', 'payload'))}")
+
+    def test_refused_login_on_account_list_pauses_before_statements(self):
+        self.fake.list_error = KapitalbankAuthError(60103, "Учетная запись заблокирована")
+
+        report = self.run_import("nightly")
+
+        self.assertEqual(self.fake.list_calls, 1)
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(report.paused, 1)
+        self.conn.refresh_from_db()
+        self.assertIn("60103", self.conn.pause_reason)
+        self.assertEqual(len(self.texts()), 1)
+
+    def test_refused_login_on_manual_refresh_pauses(self):
+        self.fake.list_error = KapitalbankAuthError(60600, "Не верный логин или пароль")
+
+        report = refresh_accounts(tenant_subdomain="kp", now=NOW, client_factory=self.factory)
+
+        self.assertIn("паузу", report.error)
+        self.conn.refresh_from_db()
+        self.assertIsNotNone(self.conn.paused_at)
+        self.assertEqual(len(self.texts()), 1)
+
+    def test_pause_between_two_days_stops_further_requests(self):
+        # A pause set while a nightly run goes (make kapitalbank-pause, or the payroll sync's refused
+        # login on the same bank login) stops it before the next day, not at the end of the run.
+        fetched = []
+
+        def pause_after_first(*, account_no, branch, day):
+            fetched.append((account_no, day))
+            KapitalbankConnection.objects.filter(pk=self.conn.pk).update(paused_at=NOW, pause_reason="вручную")
+            return statement()
+
+        self.fake.get_statement = pause_after_first
+
+        report = self.run_import("nightly")
+
+        self.assertEqual(fetched, [(ACCOUNT_2, TODAY)])
+        self.assertEqual(report.accounts_failed, 2)
+        self.assertEqual(report.paused, 0)  # the owner's pause: no second message
+        self.conn.refresh_from_db()
+        self.assertEqual(self.conn.pause_reason, "вручную")
+        self.gw.assert_not_called()
+
+    def test_login_failure_without_verdict_fails_tenant_once(self):
+        # Network / 5xx / no sid at login: the dead client stops the tenant, no pause, one event.
+        self.fake.errors[ACCOUNT_2] = KapitalbankLoginError(None, "Вход в банк не удался: HTTP 502")
+
+        report = self.run_import("daytime")
+
+        self.assertEqual(self.fake.calls, [(ACCOUNT_2, TODAY)])
+        self.assertEqual((report.accounts_failed, report.paused), (2, 0))
+        self.conn.refresh_from_db()
+        self.assertIsNone(self.conn.paused_at)
+        event = SyncEvent.objects.get(kind=SyncEvent.ERROR, link=None)
+        self.assertEqual(event.payload["stage"], "login")
+        # …3004, on which the login failed, counts too: otherwise a one-account tenant never gets a down alert.
+        for link in (self.link1, self.link2):
+            self.assertEqual(AccountSyncState.objects.get(link=link).consecutive_failures, 1)
+
+    def test_monday_nightly_loads_friday_to_sunday(self):
+        # No exchange at weekends: Monday's 07:00 full run must load the weekend days itself.
+        self.assertEqual(TODAY.weekday(), 0)
+        monday_7 = NOW.replace(hour=2)  # 07:00 in Tashkent
+
+        self.run_import("nightly", now=monday_7)
+
+        friday, saturday, sunday = (TODAY - timedelta(days=n) for n in (3, 2, 1))
+        for account in (ACCOUNT_1, ACCOUNT_2):
+            self.assertTrue({friday, saturday, sunday, TODAY} <= set(self.fake.days(account)))
+
+    def test_weekend_scheduled_runs_send_nothing(self):
+        for days_back in (1, 2):  # Sunday and Saturday at 12:00 Tashkent
+            for mode in ("daytime", "nightly"):
+                report = self.run_import(mode, now=NOW - timedelta(days=days_back))
+                self.assertTrue(report.skipped_window)
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.factory_calls, 0)
+
+    def test_other_bank_errors_do_not_pause(self):
+        self.fake.errors[ACCOUNT_2] = KapitalbankError(60102, "Доступ запрещён")
+
+        self.run_import("daytime")
+
+        self.conn.refresh_from_db()
+        self.assertIsNone(self.conn.paused_at)
+        self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY])
+
+    def test_scheduled_runs_outside_window_send_nothing(self):
+        # Exchange window 07:00–19:00 Tashkent (UTC+5): 06:59, 19:00 and the old 05:45 / 22:00 runs.
+        for mode, utc in (("daytime", (1, 59)), ("daytime", (14, 0)), ("nightly", (0, 45)), ("daytime", (17, 0))):
+            with self.subTest(mode=mode, utc=utc):
+                report = self.run_import(mode, now=NOW.replace(hour=utc[0], minute=utc[1]))
+                self.assertTrue(report.skipped_window)
+        self.assertEqual(self.factory_calls, 0)
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(SyncEvent.objects.count(), 0)
+
+        report = self.run_import("daytime", now=NOW.replace(hour=2, minute=0))  # 07:00: inside
+        self.assertFalse(report.skipped_window)
+        self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY])
+
+    def test_manual_run_outside_window_goes_with_warning(self):
+        evening = NOW.replace(hour=16)  # 21:00 in Tashkent
+        with self.assertLogs("apps.modules.kapitalbank.runner", level="WARNING") as logs:
+            report = self.run_import("manual", now=evening, days=[TODAY], tenant_subdomain="kp")
+        self.assertFalse(report.skipped_window)
+        self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY])
+        self.assertIn("вне окна обмена", "\n".join(logs.output))
 
     def test_refresh_accounts_works_while_disabled_and_writes_links_only(self):
         KapitalbankConnection.objects.filter(pk=self.conn.pk).update(is_enabled=False)

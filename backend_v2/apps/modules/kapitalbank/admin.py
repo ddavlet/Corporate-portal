@@ -49,6 +49,15 @@ class KapitalbankConnectionForm(forms.ModelForm):
         raw = self.cleaned_data.get("password")
         if raw:
             obj.set_password(raw)
+        elif "login" in self.changed_data:
+            obj.clear_session()  # a session of the old login must not be used for the new one
+        if raw or "login" in self.changed_data:
+            # The session is shared by every connection of the login: a sid of the old password or
+            # login must not be picked up from another connection either.
+            logins = {obj.login, self.initial.get("login") or obj.login}
+            KapitalbankConnection.objects.filter(login__in=logins).exclude(pk=obj.pk).update(
+                session_enc="", session_expires_at=None
+            )
         if commit:
             obj.save()
         return obj
