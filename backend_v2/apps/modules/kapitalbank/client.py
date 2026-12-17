@@ -1,5 +1,20 @@
 """Kapitalbank (KapitalAPI, docs V.4) HTTP client: GetDoc1C statements, APILogin account and client lists,
-GetWorkers1C / GetZP1C payroll directories (parsed by a whitelist: no passport, INN or birth date)."""
+GetWorkers1C / GetZP1C payroll directories (parsed by a whitelist: no passport, INN or birth date).
+
+Authorization (docs V.4, 1.1 APILogin): the login and password (Basic auth) are sent only to APILogin,
+which returns a session id ``sid`` that lives 24 hours; every other method gets ``sid`` in its JSON body.
+The sid is kept in a SessionStore (encrypted on the connection) and reused by later runs until it
+expires, so the bank checks the password about once a day per login instead of in every request.
+60101 "Сессия истекла" logs in again, at most once per client.
+
+Login is fail-closed, so one bad password never turns into a series of attempts (16.12.2026 the bank
+locked all logins after 5 wrong attempts sent within a second):
+- any refusal of the login (an error code or HTTP 4xx from APILogin; AUTH_ERROR_CODES anywhere) raises
+  KapitalbankAuthError: the callers pause the connection;
+- a login that failed without the bank's verdict (network, HTTP 5xx, no sid) raises KapitalbankLoginError;
+- either kills the client: every later call raises the same error without a request; a client never
+  sends more than MAX_LOGINS APILogin requests, and none while its connection is paused.
+"""
 
 from __future__ import annotations
 
@@ -7,8 +22,10 @@ import base64
 import logging
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from datetime import timezone as dt_timezone
 from decimal import Decimal
+from typing import Callable, Protocol
 
 import requests
 
@@ -18,6 +35,21 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://b2b-open-api.kapitalbank.uz/Mobile.svc"
 TIMEOUT_SECONDS = 30
 NETWORK_RETRIES = 2
+
+# The bank keeps a sid for 24 h; it is renewed an hour earlier so a long run never meets the edge.
+SESSION_TTL = timedelta(hours=23)
+SESSION_EXPIRED_CODE = 60101  # "Сессия истекла": log in again
+MAX_LOGINS = 2  # per client (one run): the first login and one renewal after 60101
+# Errors of the login itself: retrying them only adds wrong attempts (5 lock the account).
+# 60600 / 61003 "Не верный логин или пароль" (61003 counts attempts), 60103 "Учетная запись
+# заблокирована" (seen in production, not in the docs); 61002 IP not in the bank's white list,
+# 61004 SMS code required (each such call sends an SMS to the owner's phone).
+AUTH_ERROR_CODES = frozenset({60600, 61003, 60103, 61002, 61004})
+_LOGIN_METHOD = "APILogin"
+# HTTP answers of APILogin that say nothing about the credentials (no such path, timeout, rate limit):
+# the client is dead for the run, but the connection is not paused.
+_LOGIN_NOT_A_VERDICT = frozenset({404, 408, 429})
+_JSON_HEADERS = {"Content-Type": "application/json"}
 
 _TIYIN = Decimal(100)
 _CENTS = Decimal("0.01")
@@ -30,6 +62,35 @@ class KapitalbankError(Exception):
         self.code = code
         self.message = message
         super().__init__(f"Kapitalbank error {code}: {message}" if code is not None else message)
+
+
+class KapitalbankStop(KapitalbankError):
+    """The client is dead: no further request of this connection in this run."""
+
+
+class KapitalbankAuthError(KapitalbankStop):
+    """The bank refused the login (AUTH_ERROR_CODES anywhere, any error code or HTTP 4xx of APILogin):
+    stop every request of this login until the owner checks the password and lifts the pause."""
+
+
+class KapitalbankPausedError(KapitalbankAuthError):
+    """The connection was paused (by the owner or by another run) before this client logged in."""
+
+
+class KapitalbankLoginError(KapitalbankStop):
+    """APILogin failed without the bank's verdict (network, HTTP 5xx, no sid): no new login this run."""
+
+
+class SessionStore(Protocol):
+    """Where the sid lives between runs (session.ConnectionSessionStore keeps it per bank login)."""
+
+    def is_paused(self) -> bool: ...
+
+    def load(self, now: datetime) -> str: ...
+
+    def save(self, sid: str, expires_at: datetime) -> None: ...
+
+    def discard(self, sid: str) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -162,17 +223,39 @@ def _result_list(payload: dict) -> list[dict]:
 
 
 class KapitalbankClient:
-    def __init__(self, login: str, password: str, *, session: requests.Session | None = None):
+    def __init__(
+        self,
+        login: str,
+        password: str,
+        *,
+        session: requests.Session | None = None,
+        session_store: SessionStore | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ):
         token = base64.b64encode(f"{login}:{password}".encode()).decode()
-        self._headers = {"Content-Type": "application/json", "Authorization": f"Basic {token}"}
+        self._login_headers = {**_JSON_HEADERS, "Authorization": f"Basic {token}"}
         self._session = session or requests.Session()
+        self._store = session_store
+        self._clock = clock or (lambda: datetime.now(dt_timezone.utc))
+        self._sid = ""
+        self._login_result: dict | None = None
+        self._relogged = False
+        self._stop: KapitalbankStop | None = None
+        self.logins = 0  # APILogin requests sent by this client (each one is a password check)
+        self.sids: set[str] = set()  # every sid seen, for redaction by the callers
 
-    def _call(self, method: str, body: dict, *, log_ctx: str = "") -> dict:
+    @property
+    def stopped(self) -> KapitalbankStop | None:
+        return self._stop
+
+    # ── transport ──────────────────────────────────────────────────────────────────────────
+
+    def _post(self, method: str, body: dict, headers: dict, *, retries: int, log_ctx: str = "") -> dict:
         url = f"{BASE_URL}/{method}"
         last: KapitalbankError | None = None
-        for attempt in range(NETWORK_RETRIES + 1):
+        for attempt in range(retries + 1):
             try:
-                resp = self._session.post(url, json=body, headers=self._headers, timeout=TIMEOUT_SECONDS)
+                resp = self._session.post(url, json=body, headers=headers, timeout=TIMEOUT_SECONDS)
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last = KapitalbankError(None, f"Network error: {type(exc).__name__}")
                 logger.warning("kapitalbank %s %s network error (attempt %s)", method, log_ctx, attempt + 1)
@@ -184,6 +267,10 @@ class KapitalbankClient:
                 continue
             if status >= 400:
                 logger.warning("kapitalbank %s %s HTTP %s", method, log_ctx, status)
+                if method == _LOGIN_METHOD:
+                    if status in _LOGIN_NOT_A_VERDICT:
+                        raise self._dead(KapitalbankLoginError(None, f"Вход в банк не удался: HTTP {status}"))
+                    raise self._dead(KapitalbankAuthError(None, f"HTTP {status}"))
                 raise KapitalbankError(None, f"HTTP {status}")
             try:
                 payload = resp.json()
@@ -194,10 +281,97 @@ class KapitalbankClient:
                 code = error.get("code")
                 if code != 0:
                     logger.warning("kapitalbank %s %s error code %s", method, log_ctx, code)
+                    if code in AUTH_ERROR_CODES:
+                        raise self._dead(KapitalbankAuthError(code, _s(error.get("message"))))
                     raise KapitalbankError(code, _s(error.get("message")))
             return payload
         assert last is not None
         raise last
+
+    def _dead(self, exc: KapitalbankStop) -> KapitalbankStop:
+        if self._stop is None:
+            self._stop = exc
+            self._sid = ""
+        return exc
+
+    def _check_alive(self) -> None:
+        if self._stop is not None:
+            raise self._stop
+
+    # ── session ────────────────────────────────────────────────────────────────────────────
+
+    def _login(self) -> dict:
+        """One APILogin: the only request with the password. No retry: a repeated wrong login is
+        exactly what locks the account, and the next scheduled run tries again anyway."""
+        self._check_alive()
+        if self._store is not None and self._store.is_paused():
+            raise self._dead(KapitalbankPausedError(None, "Обмен по подключению на паузе"))
+        if self.logins >= MAX_LOGINS:
+            raise self._dead(KapitalbankLoginError(None, "Лимит входов в банк за прогон исчерпан"))
+        self.logins += 1
+        try:
+            payload = self._post(_LOGIN_METHOD, {}, self._login_headers, retries=0, log_ctx="login")
+        except KapitalbankStop:
+            raise
+        except KapitalbankError as exc:
+            if exc.code is not None:
+                # Any error code of the login itself is the bank's verdict on it: never try it again.
+                raise self._dead(KapitalbankAuthError(exc.code, exc.message)) from None
+            raise self._dead(KapitalbankLoginError(None, f"Вход в банк не удался: {exc.message}")) from None
+        result = payload.get("result") if isinstance(payload, dict) else None
+        result = result if isinstance(result, dict) else {}
+        sid = _s(result.get("sid")).strip()
+        if not sid:
+            raise self._dead(KapitalbankLoginError(None, "Банк не вернул сессию (sid) на вход"))
+        self._sid = sid
+        self.sids.add(sid)
+        self._login_result = result
+        if self._store is not None:
+            self._store.save(sid, self._clock() + SESSION_TTL)
+        return result
+
+    def _ensure_sid(self) -> None:
+        if self._sid:
+            return
+        if self._store is not None:
+            stored = self._store.load(self._clock())
+            if stored:
+                self._sid = stored
+                self.sids.add(stored)
+                return
+        self._login()
+
+    def _renew_sid(self) -> None:
+        """After 60101: a sid another run has just saved is taken first; otherwise one new login."""
+        expired, self._sid = self._sid, ""
+        if self._store is not None:
+            self._store.discard(expired)
+            stored = self._store.load(self._clock())
+            if stored and stored != expired:
+                self._sid = stored
+                self.sids.add(stored)
+                return
+        if self._relogged:
+            raise KapitalbankError(SESSION_EXPIRED_CODE, "Сессия банка истекла повторно: вход в этом прогоне уже был")
+        self._relogged = True
+        self._login()
+
+    def _call(self, method: str, body: dict, *, log_ctx: str = "") -> dict:
+        self._check_alive()
+        self._ensure_sid()
+        try:
+            return self._post(method, {**body, "sid": self._sid}, _JSON_HEADERS, retries=NETWORK_RETRIES, log_ctx=log_ctx)
+        except KapitalbankError as exc:
+            if exc.code != SESSION_EXPIRED_CODE or isinstance(exc, KapitalbankStop):
+                raise
+        self._renew_sid()
+        return self._post(method, {**body, "sid": self._sid}, _JSON_HEADERS, retries=NETWORK_RETRIES, log_ctx=log_ctx)
+
+    def _login_data(self) -> dict:
+        """APILogin result (organisations and accounts) of this client's login; logs in when the
+        client works on a stored sid, since only APILogin returns the lists."""
+        self._check_alive()
+        return self._login_result if self._login_result is not None else self._login()
 
     def get_statement(self, *, account_no: str, branch: str, day: date) -> Statement:
         body = {"branch": branch, "account": account_no, "date": day.strftime("%d.%m.%Y")}
@@ -237,8 +411,7 @@ class KapitalbankClient:
         )
 
     def list_accounts(self) -> list[BankListedAccount]:
-        payload = self._call("APILogin", {}, log_ctx="list_accounts")
-        result = payload.get("result") or {}
+        result = self._login_data()
         accounts: list[BankListedAccount] = []
         for client in result.get("clients") or []:
             for a in client.get("accounts") or []:
@@ -255,8 +428,7 @@ class KapitalbankClient:
         return accounts
 
     def list_clients(self) -> list[BankClient]:
-        payload = self._call("APILogin", {}, log_ctx="list_clients")
-        result = payload.get("result") or {}
+        result = self._login_data()
         clients: list[BankClient] = []
         for client in result.get("clients") or []:
             branch = _code(client.get("branch"), 5)

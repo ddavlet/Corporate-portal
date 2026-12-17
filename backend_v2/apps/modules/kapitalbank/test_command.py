@@ -104,10 +104,11 @@ class ImportKapitalbankStatementsCommandTests(SimpleTestCase):
         crontab = (Path(settings.BASE_DIR) / "cron" / "crontab").read_text()
         tail = "cd /app && python manage.py import_kapitalbank_statements"
         out = ">> /proc/1/fd/1 2>&1"
+        # Only inside the Mon–Fri 07:00–19:00 exchange window; the full run at 07:00, daytime from 07:10.
         for line in (
-            f"*/10 6-21 * * 1-5 root {tail} --mode daytime {out}",
-            f"0 22 * * 1-5 root {tail} --mode daytime {out}",
-            f"45 5 * * * root {tail} --mode nightly {out}",
+            f"0 7 * * 1-5 root {tail} --mode nightly {out}",
+            f"10-50/10 7 * * 1-5 root {tail} --mode daytime {out}",
+            f"*/10 8-18 * * 1-5 root {tail} --mode daytime {out}",
         ):
             self.assertIn(line, crontab)
 

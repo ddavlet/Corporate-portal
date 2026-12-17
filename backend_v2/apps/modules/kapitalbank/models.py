@@ -17,10 +17,19 @@ class KapitalbankConnection(models.Model):
     # is_enabled says, so resuming restores exactly the connections that were enabled before.
     paused_at = models.DateTimeField(null=True, blank=True)
     pause_reason = models.CharField(max_length=255, blank=True, default="")
+    # Bank session (APILogin sid, lives 24 h), encrypted like the password: one login a day per
+    # connection instead of a password check in every request. Cleared when the password changes.
+    session_enc = models.TextField(blank=True, default="")
+    session_expires_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     def set_password(self, raw: str) -> None:
         self.password_enc = encrypt_secret(raw)
+        self.clear_session()  # a session of the old password must not outlive it
+
+    def clear_session(self) -> None:
+        self.session_enc = ""
+        self.session_expires_at = None
 
     def get_password(self) -> str:
         return decrypt_secret(self.password_enc)

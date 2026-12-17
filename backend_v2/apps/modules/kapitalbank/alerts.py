@@ -300,6 +300,34 @@ def notify_accounts_refresh_failed(tenant, *, message: str, today: date, now: da
     )
 
 
+def notify_auth_paused(conn, tenants: list, *, code: int | None, message: str, now: datetime) -> bool:
+    """The bank refused the login and the exchange of every connection on it was paused; one message
+    per pause (dedup by the pause time). ``message`` must already be redacted by the caller."""
+    tenants = tenants or [conn.tenant]
+    names = ", ".join(_esc(t.name) for t in tenants)
+    subdomains = ",".join(_esc(t.subdomain) for t in tenants)
+    text = (
+        "<b>Капиталбанк отклонил вход: обмен на паузе</b>\n"
+        f"Организация: {names}\n"
+        f"Код: {_esc(code if code is not None else '—')}\n"
+        f"Ответ банка: {_esc(message)}\n"
+        "Запросы в банк по этой учётке остановлены, чтобы банк её не заблокировал.\n"
+        "Проверьте логин и пароль в админке → Капиталбанк → Подключения"
+        + (" (у этих организаций одна учётка: новый пароль впишите в каждое подключение)" if len(tenants) > 1 else "")
+        + ", затем снимите паузу:\n"
+        f"<code>make kapitalbank-resume TENANT={subdomains}</code>\n"
+        f"Время: {_fmt_time(now)}"
+    )
+    return send_owner_alert(
+        text,
+        tenant=conn.tenant,
+        link=None,
+        kind=SyncEvent.ALERT_DOWN,
+        dedup_key=f"auth_pause:{conn.pk}:{now.isoformat()}",
+        payload={"code": code, "stage": "auth_pause", "tenants": [t.pk for t in tenants]},
+    )
+
+
 def _user_label(user) -> str:
     if user is None:
         return "команда"

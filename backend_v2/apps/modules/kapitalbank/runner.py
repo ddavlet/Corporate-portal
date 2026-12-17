@@ -11,6 +11,11 @@ a self-heal re-fetch of the last days, so a back-dated document is not a false a
 Every failure is isolated to its day, account or tenant and recorded; the bank login and
 password (and their Basic-auth token) never reach logs, SyncEvent rows or alert texts.
 Runs never overlap: a global Postgres advisory lock is held for the whole run.
+
+Scheduled runs (daytime, nightly) go to the bank only inside the exchange window (window.py);
+manual runs outside it are logged with a warning. When the bank refuses the login (an
+authorization error code) the tenant's run stops at once, the connection is paused and the owner
+gets one message (session.pause_on_auth_error); no other request of that login is sent.
 """
 
 from __future__ import annotations
@@ -33,10 +38,20 @@ from apps.modules.wallets.services import wallet_balance_payload
 from . import alerts as kb_alerts
 from .accounts import refresh_account_list
 from .classification import KIND_SERVICE, AutoAttachResult, kind_for_account, new_account_outcome
-from .client import KapitalbankClient, KapitalbankError, Statement, StatementDoc
+from .client import (
+    KapitalbankAuthError,
+    KapitalbankClient,
+    KapitalbankError,
+    KapitalbankPausedError,
+    KapitalbankStop,
+    Statement,
+    StatementDoc,
+)
 from .ingest import IngestError, ingest_statement, present_on_wallet
 from .mapping import is_incoming
 from .models import AccountSyncState, BankAccountLink, KapitalbankConnection, SyncEvent
+from .session import ConnectionSessionStore, pause_on_auth_error
+from .window import in_exchange_window, outside_window_warning
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +60,7 @@ DOWN_AFTER = timedelta(hours=1)
 LOCK_ID = 7_301_026
 
 Mode = Literal["daytime", "nightly", "manual"]
+SCHEDULED_MODES = ("daytime", "nightly")
 
 _CENTS = Decimal("0.01")
 _MAX_MESSAGE = 2000
@@ -55,6 +71,8 @@ _SERVICE = BankAccount.AccountType.SERVICE
 @dataclass
 class RunReport:
     skipped_locked: bool = False
+    skipped_window: bool = False  # a scheduled run outside 07:00–19:00: nothing sent to the bank
+    paused: int = 0  # connections paused by this run after the bank refused their login
     accounts_ok: int = 0
     accounts_failed: int = 0
     created: int = 0
@@ -64,7 +82,7 @@ class RunReport:
 
 
 def default_client_factory(conn: KapitalbankConnection) -> KapitalbankClient:
-    return KapitalbankClient(conn.login, conn.get_password())
+    return KapitalbankClient(conn.login, conn.get_password(), session_store=ConnectionSessionStore(conn))
 
 
 def days_for(mode: Mode, today: date, days: list[date] | None = None) -> list[date]:
@@ -84,6 +102,11 @@ class _Secrets:
 
     def __init__(self):
         self._values: set[str] = set()
+        self._watched: list[set[str]] = []  # live sets of bank session ids (KapitalbankClient.sids)
+
+    def watch(self, values) -> None:
+        if isinstance(values, set):
+            self._watched.append(values)
 
     def add(self, login: str, password: str) -> None:
         for value in (login, password):
@@ -94,7 +117,8 @@ class _Secrets:
             self._values.add(base64.b64encode(f"{login}:{password}".encode()).decode())
 
     def redact(self, text: str) -> str:
-        for value in sorted(self._values, key=len, reverse=True):
+        values = self._values.union(*self._watched)
+        for value in sorted((v for v in values if v), key=len, reverse=True):
             text = text.replace(value, "***")
         return text
 
@@ -127,6 +151,11 @@ def run(
 ) -> RunReport:
     today = timezone.localtime(now).date()
     run_days = days_for(mode, today, days)
+    if not in_exchange_window(now):
+        if mode in SCHEDULED_MODES:
+            logger.warning("kapitalbank: %s run outside the exchange window skipped; nothing sent to the bank", mode)
+            return RunReport(skipped_window=True)
+        logger.warning("kapitalbank: %s", outside_window_warning(now))
     secrets = _Secrets()
     if not _try_lock():
         logger.warning("kapitalbank: previous run still holds the lock; %s run skipped", mode)
@@ -188,8 +217,16 @@ def refresh_accounts(
         secrets.add(conn.login, password)
         if not password:
             return RefreshReport(error="Пароль банка не задан или не расшифровывается")
+        client = None
         try:
-            links = refresh_account_list(conn, client_factory(conn), now=now)
+            client = client_factory(conn)
+            links = refresh_account_list(conn, client, now=now)
+        except KapitalbankAuthError as exc:
+            if not isinstance(exc, KapitalbankPausedError):
+                pause_on_auth_error(conn, exc, now=now, source="refresh_accounts", secrets=getattr(client, "sids", ()))
+            return RefreshReport(
+                error=f"Банк отклонил вход (код {exc.code}): обмен поставлен на паузу, make kapitalbank-resume снимает её"
+            )
         except Exception as exc:
             _log_error(secrets, "kapitalbank: tenant_id=%s manual account list refresh failed", conn.tenant_id)
             return RefreshReport(error=f"Не удалось обновить список счетов: {_safe_text(secrets, exc)}")
@@ -282,9 +319,42 @@ def _run_tenant(ctx: _Run, conn: KapitalbankConnection, client_factory) -> None:
         _fail_tenant(ctx, conn, "client", f"Не удалось подключиться к банку: {_safe_message(ctx, exc)}", exc)
         return
 
+    ctx.secrets.watch(getattr(client, "sids", None))
+    try:
+        _run_tenant_requests(ctx, conn, client)
+    except KapitalbankAuthError as exc:
+        _stop_tenant_on_auth_error(ctx, conn, client, exc)
+    except KapitalbankStop as exc:
+        # The login failed without the bank's verdict (network, 5xx, no sid): no second login in
+        # this run; the tenant's remaining accounts fail as for any tenant-level failure.
+        _fail_tenant(ctx, conn, "login", f"Вход в банк не удался: {_safe_message(ctx, exc)}", exc)
+
+
+def _stop_tenant_on_auth_error(ctx: _Run, conn: KapitalbankConnection, client, exc: KapitalbankAuthError) -> None:
+    """The bank refused the login: no further request of this tenant in this run (the client is dead
+    anyway), its remaining accounts are counted as failed without events or down alerts, and the
+    connection is paused with one owner message."""
+    try:
+        links = [link for link in _linked(conn.tenant) if link.pk not in ctx.processed]
+    except Exception:
+        _log_error(ctx.secrets, "kapitalbank: tenant_id=%s linked accounts cannot be read", conn.tenant_id)
+        links = []
+    ctx.report.accounts_failed += len(links)
+    ctx.processed.update(link.pk for link in links)
+    if isinstance(exc, KapitalbankPausedError):
+        logger.warning("kapitalbank: tenant_id=%s paused during the run; its remaining requests are skipped", conn.tenant_id)
+        return
+    if pause_on_auth_error(conn, exc, now=ctx.now, source=f"import:{ctx.mode}", secrets=getattr(client, "sids", ())):
+        ctx.report.paused += 1
+
+
+def _run_tenant_requests(ctx: _Run, conn: KapitalbankConnection, client) -> None:
+    tenant = conn.tenant
     if ctx.mode == "nightly" and not ctx.dry_run:
         try:
             listed = refresh_account_list(conn, client, now=ctx.now)
+        except KapitalbankStop:
+            raise
         except Exception as exc:
             _log_error(ctx.secrets, "kapitalbank: tenant_id=%s account list refresh failed", tenant.pk)
             message = _safe_message(ctx, exc)
@@ -301,8 +371,16 @@ def _run_tenant(ctx: _Run, conn: KapitalbankConnection, client_factory) -> None:
 
     own_targets = _own_targets(tenant)
     for link in _linked(tenant):
+        _stop_if_paused(tenant.pk)
         ctx.processed.add(link.pk)
         _run_link(ctx, link, client, own_targets)
+
+
+def _stop_if_paused(tenant_id: int) -> None:
+    """A pause set while the run goes (make kapitalbank-pause, or another run's refused login on the
+    same bank login) stops the tenant before its next account or day, not at the end of the run."""
+    if KapitalbankConnection.objects.filter(tenant_id=tenant_id, paused_at__isnull=False).exists():
+        raise KapitalbankPausedError(None, "Обмен поставлен на паузу во время прогона")
 
 
 def _attach_new_accounts(ctx: _Run, tenant, listed: list[BankAccountLink]) -> None:
@@ -382,6 +460,11 @@ def _tenant_event(ctx: _Run, tenant, stage: str, message: str, *, payload: dict 
 def _run_link(ctx: _Run, link: BankAccountLink, client, own_targets: set[str]) -> None:
     try:
         failures = _load_link(ctx, link, client, own_targets)
+    except KapitalbankStop:
+        # The tenant-level handler fails this account together with the rest: state and down alert
+        # for a login that cannot be made, no per-account alert for a refused one.
+        ctx.processed.discard(link.pk)
+        raise
     except Exception as exc:
         _log_error(ctx.secrets, "kapitalbank: account …%s (link_id=%s) failed", link.account_no[-4:], link.pk)
         failures = [(None, exc)]
@@ -409,8 +492,11 @@ def _load_link(ctx: _Run, link: BankAccountLink, client, own_targets: set[str]) 
     for day in _ordered_days(ctx):
         if not _tracked(link, day):
             continue
+        _stop_if_paused(link.tenant_id)
         try:
             loaded = _load_day(ctx, link, client, day, own_targets)
+        except KapitalbankStop:
+            raise
         except Exception as exc:
             _log_error(ctx.secrets, "kapitalbank: account …%s day %s failed", link.account_no[-4:], day)
             failures.append((day, exc))
@@ -420,6 +506,8 @@ def _load_link(ctx: _Run, link: BankAccountLink, client, own_targets: set[str]) 
     if today is not None and not ctx.dry_run:
         try:
             _reconcile(ctx, link, client, *today, own_targets, failures)
+        except KapitalbankStop:
+            raise
         except Exception as exc:
             _log_error(ctx.secrets, "kapitalbank: account …%s reconciliation failed", link.account_no[-4:])
             failures.append((ctx.today, exc))
@@ -544,6 +632,8 @@ def _reconcile(
                 continue
             try:
                 _load_day(ctx, link, client, day, own_targets, stage="recheck")
+            except KapitalbankStop:
+                raise
             except Exception as exc:
                 _log_error(ctx.secrets, "kapitalbank: account …%s recheck day %s failed", link.account_no[-4:], day)
                 failures.append((day, exc))

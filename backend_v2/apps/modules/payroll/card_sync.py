@@ -24,6 +24,11 @@ manual: from --since):
 The regular statement import (runner.py) is untouched: the transit account stays ignored there.
 Errors are isolated per account, day and connection; texts never carry bank credentials or
 personal data. Runs never overlap (advisory lock; cron adds flock).
+
+Scheduled runs (hourly, nightly) go to the bank only inside the exchange window (kapitalbank/window.py).
+An authorization error of a login stops every request of that connection in the run; after the run
+(and after a dry run's rollback) the connection is paused with one owner message
+(kapitalbank/session.pause_on_auth_error).
 """
 
 from __future__ import annotations
@@ -43,8 +48,23 @@ from django.utils import timezone
 
 from apps.modules.bank_expenses.models import BankExpense
 from apps.modules.kapitalbank.alerts import format_amount, send_owner_alert
-from apps.modules.kapitalbank.client import KapitalbankClient, KapitalbankError, Statement
+from apps.modules.kapitalbank.client import (
+    KapitalbankAuthError,
+    KapitalbankClient,
+    KapitalbankError,
+    KapitalbankPausedError,
+    KapitalbankStop,
+    Statement,
+)
 from apps.modules.kapitalbank.models import BankAccountLink, KapitalbankConnection, SyncEvent
+from apps.modules.kapitalbank.session import (
+    ConnectionSessionStore,
+    connection_paused,
+    credential_values,
+    pause_on_auth_error,
+    redact,
+)
+from apps.modules.kapitalbank.window import in_exchange_window, outside_window_warning
 from apps.modules.payroll.card_balance import previous_month
 from apps.modules.payroll.models import (
     BankPayrollEmployee,
@@ -65,11 +85,14 @@ _MAX_MESSAGE = 500
 _NAME_RE = re.compile(r"сотрудник\w*\s+(.+?)[\s.,;]*$", re.IGNORECASE)
 
 Mode = Literal["hourly", "nightly", "manual"]
+SCHEDULED_MODES = ("hourly", "nightly")
 
 
 @dataclass
 class CardSyncReport:
     skipped_locked: bool = False
+    skipped_window: bool = False  # a scheduled run outside 07:00–19:00: nothing sent to the bank
+    paused: int = 0  # connections paused by this run after the bank refused their login
     accounts_ok: int = 0
     accounts_failed: int = 0
     batches_created: int = 0
@@ -83,7 +106,7 @@ class CardSyncReport:
 
 
 def default_client_factory(conn: KapitalbankConnection) -> KapitalbankClient:
-    return KapitalbankClient(conn.login, conn.get_password())
+    return KapitalbankClient(conn.login, conn.get_password(), session_store=ConnectionSessionStore(conn))
 
 
 def days_for(mode: Mode, today: date, since: date | None = None) -> list[date]:
@@ -116,6 +139,11 @@ class _Run:
     report: CardSyncReport
     client_factory: Callable[[KapitalbankConnection], KapitalbankClient]
     clients: dict[int, KapitalbankClient | None] = field(default_factory=dict)  # connection pk -> client
+    # connection pk -> (connection, error, sids): the bank refused the login; paused after the run.
+    auth_failures: dict[int, tuple[KapitalbankConnection, KapitalbankAuthError, tuple[str, ...]]] = field(
+        default_factory=dict
+    )
+    paused_pks: set[int] = field(default_factory=set)  # refused logins already paused in this run
     new_payout_ids: set[int] = field(default_factory=set)
     touched: set[tuple[str, date]] = field(default_factory=set)
 
@@ -135,6 +163,11 @@ def sync(
 ) -> CardSyncReport:
     today = timezone.localtime(now).date()
     days = days_for(mode, today, since)
+    if not in_exchange_window(now):
+        if mode in SCHEDULED_MODES:
+            logger.warning("payroll card: %s sync outside the exchange window skipped; nothing sent to the bank", mode)
+            return CardSyncReport(skipped_window=True)
+        logger.warning("payroll card: %s", outside_window_warning(now))
     if not _try_lock():
         logger.warning("payroll card: previous sync still holds the lock; %s run skipped", mode)
         return CardSyncReport(skipped_locked=True)
@@ -148,6 +181,8 @@ def sync(
                 transaction.set_rollback(True)
         else:
             _run(ctx, tenant_subdomain)
+        # After a dry run's rollback too: the pause must stay, the login is refused either way.
+        _pause_refused_logins(ctx)
         r = ctx.report
         logger.info(
             "payroll card: %s sync%s done: accounts_ok=%s failed=%s batches=%s payouts=%s grouped=%s "
@@ -158,6 +193,15 @@ def sync(
         return ctx.report
     finally:
         _unlock()
+
+
+def _pause_refused_logins(ctx: _Run) -> None:
+    for conn, exc, sids in ctx.auth_failures.values():
+        if isinstance(exc, KapitalbankPausedError) or conn.pk in ctx.paused_pks:
+            continue  # paused by the owner, another run or earlier in this one: nothing to add
+        ctx.paused_pks.add(conn.pk)
+        if pause_on_auth_error(conn, exc, now=ctx.now, source=f"payroll_card:{ctx.mode}", secrets=sids):
+            ctx.report.paused += 1
 
 
 def _try_lock() -> bool:
@@ -233,6 +277,10 @@ def _transit_accounts(tenant_subdomain: str | None, *, include_disabled: bool) -
 def _client(ctx: _Run, conn: KapitalbankConnection, link: BankAccountLink | None) -> KapitalbankClient | None:
     if conn.pk in ctx.clients:
         return ctx.clients[conn.pk]
+    if any(refused.login == conn.login for refused, _, _ in ctx.auth_failures.values()):
+        # Another tenant on the same bank login was refused in this run: not one more attempt.
+        ctx.clients[conn.pk] = None
+        return None
     client = None
     try:
         if not conn.has_password or not conn.get_password():
@@ -250,6 +298,9 @@ def _load_transit(ctx: _Run, transit: _Transit) -> None:
         loaded = False
         for conn in transit.connections:
             link = transit.links.get(conn.tenant_id)
+            if conn.pk not in ctx.auth_failures and connection_paused(conn.pk):
+                # Paused while the run goes (owner, or a refused login of the import on this login).
+                _error(ctx, conn, link, "statement", KapitalbankPausedError(None, "Обмен на паузе"), day=day)
             client = _client(ctx, conn, link)
             if client is None:
                 continue
@@ -524,6 +575,8 @@ def _load_bank_client(ctx: _Run, conn, link, client, client_id: str, sheet_days:
         workers = client.list_payroll_workers(client_id=client_id)
     except Exception as exc:
         _error(ctx, conn, link, "workers", exc)
+        if ctx.clients.get(conn.pk) is None:
+            return  # the bank refused the login: nothing more for this connection
     else:
         for worker in workers:
             _upsert_bank_employee(
@@ -536,6 +589,8 @@ def _load_bank_client(ctx: _Run, conn, link, client, client_id: str, sheet_days:
             rows = client.get_payroll_sheets(client_id=client_id, day=day)
         except Exception as exc:
             _error(ctx, conn, link, "sheets", exc, day=day)
+            if ctx.clients.get(conn.pk) is None:
+                return
             continue
         for row in rows:
             _upsert_bank_employee(
@@ -639,9 +694,30 @@ def _report_unassigned(ctx: _Run, transits: list[_Transit]) -> None:
 
 
 def _error(ctx: _Run, conn: KapitalbankConnection, link, stage: str, exc: Exception, *, day: date | None = None) -> None:
-    """One ERROR SyncEvent per tenant, stage, account and day of the run; never secrets or personal data."""
+    """One ERROR SyncEvent per tenant, stage, account and day of the run; never secrets or personal data.
+
+    An authorization error is not recorded here: the connection's client is dropped for the rest of
+    the run (no further request of this login) and the connection is paused at once (after the run
+    in a dry run)."""
+    client = ctx.clients.get(conn.pk)
+    sids = tuple(getattr(client, "sids", ()))
+    if isinstance(exc, KapitalbankStop):
+        ctx.clients[conn.pk] = None  # dead client: no further request of this connection in the run
+    if isinstance(exc, KapitalbankAuthError):
+        if conn.pk not in ctx.auth_failures:
+            ctx.auth_failures[conn.pk] = (conn, exc, sids)
+            logger.error(
+                "payroll card: tenant_id=%s login refused or paused (code %s) at stage %s; connection stopped",
+                conn.tenant_id, exc.code, stage,
+            )
+            if not ctx.dry_run:
+                # Pause at once, not after the run: a parallel import must not send the same wrong
+                # password again meanwhile. A dry run rolls back, so its pause waits for the end.
+                _pause_refused_logins(ctx)
+        return
     code = exc.code if isinstance(exc, KapitalbankError) else None
     text = str(exc.message) if isinstance(exc, KapitalbankError) else type(exc).__name__
+    text = redact(text, credential_values(conn, sids))
     account = getattr(link, "account_no", "") or ""
     logger.warning(
         "payroll card: %s failed tenant_id=%s account=…%s day=%s: %s",

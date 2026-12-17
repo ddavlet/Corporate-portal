@@ -8,6 +8,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from apps.modules.kapitalbank import runner
+from apps.modules.kapitalbank.window import in_exchange_window, outside_window_warning
 
 MAX_MANUAL_DAYS = 31
 
@@ -51,6 +52,8 @@ class Command(BaseCommand):
             raise CommandError("--mode is required (or use --refresh-accounts --tenant <subdomain>)")
         now = self._parse_now(options.get("now"))
         days = self._resolve_days(mode, options)
+        if mode == "manual":
+            self._warn_outside_window(now)
         report = runner.run(
             mode=mode,
             now=now,
@@ -68,7 +71,9 @@ class Command(BaseCommand):
             raise CommandError("--refresh-accounts cannot be combined with --dry-run (it writes the account list)")
         if options.get("mode") or options.get("date") or options.get("date_from") or options.get("date_to"):
             raise CommandError("--refresh-accounts loads no statements: do not pass --mode/--date/--from/--to")
-        report = runner.refresh_accounts(tenant_subdomain=tenant, now=self._parse_now(options.get("now")))
+        now = self._parse_now(options.get("now"))
+        self._warn_outside_window(now)
+        report = runner.refresh_accounts(tenant_subdomain=tenant, now=now)
         if report.skipped_locked:
             self.stdout.write("Another Kapitalbank run holds the lock; the account list was not refreshed.")
             return
@@ -81,6 +86,10 @@ class Command(BaseCommand):
             self.stdout.write(
                 f"{link.account_no} | {link.branch} | {link.name} | {link.currency} | {balance} | {link.decision}"
             )
+
+    def _warn_outside_window(self, now):
+        if not in_exchange_window(now):
+            self.stderr.write(self.style.WARNING(outside_window_warning(now)))
 
     @staticmethod
     def _parse_now(raw):
@@ -118,6 +127,9 @@ class Command(BaseCommand):
         return [first + dt.timedelta(days=n) for n in range(count)]
 
     def _print_report(self, report, dry_run):
+        if report.skipped_window:
+            self.stdout.write("Outside the Kapitalbank exchange window (Mon–Fri 07:00–19:00 Tashkent); nothing was sent to the bank.")
+            return
         if report.skipped_locked:
             self.stdout.write("Another Kapitalbank run holds the lock; this run was skipped.")
             return
@@ -126,6 +138,12 @@ class Command(BaseCommand):
             f"accounts_ok={report.accounts_ok} accounts_failed={report.accounts_failed} "
             f"created={report.created} alerts={report.alerts}"
         )
+        if report.paused:
+            self.stderr.write(
+                self.style.ERROR(
+                    f"The bank refused the login of {report.paused} connection(s): paused (make kapitalbank-status)."
+                )
+            )
         if not dry_run:
             return
         for d in report.details:
