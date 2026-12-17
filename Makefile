@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
 
 help:
 	@echo ""
@@ -59,6 +59,7 @@ help:
 	@echo "  make redispatch-unsent-approval-cards TENANT=5 DATE_FROM=2026-09-18 DATE_TO=2026-09-19 PAYMENT_TYPE=\"Наличные,Перечисление\" — то же, с фильтрами (TENANT/PAYMENT_TYPE — через запятую; без TENANT — все тенанты)"
 	@echo "  make redispatch-unsent-approval-cards TENANT=5 APPLY=1 — то же самое, но с отправкой карточек"
 	@echo "  make migrate-sftp-request-files [TENANT=neuron] [APPLY=1] [RELOAD=1] — dry-run: перенести старые файлы заявок (getfile n8n) из SFTP-папки в хранилище портала; RELOAD=1 — перезалить копию SFTP в контейнер"
+	@echo "  make attach-sftp-request-files MAP=map.tsv [APPLY=1] [MAX_GAP=120] — dry-run: прикрепить к заявкам без файла подтверждённые файлы SFTP (карта id<TAB>путь)"
 	@echo "  make migrate-sftp-request-files-report — список файлов SFTP, которые можно удалить (deletable.txt), и число перенесённых заявок"
 	@echo "  make repair-id-sequences [APPLY=1] — dry-run: таблицы, где id-последовательность отстала от max(id) (после импорта n8n с явными id)"
 	@echo "  make import-kapitalbank REFRESH_ACCOUNTS=1 TENANT=kp — список счетов тенанта из банка (новые — «ожидает решения»)"
@@ -418,10 +419,8 @@ backfill-cash-withdrawals:
 SFTP_DC         := docker compose --env-file ./.env exec -T backend_v2
 SFTP_IMPORT     := /tmp/sftp_import
 SFTP_REPORT_DIR := /app/media/_sftp_migration
-migrate-sftp-request-files:
-	ssh $(SERVER) "cd $(REMOTE_DIR) && bash -o pipefail -c \" \
-		set -e; \
-		$(if $(RELOAD),$(SFTP_DC) rm -rf $(SFTP_IMPORT) $(SFTP_IMPORT).part;,) \
+# Copy of /home/sftpuser/upload in the backend_v2 container (kept until RELOAD=1 or container recreate)
+SFTP_UPLOAD = \
 		if ! $(SFTP_DC) test -d $(SFTP_IMPORT); then \
 			$(SFTP_DC) rm -rf $(SFTP_IMPORT).part; \
 			sudo -n tar -C /home/sftpuser/upload -cf - lemonfit lemonfit2 neuron \
@@ -432,9 +431,29 @@ migrate-sftp-request-files:
 				&& test -d $(SFTP_IMPORT).part/neuron/requests \
 				&& mv $(SFTP_IMPORT).part $(SFTP_IMPORT) \
 				|| { rm -rf $(SFTP_IMPORT).part; echo incomplete SFTP upload >&2; exit 1; }'; \
-		fi; \
+		fi;
+
+migrate-sftp-request-files:
+	ssh $(SERVER) "cd $(REMOTE_DIR) && bash -o pipefail -c \" \
+		set -e; \
+		$(if $(RELOAD),$(SFTP_DC) rm -rf $(SFTP_IMPORT) $(SFTP_IMPORT).part;,) \
+		$(SFTP_UPLOAD) \
 		$(SFTP_DC) python manage.py migrate_sftp_request_files --source=$(SFTP_IMPORT) --report-dir=$(SFTP_REPORT_DIR) \
 			$(if $(TENANT),--tenant=$(TENANT),) $(if $(APPLY),--apply,) \""
+
+# Прикрепить к заявкам без файла подтверждённые владельцем файлы из SFTP-папки.
+# MAP — локальный TSV «id заявки<TAB><папка>/requests/<файл>»; передаётся на сервер через stdin.
+# make attach-sftp-request-files MAP=path/to/map.tsv [APPLY=1] [MAX_GAP=120] [RELOAD=1]
+attach-sftp-request-files:
+	@test -n "$(MAP)" && test -f "$(MAP)" || { echo "MAP=<локальный TSV> обязателен" >&2; exit 1; }
+	@case "$(MAX_GAP)" in *[!0-9]*) echo "MAX_GAP — целое число секунд" >&2; exit 1;; esac
+	ssh $(SERVER) "cd $(REMOTE_DIR) && bash -o pipefail -c \" \
+		set -e; \
+		$(if $(RELOAD),$(SFTP_DC) rm -rf $(SFTP_IMPORT) $(SFTP_IMPORT).part;,) \
+		$(SFTP_UPLOAD) \"" < /dev/null
+	ssh $(SERVER) "cd $(REMOTE_DIR) && $(SFTP_DC) python manage.py attach_sftp_request_files \
+		--source=$(SFTP_IMPORT) --map=- --report-dir=$(SFTP_REPORT_DIR) \
+		$(if $(MAX_GAP),--max-gap-seconds=$(MAX_GAP),) $(if $(APPLY),--apply,)" < "$(MAP)"
 
 # Что можно удалить из SFTP-папки (deletable.txt) и сколько заявок перенесено (migrated.tsv)
 # make migrate-sftp-request-files-report
