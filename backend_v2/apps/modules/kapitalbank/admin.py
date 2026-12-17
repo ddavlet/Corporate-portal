@@ -223,7 +223,7 @@ class IgnoreReasonForm(forms.Form):
 class BankAccountLinkAdmin(NoDeleteAdminMixin, admin.ModelAdmin):
     form = BankAccountLinkForm
     actions = ("ignore_selected",)
-    list_display = ("tenant", "account_no", "name", "currency", "last_balance", "decision", "last_seen_at")
+    list_display = ("tenant", "account_no", "name", "currency", "last_balance", "decision", "paused_at", "last_seen_at")
     list_filter = ("decision", "tenant")
     search_fields = ("account_no", "name")
     raw_id_fields = ("tenant",)
@@ -242,6 +242,8 @@ class BankAccountLinkAdmin(NoDeleteAdminMixin, admin.ModelAdmin):
         "card_account",
         "decided_by",
         "decided_at",
+        "paused_at",
+        "pause_reason",
     )
 
     def get_fields(self, request, obj=None):

@@ -69,8 +69,9 @@ help:
 	@echo "  make ignore-kapitalbank TENANT=kp ACCOUNTS=a,b REASON='...' [APPLY=1] — dry-run: отметить счета «ожидает решения» «не отслеживать» с общей причиной"
 	@echo "  make classify-kapitalbank TENANT=kp ACCOUNTS=a,b TYPE=controlled|informational|service [APPLY=1] — dry-run: привязать счета «ожидает решения» с этим типом или сменить тип привязанных"
 	@echo "  make kapitalbank-pause [TENANT=kp,3] [REASON='...'] — сразу поставить обмен с Капиталбанком на паузу (выписки, список счетов, ЗП на карты); без TENANT — все компании"
-	@echo "  make kapitalbank-resume [TENANT=kp,3] — снять паузу; включатся те подключения, что были включены до неё"
-	@echo "  make kapitalbank-status [TENANT=kp,3] — только чтение: пауза и включённость подключений"
+	@echo "  make kapitalbank-pause TENANT=kp ACCOUNTS=a,b [REASON='...'] — на паузу только эти счета компании (выписки по ним не запрашиваются)"
+	@echo "  make kapitalbank-resume [TENANT=kp,3] [ACCOUNTS=a,b] — снять паузу; включатся те подключения и счета, что работали до неё"
+	@echo "  make kapitalbank-status [TENANT=kp,3] [ACCOUNTS=a,b] — только чтение: пауза компаний и счетов"
 	@echo "  make sync-payroll-card MODE=manual TENANT=kp SINCE=2026-09-01 DRY_RUN=1 — пробная загрузка выплат ЗП на карты (транзитный 23106) без записи"
 	@echo "  make sync-payroll-card MODE=hourly|nightly [TENANT=kp] — загрузить выплаты ЗП на карты как по расписанию"
 	@echo "  make local-up        — поднять docker-compose.local.yml локально"
@@ -544,26 +545,30 @@ classify-kapitalbank:
 # Подключение на паузе не шлёт в банк ни одного запроса: импорт выписок, список счетов, выплаты ЗП на карты.
 # is_enabled не меняется, поэтому resume включает ровно то, что было включено до паузы.
 # make kapitalbank-pause [TENANT=lemonfit,3] [REASON='Банк заблокировал учётки']
-# make kapitalbank-resume [TENANT=lemonfit,3]
-# make kapitalbank-status [TENANT=lemonfit,3]
+# make kapitalbank-pause TENANT=lemonfit ACCOUNTS=20208000000000000001,20208000000000000002 [REASON='...']  — только эти счета
+# make kapitalbank-resume [TENANT=lemonfit,3] [ACCOUNTS=...]
+# make kapitalbank-status [TENANT=lemonfit,3] [ACCOUNTS=...]
 kapitalbank-pause:
 	$(if $(or $(findstring ',$(REASON)),$(findstring ",$(REASON)),$(findstring `,$(REASON)),$(findstring \,$(REASON)),$(findstring $$,$(value REASON))),$(error REASON must not contain quotes, backticks, backslashes or $$),)
 	ssh $(SERVER) "cd $(REMOTE_DIR) && \
 		docker compose --env-file ./.env exec -T backend_v2 \
 		python manage.py kapitalbank_pause \
 		$(if $(TENANT),--tenant=$(subst $(space),,$(TENANT)),) \
+		$(if $(ACCOUNTS),--account=$(subst $(space),,$(ACCOUNTS)),) \
 		$(if $(REASON),--reason='$(REASON)',)"
 
 kapitalbank-resume:
 	ssh $(SERVER) "cd $(REMOTE_DIR) && \
 		docker compose --env-file ./.env exec -T backend_v2 \
 		python manage.py kapitalbank_pause --resume \
+		$(if $(ACCOUNTS),--account=$(subst $(space),,$(ACCOUNTS)),) \
 		$(if $(TENANT),--tenant=$(subst $(space),,$(TENANT)),)"
 
 kapitalbank-status:
 	ssh $(SERVER) "cd $(REMOTE_DIR) && \
 		docker compose --env-file ./.env exec -T backend_v2 \
 		python manage.py kapitalbank_pause --status \
+		$(if $(ACCOUNTS),--account=$(subst $(space),,$(ACCOUNTS)),) \
 		$(if $(TENANT),--tenant=$(subst $(space),,$(TENANT)),)"
 
 # ── 7d-9d. Выплаты ЗП на карты из транзитного счёта 23106 (по требованию; по расписанию — backend_cron) ──

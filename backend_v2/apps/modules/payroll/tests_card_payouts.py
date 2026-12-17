@@ -308,6 +308,22 @@ class CardSyncTests(_SyncMixin, TestCase):
         self.assertEqual(self.bank.calls, [])
         self.assertFalse(PayrollCardPayout.objects.exists())
 
+    def test_paused_transit_account_loads_nothing(self):
+        # make kapitalbank-pause ACCOUNTS=<23106…>: the transit account alone is skipped.
+        BankAccountLink.objects.filter(pk=self.transit_link.pk).update(paused_at=NOW, pause_reason="пауза счёта")
+        self.run_sync()
+        self.run_sync(mode="nightly")
+        self.assertEqual(self.bank.calls, [])
+        self.assertFalse(PayrollCardPayout.objects.exists())
+
+    def test_transit_shared_by_tenants_is_skipped_when_paused_at_one(self):
+        other = Tenant.objects.create(name="Beta", subdomain="beta", is_active=True)
+        self._connection(other)
+        self._transit_link(other)
+        BankAccountLink.objects.filter(pk=self.transit_link.pk).update(paused_at=NOW)
+        self.run_sync()
+        self.assertEqual(self.bank.calls, [])
+
     def test_bank_error_is_event_without_secrets(self):
         # Criterion 20.
         # A non-authorization error (61002 IP and the other login codes pause the connection instead).

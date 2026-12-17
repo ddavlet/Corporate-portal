@@ -262,9 +262,9 @@ def _enabled_connections(tenant_subdomain: str | None, *, include_disabled: bool
 
 def _linked(tenant) -> list[BankAccountLink]:
     """LINKED accounts to load; those whose portal account is a service one are not loaded
-    (card links have no bank_account and stay included)."""
+    (card links have no bank_account and stay included), nor paused accounts."""
     return list(
-        BankAccountLink.objects.filter(tenant=tenant, decision=BankAccountLink.LINKED)
+        BankAccountLink.objects.filter(tenant=tenant, decision=BankAccountLink.LINKED, paused_at__isnull=True)
         .exclude(bank_account__account_type=_SERVICE)
         .select_related("tenant", "bank_account__wallet", "card_account__wallet")
         .order_by("id")
@@ -372,6 +372,8 @@ def _run_tenant_requests(ctx: _Run, conn: KapitalbankConnection, client) -> None
     own_targets = _own_targets(tenant)
     for link in _linked(tenant):
         _stop_if_paused(tenant.pk)
+        if BankAccountLink.objects.filter(pk=link.pk, paused_at__isnull=False).exists():
+            continue  # this account was paused after the run started
         ctx.processed.add(link.pk)
         _run_link(ctx, link, client, own_targets)
 
