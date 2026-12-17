@@ -8,7 +8,7 @@ exactly the connections that were enabled before. Changes nothing but the pause 
 from __future__ import annotations
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
+from django.db import connection as db_connection, transaction
 from django.utils import timezone
 
 from apps.modules.kapitalbank.models import KapitalbankConnection
@@ -31,6 +31,8 @@ class Command(BaseCommand):
         parser.add_argument("--reason", default="", help="Why the exchange is paused (kept on the connection).")
 
     def handle(self, *args, **options):
+        if options["reason"] and (options["resume"] or options["status"]):
+            raise CommandError("--reason используется только при постановке на паузу")
         conns = self._connections(options.get("tenant"))
         if options["status"]:
             self._print(conns)
@@ -46,10 +48,29 @@ class Command(BaseCommand):
                 changed = self._resume(locked)
                 verb = "Пауза снята"
             else:
-                changed = self._pause(locked, (options["reason"] or DEFAULT_REASON).strip()[:REASON_MAX])
+                changed = self._pause(locked, (options["reason"].strip() or DEFAULT_REASON)[:REASON_MAX])
                 verb = "Поставлено на паузу"
         self.stdout.write(f"{verb}: {changed} из {len(locked)}")
         self._print(locked)
+        if not options["resume"]:
+            for name in self._busy_runs():
+                # paused_at is read when a run starts: one already running finishes its days and accounts.
+                self.stdout.write(f"ВНИМАНИЕ: сейчас идёт {name}; пауза подействует после его окончания")
+
+    @staticmethod
+    def _busy_runs() -> list[str]:
+        from apps.modules.kapitalbank.runner import LOCK_ID as import_lock
+        from apps.modules.payroll.card_sync import LOCK_ID as payroll_lock
+
+        busy = []
+        with db_connection.cursor() as cursor:
+            for lock_id, name in ((import_lock, "импорт выписок"), (payroll_lock, "синхронизация выплат ЗП на карты")):
+                cursor.execute("SELECT pg_try_advisory_lock(%s)", [lock_id])
+                if cursor.fetchone()[0]:
+                    cursor.execute("SELECT pg_advisory_unlock(%s)", [lock_id])
+                else:
+                    busy.append(name)
+        return busy
 
     def _connections(self, raw: str | None) -> list[KapitalbankConnection]:
         qs = KapitalbankConnection.objects.select_related("tenant").order_by("tenant_id")

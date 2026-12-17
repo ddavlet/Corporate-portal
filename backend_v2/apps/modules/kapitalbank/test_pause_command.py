@@ -2,12 +2,14 @@ from io import StringIO
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import DEFAULT_DB_ALIAS, connections
 from django.test import TestCase
 
 from apps.tenants.models import Tenant
 
 from .fixtures import KapitalbankFixtures
 from .models import KapitalbankConnection
+from .runner import LOCK_ID
 
 
 def _call(*args):
@@ -83,3 +85,27 @@ class KapitalbankPauseCommandTests(KapitalbankFixtures, TestCase):
     def test_status_and_resume_are_exclusive(self):
         with self.assertRaises(CommandError):
             _call("--status", "--resume")
+
+    def test_reason_only_with_pause(self):
+        for flag in ("--resume", "--status"):
+            with self.subTest(flag), self.assertRaises(CommandError):
+                _call(flag, "--reason", "x")
+
+    def test_blank_reason_falls_back_to_default(self):
+        _call("--tenant", "kp", "--reason", "   ")
+        self._reload()
+        self.assertEqual(self.conn.pause_reason, "пауза через make kapitalbank-pause")
+
+    def test_warns_when_a_run_is_in_progress(self):
+        other = connections.create_connection(DEFAULT_DB_ALIAS)
+        try:
+            with other.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_lock(%s)", [LOCK_ID])
+            out = _call("--tenant", "kp")
+            with other.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_unlock(%s)", [LOCK_ID])
+        finally:
+            other.close()
+        self.assertIn("сейчас идёт импорт выписок", out)
+        self.assertNotIn("синхронизация выплат", out)
+        self.assertNotIn("ВНИМАНИЕ", _call("--tenant", "kp"))

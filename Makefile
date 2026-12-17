@@ -547,7 +547,7 @@ classify-kapitalbank:
 # make kapitalbank-resume [TENANT=lemonfit,3]
 # make kapitalbank-status [TENANT=lemonfit,3]
 kapitalbank-pause:
-	$(if $(or $(findstring ',$(REASON)),$(findstring ",$(REASON)),$(findstring `,$(REASON)),$(findstring \,$(REASON))),$(error REASON must not contain quotes, backticks or backslashes),)
+	$(if $(or $(findstring ',$(REASON)),$(findstring ",$(REASON)),$(findstring `,$(REASON)),$(findstring \,$(REASON)),$(findstring $$,$(value REASON))),$(error REASON must not contain quotes, backticks, backslashes or $$),)
 	ssh $(SERVER) "cd $(REMOTE_DIR) && \
 		docker compose --env-file ./.env exec -T backend_v2 \
 		python manage.py kapitalbank_pause \
