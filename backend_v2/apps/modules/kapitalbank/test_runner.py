@@ -733,6 +733,29 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertEqual(report.accounts_failed, 2)
         self.assertEqual(SyncEvent.objects.count(), 0)
 
+    def test_paused_connection_sends_nothing_to_the_bank(self):
+        # The pause beats is_enabled and covers every run kind, dry runs for a named tenant included.
+        KapitalbankConnection.objects.filter(pk=self.conn.pk).update(paused_at=NOW, pause_reason="банк заблокировал")
+
+        self.run_import("daytime")
+        self.run_import("nightly")
+        self.run_import("daytime", dry_run=True, tenant_subdomain="kp")
+
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.fake.list_calls, 0)
+        self.assertEqual(self.factory_calls, 0)
+        self.assertEqual(SyncEvent.objects.count(), 0)
+        self.gw.assert_not_called()
+
+    def test_refresh_accounts_refuses_while_paused(self):
+        KapitalbankConnection.objects.filter(pk=self.conn.pk).update(paused_at=NOW)
+
+        report = refresh_accounts(tenant_subdomain="kp", now=NOW, client_factory=self.factory)
+
+        self.assertIn("на паузе", report.error)
+        self.assertEqual(self.factory_calls, 0)
+        self.assertEqual(self.fake.list_calls, 0)
+
     def test_refresh_accounts_works_while_disabled_and_writes_links_only(self):
         KapitalbankConnection.objects.filter(pk=self.conn.pk).update(is_enabled=False)
         self.fake.accounts = [listed(ACCOUNT_1), listed(NEW_ACCOUNT)]

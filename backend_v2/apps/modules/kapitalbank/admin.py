@@ -42,7 +42,7 @@ class KapitalbankConnectionForm(forms.ModelForm):
 
     class Meta:
         model = KapitalbankConnection
-        fields = ("tenant", "login", "is_enabled")
+        fields = ("tenant", "login", "is_enabled", "paused_at", "pause_reason")
 
     def save(self, commit=True):
         obj = super().save(commit=False)
@@ -57,9 +57,9 @@ class KapitalbankConnectionForm(forms.ModelForm):
 @admin.register(KapitalbankConnection)
 class KapitalbankConnectionAdmin(NoDeleteAdminMixin, admin.ModelAdmin):
     form = KapitalbankConnectionForm
-    fields = ("tenant", "login", "password", "is_enabled")
+    fields = ("tenant", "login", "password", "is_enabled", "paused_at", "pause_reason")
     # The bank login is shown only on the change form (the owner edits it), not in the list.
-    list_display = ("tenant", "password_state", "is_enabled", "updated_at")
+    list_display = ("tenant", "password_state", "is_enabled", "paused_at", "updated_at")
     raw_id_fields = ("tenant",)
 
     @admin.display(description="Пароль")

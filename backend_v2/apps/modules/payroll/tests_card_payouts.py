@@ -299,6 +299,15 @@ class CardSyncTests(_SyncMixin, TestCase):
         self.assertEqual(report.accounts_ok + report.accounts_failed, 0)
         self.assertFalse(PayrollCardPayout.objects.exists())
 
+    def test_paused_connection_loads_nothing(self):
+        # make kapitalbank-pause: no request to the bank while is_enabled stays True, dry runs included.
+        KapitalbankConnection.objects.filter(pk=self.conn.pk).update(paused_at=NOW, pause_reason="банк заблокировал")
+        self.run_sync()
+        self.run_sync(mode="nightly")
+        self.run_sync(dry_run=True, tenant_subdomain=self.tenant.subdomain)
+        self.assertEqual(self.bank.calls, [])
+        self.assertFalse(PayrollCardPayout.objects.exists())
+
     def test_bank_error_is_event_without_secrets(self):
         # Criterion 20.
         self.bank.errors["GetDoc1C"] = {"error": {"code": 61002, "message": "IP не разрешён"}}

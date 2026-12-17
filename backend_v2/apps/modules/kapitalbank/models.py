@@ -13,6 +13,10 @@ class KapitalbankConnection(models.Model):
     login = models.CharField(max_length=150)
     password_enc = models.TextField(blank=True, default="")
     is_enabled = models.BooleanField(default=False)
+    # Emergency pause (make kapitalbank-pause): no request reaches the bank while set, whatever
+    # is_enabled says, so resuming restores exactly the connections that were enabled before.
+    paused_at = models.DateTimeField(null=True, blank=True)
+    pause_reason = models.CharField(max_length=255, blank=True, default="")
     updated_at = models.DateTimeField(auto_now=True)
 
     def set_password(self, raw: str) -> None:
@@ -24,6 +28,10 @@ class KapitalbankConnection(models.Model):
     @property
     def has_password(self) -> bool:
         return bool(self.password_enc)
+
+    @property
+    def is_paused(self) -> bool:
+        return self.paused_at is not None
 
     def __str__(self) -> str:
         return f"Kapitalbank connection for tenant {self.tenant_id}"
