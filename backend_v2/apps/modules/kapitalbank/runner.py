@@ -182,6 +182,8 @@ def refresh_accounts(
         conn = KapitalbankConnection.objects.select_related("tenant").filter(tenant__subdomain=tenant_subdomain).first()
         if conn is None:
             return RefreshReport(error=f"Подключение Капиталбанк для тенанта {tenant_subdomain} не найдено")
+        if conn.is_paused:
+            return RefreshReport(error="Обмен с Капиталбанком на паузе (make kapitalbank-resume снимает её)")
         password = _read_password(secrets, conn)
         secrets.add(conn.login, password)
         if not password:
@@ -212,7 +214,8 @@ def _unlock(secrets: _Secrets) -> None:
 
 
 def _enabled_connections(tenant_subdomain: str | None, *, include_disabled: bool = False) -> list[KapitalbankConnection]:
-    qs = KapitalbankConnection.objects.select_related("tenant").order_by("tenant_id")
+    # A paused connection is skipped always, dry runs included: the pause means no request to the bank.
+    qs = KapitalbankConnection.objects.select_related("tenant").filter(paused_at__isnull=True).order_by("tenant_id")
     if not include_disabled:
         qs = qs.filter(is_enabled=True)
     if tenant_subdomain:

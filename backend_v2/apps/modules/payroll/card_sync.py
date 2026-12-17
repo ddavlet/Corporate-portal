@@ -212,7 +212,8 @@ def _step(ctx: _Run, name: str, fn, *, atomic: bool = False) -> None:
 
 
 def _transit_accounts(tenant_subdomain: str | None, *, include_disabled: bool) -> list[_Transit]:
-    conns = KapitalbankConnection.objects.select_related("tenant").order_by("tenant_id")
+    # A paused bank connection (make kapitalbank-pause) is skipped always, dry runs included.
+    conns = KapitalbankConnection.objects.select_related("tenant").filter(paused_at__isnull=True).order_by("tenant_id")
     if not include_disabled:
         conns = conns.filter(is_enabled=True)
     if tenant_subdomain:

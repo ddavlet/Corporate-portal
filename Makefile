@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank sync-payroll-card local-up local-down local-logs test_local
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local
 
 help:
 	@echo ""
@@ -68,6 +68,9 @@ help:
 	@echo "  make link-kapitalbank [TENANT=kp] [APPLY=1] — dry-run: привязать счета «ожидает решения» к счёту портала с тем же номером и МФО (карта — external_ref)"
 	@echo "  make ignore-kapitalbank TENANT=kp ACCOUNTS=a,b REASON='...' [APPLY=1] — dry-run: отметить счета «ожидает решения» «не отслеживать» с общей причиной"
 	@echo "  make classify-kapitalbank TENANT=kp ACCOUNTS=a,b TYPE=controlled|informational|service [APPLY=1] — dry-run: привязать счета «ожидает решения» с этим типом или сменить тип привязанных"
+	@echo "  make kapitalbank-pause [TENANT=kp,3] [REASON='...'] — сразу поставить обмен с Капиталбанком на паузу (выписки, список счетов, ЗП на карты); без TENANT — все компании"
+	@echo "  make kapitalbank-resume [TENANT=kp,3] — снять паузу; включатся те подключения, что были включены до неё"
+	@echo "  make kapitalbank-status [TENANT=kp,3] — только чтение: пауза и включённость подключений"
 	@echo "  make sync-payroll-card MODE=manual TENANT=kp SINCE=2026-09-01 DRY_RUN=1 — пробная загрузка выплат ЗП на карты (транзитный 23106) без записи"
 	@echo "  make sync-payroll-card MODE=hourly|nightly [TENANT=kp] — загрузить выплаты ЗП на карты как по расписанию"
 	@echo "  make local-up        — поднять docker-compose.local.yml локально"
@@ -536,6 +539,32 @@ classify-kapitalbank:
 		$(foreach a,$(subst $(comma), ,$(ACCOUNTS)),--account=$(a)) \
 		--type=$(TYPE) \
 		$(if $(APPLY),--apply,)"
+
+# ── Пауза обмена с Капиталбанком (действует сразу, без APPLY) ──
+# Подключение на паузе не шлёт в банк ни одного запроса: импорт выписок, список счетов, выплаты ЗП на карты.
+# is_enabled не меняется, поэтому resume включает ровно то, что было включено до паузы.
+# make kapitalbank-pause [TENANT=lemonfit,3] [REASON='Банк заблокировал учётки']
+# make kapitalbank-resume [TENANT=lemonfit,3]
+# make kapitalbank-status [TENANT=lemonfit,3]
+kapitalbank-pause:
+	$(if $(or $(findstring ',$(REASON)),$(findstring ",$(REASON)),$(findstring `,$(REASON)),$(findstring \,$(REASON))),$(error REASON must not contain quotes, backticks or backslashes),)
+	ssh $(SERVER) "cd $(REMOTE_DIR) && \
+		docker compose --env-file ./.env exec -T backend_v2 \
+		python manage.py kapitalbank_pause \
+		$(if $(TENANT),--tenant=$(subst $(space),,$(TENANT)),) \
+		$(if $(REASON),--reason='$(REASON)',)"
+
+kapitalbank-resume:
+	ssh $(SERVER) "cd $(REMOTE_DIR) && \
+		docker compose --env-file ./.env exec -T backend_v2 \
+		python manage.py kapitalbank_pause --resume \
+		$(if $(TENANT),--tenant=$(subst $(space),,$(TENANT)),)"
+
+kapitalbank-status:
+	ssh $(SERVER) "cd $(REMOTE_DIR) && \
+		docker compose --env-file ./.env exec -T backend_v2 \
+		python manage.py kapitalbank_pause --status \
+		$(if $(TENANT),--tenant=$(subst $(space),,$(TENANT)),)"
 
 # ── 7d-9d. Выплаты ЗП на карты из транзитного счёта 23106 (по требованию; по расписанию — backend_cron) ──
 # make sync-payroll-card MODE=manual TENANT=kp SINCE=2026-09-01 [DRY_RUN=1]
