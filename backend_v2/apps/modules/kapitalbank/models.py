@@ -107,6 +107,10 @@ class BankAccountLink(models.Model):
     # wallet's opening balance once, recorded by opening_synced_at.
     track_from = models.DateField(null=True, blank=True)
     opening_synced_at = models.DateTimeField(null=True, blank=True)
+    # Pause of one account (make kapitalbank-pause TENANT=.. ACCOUNTS=..): its statements are not
+    # requested while set; the decision and the portal account link stay as they are.
+    paused_at = models.DateTimeField(null=True, blank=True)
+    pause_reason = models.CharField(max_length=255, blank=True, default="")
 
     class Meta:
         constraints = [

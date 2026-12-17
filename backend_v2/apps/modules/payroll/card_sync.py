@@ -267,7 +267,12 @@ def _transit_accounts(tenant_subdomain: str | None, *, include_disabled: bool) -
     links = BankAccountLink.objects.filter(
         tenant_id__in=list(by_tenant), account_no__startswith=TRANSIT_PREFIX
     ).order_by("tenant_id", "id")
+    # A paused transit account (make kapitalbank-pause ACCOUNTS=..) is skipped whole: one account number
+    # may be linked at several tenants, and a pause at any of them must not let another login request it.
+    paused = {(link.account_no, link.branch) for link in links if link.paused_at is not None}
     for link in links:
+        if (link.account_no, link.branch) in paused:
+            continue
         transit = transits.setdefault((link.account_no, link.branch), _Transit(link.account_no, link.branch))
         transit.connections.append(by_tenant[link.tenant_id])
         transit.links[link.tenant_id] = link

@@ -8,7 +8,7 @@ from django.test import TestCase
 from apps.tenants.models import Tenant
 
 from .fixtures import KapitalbankFixtures
-from .models import KapitalbankConnection
+from .models import BankAccountLink, KapitalbankConnection
 from .runner import LOCK_ID
 
 
@@ -109,3 +109,62 @@ class KapitalbankPauseCommandTests(KapitalbankFixtures, TestCase):
         self.assertIn("сейчас идёт импорт выписок", out)
         self.assertNotIn("синхронизация выплат", out)
         self.assertNotIn("ВНИМАНИЕ", _call("--tenant", "kp"))
+
+
+class KapitalbankAccountPauseCommandTests(KapitalbankFixtures, TestCase):
+    A1 = "20208000900000000001"
+    A2 = "20208000900000000002"
+
+    def setUp(self):
+        self.make_fixtures()
+        self.conn = KapitalbankConnection.objects.create(tenant=self.tenant, login="IB#one", is_enabled=True)
+        self.link1 = BankAccountLink.objects.create(tenant=self.tenant, account_no=self.A1, branch="01158")
+        self.link2 = BankAccountLink.objects.create(tenant=self.tenant, account_no=self.A2, branch="01158")
+        beta = Tenant.objects.create(name="Beta", subdomain="beta", is_active=True)
+        KapitalbankConnection.objects.create(tenant=beta, login="IB#two", is_enabled=True)
+        # The same number at another tenant must stay untouched.
+        self.foreign = BankAccountLink.objects.create(tenant=beta, account_no=self.A1, branch="01158")
+
+    def _reload(self):
+        for obj in (self.conn, self.link1, self.link2, self.foreign):
+            obj.refresh_from_db()
+
+    def test_pause_and_resume_one_account(self):
+        out = _call("--tenant", "kp", "--account", self.A1, "--reason", "счёт закрывается")
+        self._reload()
+        self.assertIn("Счета поставлены на паузу (kp): 1 из 1", out)
+        self.assertIn(f"счёт {self.A1} есть и у другой компании", out)
+        self.assertIsNotNone(self.link1.paused_at)
+        self.assertEqual(self.link1.pause_reason, "счёт закрывается")
+        self.assertIsNone(self.link2.paused_at)
+        self.assertIsNone(self.foreign.paused_at)
+        self.assertIsNone(self.conn.paused_at)  # the company keeps working
+
+        status = _call("--status")
+        self.assertIn(f"счёт {self.A1}", status)
+        self.assertIn("счёт закрывается", status)
+
+        out = _call("--resume", "--tenant", "kp", "--account", self.A1)
+        self._reload()
+        self.assertIn("Пауза счетов снята (kp): 1 из 1", out)
+        self.assertIn("make import-kapitalbank MODE=manual TENANT=kp DATE_FROM=", out)
+        self.assertIsNone(self.link1.paused_at)
+        self.assertEqual(self.link1.pause_reason, "")
+
+    def test_account_needs_exactly_one_tenant(self):
+        for args in (["--account", self.A1], ["--tenant", "kp,beta", "--account", self.A1]):
+            with self.subTest(args), self.assertRaises(CommandError):
+                _call(*args)
+        self._reload()
+        self.assertIsNone(self.link1.paused_at)
+
+    def test_unknown_account_changes_nothing(self):
+        with self.assertRaises(CommandError):
+            _call("--tenant", "kp", "--account", f"{self.A1},20208000999999999999")
+        self._reload()
+        self.assertIsNone(self.link1.paused_at)
+
+    def test_warns_when_the_whole_company_is_paused(self):
+        _call("--tenant", "kp")
+        out = _call("--tenant", "kp", "--account", self.A2)
+        self.assertIn("вся компания на паузе", out)

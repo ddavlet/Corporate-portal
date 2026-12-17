@@ -765,6 +765,31 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertEqual(self.factory_calls, 0)
         self.assertEqual(self.fake.list_calls, 0)
 
+    def test_paused_account_is_skipped_and_the_rest_loads(self):
+        BankAccountLink.objects.filter(pk=self.link1.pk).update(paused_at=NOW, pause_reason="счёт закрывается")
+
+        report = self.run_import("daytime")
+
+        self.assertEqual({acc for acc, _ in self.fake.calls}, {ACCOUNT_2})
+        self.assertEqual(report.accounts_ok, 1)
+        self.assertFalse(AccountSyncState.objects.filter(link=self.link1).exists())
+        self.link1.refresh_from_db()
+        self.assertEqual(self.link1.decision, BankAccountLink.LINKED)  # the pause keeps the linkage
+        self.assertEqual(self.link1.bank_account_id, self.bank_account1.pk)
+
+    def test_account_paused_during_the_run_is_not_requested(self):
+        # …3004 (link2) is processed first; pausing …3001 meanwhile stops it before its first request.
+        original = self.fake.get_statement
+
+        def get_statement(**kwargs):
+            BankAccountLink.objects.filter(pk=self.link1.pk).update(paused_at=NOW)
+            return original(**kwargs)
+
+        self.fake.get_statement = get_statement
+        self.run_import("daytime")
+
+        self.assertEqual({acc for acc, _ in self.fake.calls}, {ACCOUNT_2})
+
     # --- authorization errors and the exchange window ---------------------------------------
 
     def test_refused_login_stops_tenant_pauses_and_alerts_once(self):
