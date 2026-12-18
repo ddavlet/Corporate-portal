@@ -33,6 +33,7 @@ RECIPIENT_CHAT_ID = 466004
 WRITE_TOOLS = (
     "send_message_to_user", "reject_request", "link_expense_to_request",
     "update_request", "unlink_expense", "undo_assistant_action",
+    "set_request_status", "set_approval_decision", "delete_request",
 )
 
 
