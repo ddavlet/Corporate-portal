@@ -19,6 +19,12 @@ NOT_SECRET = {
     ("ai_assistant_usagerecord", "output_tokens"),
     ("ai_assistant_usagerecord", "cache_read_tokens"),
     ("ai_assistant_usagerecord", "cache_creation_tokens"),
+    # Assistant request edits: hashes of request states, not credentials.
+    ("mcp_assistant_request_snapshot", "before_hash"),
+    ("mcp_assistant_request_snapshot", "after_hash"),
+    # SHA-256 of an already used single-use confirm token; the token itself is an HMAC
+    # bound to SECRET_KEY, the caller and the request state, and cannot be rebuilt from it.
+    ("mcp_assistant_confirm_token", "token_hash"),
 }
 
 

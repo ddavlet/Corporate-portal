@@ -30,7 +30,10 @@ REFRESH = "apps.modules.telegram_approvals.services.refresh_request_messages"
 PREFIX = "Ассистент Kolberg по поручению Owner Admin:\n\n"
 ADMIN_CHAT_ID = 466001
 RECIPIENT_CHAT_ID = 466004
-WRITE_TOOLS = ("send_message_to_user", "reject_request", "link_expense_to_request")
+WRITE_TOOLS = (
+    "send_message_to_user", "reject_request", "link_expense_to_request",
+    "update_request", "unlink_expense", "undo_assistant_action",
+)
 
 
 def _gateway_response(message_id):
