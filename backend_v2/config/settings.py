@@ -331,7 +331,7 @@ MCP_SHARED_REDIRECT_HOSTS = [
 ]
 
 # MCP assistant write tools (apps/mcp_server/assistant_actions.py). Daily windows are Asia/Tashkent days;
-# limits count every gateway attempt. Emergency stop: set MSG/RESEND/COMMENT/REJECT/LINK *_PER_TENANT_DAY and
+# limits count every gateway attempt. Emergency stop: set MSG/RESEND/COMMENT/REJECT/LINK/EDIT *_PER_TENANT_DAY and
 # MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY to 0 and restart backend_v2.
 MCP_ASSISTANT_MSG_PER_REQUEST_RECIPIENT_DAY = int(os.getenv("MCP_ASSISTANT_MSG_PER_REQUEST_RECIPIENT_DAY", "3"))
 MCP_ASSISTANT_MSG_PER_RECIPIENT_DAY = int(os.getenv("MCP_ASSISTANT_MSG_PER_RECIPIENT_DAY", "20"))
@@ -344,6 +344,13 @@ MCP_ASSISTANT_COMMENT_PER_TENANT_DAY = int(os.getenv("MCP_ASSISTANT_COMMENT_PER_
 # reject_request / link_expense_to_request: executed calls per company per day (0 = tool off).
 MCP_ASSISTANT_REJECT_PER_TENANT_DAY = int(os.getenv("MCP_ASSISTANT_REJECT_PER_TENANT_DAY", "20"))
 MCP_ASSISTANT_LINK_PER_TENANT_DAY = int(os.getenv("MCP_ASSISTANT_LINK_PER_TENANT_DAY", "50"))
+# Confirmed request edits (update_request, unlink_expense, undo_assistant_action and the later
+# status / approval / delete / merge tools): executed calls per company per day, undo included
+# (0 = all edit tools off). Deletes and merges also count towards their own smaller ceiling.
+MCP_ASSISTANT_EDIT_PER_TENANT_DAY = int(os.getenv("MCP_ASSISTANT_EDIT_PER_TENANT_DAY", "30"))
+MCP_ASSISTANT_DELETE_MERGE_PER_TENANT_DAY = int(os.getenv("MCP_ASSISTANT_DELETE_MERGE_PER_TENANT_DAY", "10"))
+# Lifetime of a confirm_token issued by an edit preview.
+MCP_ASSISTANT_CONFIRM_TOKEN_TTL_SECONDS = int(os.getenv("MCP_ASSISTANT_CONFIRM_TOKEN_TTL_SECONDS", "900"))
 # notify_me: messages to the caller's own Telegram chat, per user per day across tenants.
 MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY = int(os.getenv("MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY", "10"))
 MCP_ASSISTANT_NOTIFY_ME_MAX_CHARS = int(os.getenv("MCP_ASSISTANT_NOTIFY_ME_MAX_CHARS", "4000"))

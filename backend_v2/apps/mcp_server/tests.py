@@ -1523,6 +1523,9 @@ EXPECTED_TOOL_ACCESS = {
     "send_message_to_user": ("admin", None, False),
     "reject_request": ("module_admin", "requests", False),
     "link_expense_to_request": ("module_admin", "requests", False),
+    "update_request": ("module_admin", "requests", False),
+    "unlink_expense": ("module_admin", "requests", False),
+    "undo_assistant_action": ("module_admin", "requests", False),
 }
 
 
@@ -1563,6 +1566,7 @@ class ToolReadOnlyHintTests(TestCase):
         "resend_request_approval_card", "resend_invest_return_approval_card",
         "resend_project_investment_approval_card", "send_message_to_approver", "add_request_comment",
         "notify_me", "send_message_to_user", "reject_request", "link_expense_to_request",
+        "update_request", "unlink_expense", "undo_assistant_action",
     ]
 
     def _tools(self):

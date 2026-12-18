@@ -9,7 +9,7 @@ Source: [`backend_v2/apps/mcp_server/`](../backend_v2/apps/mcp_server/) · Desig
 ## 1. Overview
 
 - **Two ways to connect.** On a company host, `https://<subdomain>.kolberg.uz/mcp` (e.g. `https://lemonfit.kolberg.uz/mcp`), one connector = one company; the tenant comes from the host. On the shared portal host, `https://<PORTAL_SHARED_HOST>/mcp` (`app.kolberg.uz`), one connector serves all the user's companies (§2.1). No tool takes `tenant_id`.
-- **54 tools** (count pinned by `McpToolAccessRegistryTests`). Everything is read-only except the tasks tools (`create_task`, `update_task_status`, `add_task_comment`, `edit_task`, `delete_task`) and the assistant action tools (§7.14).
+- **61 tools** (count pinned by `McpToolAccessRegistryTests`). Everything is read-only except the tasks tools (`create_task`, `update_task_status`, `add_task_comment`, `edit_task`, `delete_task`) and the assistant action tools (§7.14).
 - **Filtered per user.** `list_tools` returns only the tools allowed by the company's enabled modules and the user's roles (§5). Calling a hidden tool behaves exactly like calling a nonexistent one (`Unknown tool: <name>`).
 - **Transport:** streamable HTTP (stateless). **Framework:** `MCPServer` from the `mcp` Python SDK 2.x, running inside the Django project (same ORM, same tenant rules as the web API).
 
@@ -45,7 +45,7 @@ URL `https://app.kolberg.uz/mcp` (the host from `PORTAL_SHARED_HOST`). Login at 
 |---|---|---|
 | `MCP_HTTP_ENABLED` | `docker-compose.yml` (`backend_v2` env) | Global on/off. Off → `/mcp` and discovery return 404 on every host. |
 | `Tenant.mcp_enabled` | Django admin / DB | Per company. Off (or tenant inactive / unknown subdomain) → 404 on that host. |
-| `MCP_ASSISTANT_*` | env (`config/settings.py`) | Limits of the assistant action tools, see §7.14. Emergency stop: set the `*_PER_TENANT_DAY` limits and `MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY` to `0`, restart `backend_v2`. |
+| `MCP_ASSISTANT_*` | env (`config/settings.py`) | Limits of the assistant action tools, see §7.14. Emergency stop: set the `*_PER_TENANT_DAY` limits (including `MCP_ASSISTANT_EDIT_PER_TENANT_DAY`) and `MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY` to `0`, restart `backend_v2`. |
 | `MCP_ALLOWED_ORIGINS` | env, default `https://claude.ai,https://claude.com,https://chatgpt.com` | Browser `Origin`s allowed to call `/mcp`. Requests without `Origin` (server-to-server) are allowed; any other `Origin` → 403. |
 | `MCP_SHARED_HOST_ENABLED` | `docker-compose.yml` (`backend_v2` env), default `true` | Shared host only: off → `/mcp` and `/.well-known/oauth-*` on `PORTAL_SHARED_HOST` return 404; company hosts are not affected. |
 | `MCP_SHARED_REDIRECT_HOSTS` | env, default `claude.ai,claude.com,chatgpt.com` | Shared host only: OAuth `redirect_uri` must be `https` on one of these hosts (exact match) or a loopback address; otherwise `/mcp/register` → 400 `invalid_redirect_uri`, `/mcp/authorize` → `unauthorized_client`. Tenant hosts are not checked. |
@@ -104,7 +104,7 @@ A tool is listed and callable when its rule allows the user in this company. Mod
 | module `tasks` + admin/director | `create_task` |
 | module `vendors` | `list_vendors` |
 | module `wallets` | `list_wallets` |
-| module `requests` + admin | `get_request_holders`, `resend_request_approval_card`, `send_message_to_approver`, `add_request_comment` |
+| module `requests` + admin | `get_request_holders`, `resend_request_approval_card`, `send_message_to_approver`, `add_request_comment`, `update_request`, `unlink_expense`, `undo_assistant_action` |
 | module `investments` + admin | `resend_invest_return_approval_card`, `resend_project_investment_approval_card` |
 | admin or director | `list_active_users`, `get_tenant_info`, `list_module_configs` |
 | admin | `list_user_roles`, `list_memberships` |
@@ -269,7 +269,7 @@ Response shape (`aggregate=true`): same four keys, each `{ total, count, by_mont
 
 ### 7.14 Assistant actions — admin only
 
-Write tools for an AI assistant (`tools/assistant.py`, `assistant_actions.py`). Use only on a direct instruction from the user. Every call (ok, error or limited) is written to the journal `AssistantActionLog` (migrations `0002`, `0004`; read-only in Django admin). Rows of the confirmed actions below carry `phase` (`preview` or `execute`).
+Write tools for an AI assistant (`tools/assistant.py`, `assistant_actions.py`). Use only on a direct instruction from the user. Every call (ok, error or limited) is written to the journal `AssistantActionLog` (migrations `0002`, `0004`, `0005`; read-only in Django admin). Rows of the confirmed actions below carry `phase` (`preview` or `execute`).
 
 - `get_request_holders(request_id)` — read-only: pending approvers of the current step (`approval_id`, `user_id`, `has_card`, `card_in_private_chat`, `resend_count`, `resend_available_at`, `can_resend`, `can_message`). Module `requests`.
 - `resend_request_approval_card(request_id, approval_id)` — re-sends the Telegram card (old buttons removed). Module `requests`.
@@ -286,6 +286,20 @@ Confirmed actions (`tools/assistant_writes.py`). Callable only by a live tenant 
 - `reject_request(request_id, reason, dry_run)` — rejects a request in work on behalf of the caller, as an admin rejection in the portal (`apps/modules/requests/admin_rejection.py`): status `REJECTED`, the reason (up to 1000 characters, prefix `Ассистент: `) goes to the comment of the caller's approval row. Module `requests`.
 - `link_expense_to_request(request_id, expense_type, expense_id, allow_mismatch, replace_existing, dry_run)` — links a paid request to a bank, cash or card expense (`expense_type` = `bank | cash | card`) and adds a system comment. The preview lists discrepancies (`amount`, `date_window`, `vendor`), current links and warnings. Without `allow_mismatch` a link with discrepancies is refused; without `replace_existing` the request's existing link (including a hand-typed document number) is refused. Warnings: a link with an amount mismatch is not seen by the compliance report; the portal drops a link that it cannot re-resolve when the request is edited; for a card, a missing `track_from` of the account link may double count days. Module `requests`.
 
+Request edits (`tools/assistant_request_edits.py`, domain logic in `apps/modules/requests/admin_request_edit.py`, `admin_request_state.py`, `admin_request_rules.py`). Module `requests`, live tenant admin only; `dry_run` defaults to `true`.
+
+- `update_request(request_id, changes, unlink, allow_mismatch, reason, dry_run, confirm_token)` — edits fields of a request. White list (`EDITABLE_FIELDS`): `amount`, choice fields (`currency`, `payment_type`, `urgency`, `company_payer`, `category`), texts (`vendor` only when there is no `vendor_ref`, `description`, `payment_purpose`), references (`vendor_ref`, `contract_ref`, `wallet_ref`, `requester`), `payed_at`, `expense_year/month/day`, `billing_date`, `amortization_start_date`, `amortization_months`, `created_at`, `submitted_at`. `status`, `title`, `tenant` and the expense link fields (`expense_id`, `expense_ref_*`) are refused with `field_not_editable`; the link changes only through `unlink` / `link_expense_to_request`. `reason` (up to 1000 characters) goes to the comment and the journal text. No approval cards are sent, no approval routing or payment/rejection hooks run (there is no `notify` yet); a system comment is added.
+- `unlink_expense(request_id, reason, dry_run, confirm_token)` — removes the expense link: clears `expense_id` together with `expense_ref_id` / `expense_ref_target`, otherwise the portal would resolve the document number again on the next read and restore the link. `expense_year/month/day` stay. The expense shows as without a request.
+- `undo_assistant_action(action_id, reason, dry_run, confirm_token)` — returns the request to the state before an executed edit (`action_id` from `list_assistant_actions`). An undo can be undone. Counts towards the edit limit. Any live admin of the company may undo.
+
+Rules shared by the edit tools:
+
+- **Preview and token.** The preview changes nothing and returns the diff, side effects, warnings and a `confirm_token`; execute needs the same arguments, `dry_run=false` and that token. The token is `payload.identity.state.diff`, four parts: the identity MAC covers company, actor, tool and arguments; the state MAC covers the hash of the request state; the diff MAC covers the diff. Lifetime `MCP_ASSISTANT_CONFIRM_TOKEN_TTL_SECONDS`; a token is single-use (table `AssistantConfirmToken` stores only its hash). Refusals: `confirm_token_missing`, `confirm_token_invalid`, `confirm_token_expired`, `confirm_token_used`, `confirm_token_stale` (the request or the diff changed since the preview). Under the lock they are checked in that order. The token is returned to the model, so the owner's "yes" is required by the tool descriptions and the server prompt, not enforced by a code.
+- **State hash.** Stable hash of the request state, so that merely opening the request in the portal does not make a token stale.
+- **Snapshots.** An executed edit stores `before` / `after` state of every affected request in `AssistantRequestSnapshot`; `undo_assistant_action` restores from it. Undo is refused with `undo_state_changed` (the request changed after the action), `undo_has_external_records` (records of other modules were added to it, see `RELATED_LINKS` in `admin_request_state.py`, or the expense is now linked to another request; the refusal names the requests), `undo_already_done`, `undo_not_supported`.
+- **Domain refusals** (code in the error): `foreign_tenant_reference` (the same answer for an unknown id and for an id of another company), `portal_rule_violation` (the final values break a portal form rule: wallet kind and currency, contract of another vendor, vendor kind, payment type, amortization; checked only when the edit touches the rule's input fields), `request_linked_to_payroll_or_investment` (update and unlink alike), `request_deleted`, `expense_link_would_change` (unlink first), `expense_link_would_break` (refused without `allow_mismatch`). A first link that appears after editing the amount or year is allowed (`link_action = "link"`). Unlinking or relinking also needs access to the expense module (bank, cash, card).
+- **Journal.** Actions `update_request`, `unlink_expense`, `undo_action`; `target_type` is `request`, `target_id` the main request; the text of an undo starts with `undo_of=<action id>`.
+
 Limits count Asia/Tashkent days and every attempt that reached the side effect (for `reject_request` and `link_expense_to_request` — only executed calls; the limit is checked only with `dry_run=false`). Exceeding a limit returns an error (`... limit reached ...`) and is journaled as `limited`. Checks run under `pg_advisory_xact_lock`, so parallel calls cannot bypass them; if the journal row cannot be written, nothing is sent.
 
 | Setting | Default | Limit |
@@ -299,6 +313,9 @@ Limits count Asia/Tashkent days and every attempt that reached the side effect (
 | `MCP_ASSISTANT_COMMENT_PER_TENANT_DAY` | 50 | comments per company |
 | `MCP_ASSISTANT_REJECT_PER_TENANT_DAY` | 20 | executed `reject_request` per company; 0 switches the tool off |
 | `MCP_ASSISTANT_LINK_PER_TENANT_DAY` | 50 | executed `link_expense_to_request` per company; 0 switches the tool off |
+| `MCP_ASSISTANT_EDIT_PER_TENANT_DAY` | 30 | executed edit tools per company together, undo included; 0 switches all edit tools off |
+| `MCP_ASSISTANT_DELETE_MERGE_PER_TENANT_DAY` | 10 | own ceiling for delete and merge actions (reserved in settings; the tools are not in this release) |
+| `MCP_ASSISTANT_CONFIRM_TOKEN_TTL_SECONDS` | 900 | lifetime of a `confirm_token` |
 | `MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY` | 10 | `notify_me` per user across companies |
 | `MCP_ASSISTANT_NOTIFY_ME_MAX_CHARS` | 4000 | `notify_me` length |
 | `MCP_ASSISTANT_ACTIONS_MAX_DAYS` | 90 | journal look-back |
@@ -432,7 +449,7 @@ A `Wallet` is the money container for a channel. Its `wallet_type` is `cash`, `b
 
 ```
 backend_v2/apps/mcp_server/
-├── server.py            TenantScopedMCPServer + the 54 @tool(access=...) wrappers
+├── server.py            TenantScopedMCPServer + the 61 @tool(access=...) wrappers
 ├── access.py            Access rules + visible_tools() (list_tools filtering)
 ├── django_tools.py      @tool decorator: hides tenant_id, sync_to_async, TOOL_ACCESS
 ├── tenant_context.py    tenant from Host, contextvar, Origin check
@@ -440,7 +457,10 @@ backend_v2/apps/mcp_server/
 ├── routing.py           path predicates used by config/asgi.py
 ├── auth.py              tenant-bound JWT decode + tenant/role/module checks
 ├── assistant_actions.py journal, limits, locks, message mark for assistant write tools
-├── models.py            AssistantActionLog
+├── request_edit_actions.py  edit limits, journaled_edit (journal + snapshots)
+├── request_snapshots.py     stable state hash, snapshot restore
+├── edit_tokens.py           confirm_token issue and verification
+├── models.py            AssistantActionLog, AssistantRequestSnapshot, AssistantConfirmToken
 ├── http/
 │   ├── app.py           MCP ASGI app (SDK auth wiring)
 │   └── middleware.py    401 → per-host resource_metadata
@@ -451,7 +471,8 @@ backend_v2/apps/mcp_server/
 │   ├── redirects.py     redirect_uri allowlist of the shared host
 │   └── tokens.py        JWT pair with mcp_tenant_id or mcp_user_scope
 └── tools/               query logic per domain (requests, finance, directories,
-                         investments, budgets, tasks, assistant, tenant_config, integrations)
+                         investments, budgets, tasks, assistant, assistant_request_edits,
+                         tenant_config, integrations)
 ```
 
 **Design split:** `server.py` defines the tool surface, access rules and the uniform error envelope; `tools/` modules hold the query logic and call into `auth.py`. Django models are imported lazily inside functions.
