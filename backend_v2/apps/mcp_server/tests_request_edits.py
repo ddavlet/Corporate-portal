@@ -12,6 +12,7 @@ from rest_framework.request import Request as DrfRequest
 from rest_framework.test import APIRequestFactory
 
 from apps.mcp_server.models import AssistantActionLog, AssistantConfirmToken, AssistantRequestSnapshot
+from apps.mcp_server.request_snapshots import capture_states
 from apps.mcp_server.tests_assistant_writes import GATEWAY_POST, REFRESH, User, _server, _WritesTestBase
 from apps.modules.bank_expenses.models import BankExpense
 from apps.modules.requests.models import Approval, Request, RequestComment
@@ -183,10 +184,13 @@ class EditLimitsTests(_EditsTestBase):
             channel=AssistantActionLog.CHANNEL_USER, target_type=AssistantActionLog.TARGET_REQUEST,
             target_id=req.id, delivery_attempted=False,
         )
+        # A real "before" state, so the undo gets past the source checks and stops at the ceiling.
+        before = capture_states(tenant=self.tenant, requests=[self._fresh(req)])[0]
         AssistantRequestSnapshot.objects.create(
-            tenant=self.tenant, action_log=source, request_id=req.id, before={}, before_hash="x", after_hash="y"
+            tenant=self.tenant, action_log=source, request_id=req.id, before=before, before_hash="x", after_hash="y"
         )
-        self.assertIn("error", self._undo(source.id, dry_run=False, confirm_token="t"))
+        result = self._undo(source.id, dry_run=False, confirm_token="t")
+        self.assertIn("Edit limit reached for tenant", result.get("error", ""), result)
         self.assertEqual(self._logs().last().result, AssistantActionLog.RESULT_LIMITED)
 
     def test_previews_errors_and_other_actions_do_not_count(self):
@@ -713,7 +717,9 @@ class UndoAssistantActionTests(_EditsTestBase):
         action_id = self._update_confirmed(req, {"category": "X"})["action_id"]
 
         self._as(self.admin, other)
-        self.assertIn("not found", self._undo(action_id)["error"])
+        result = _server().undo_assistant_action(tenant_id=other.id, action_id=action_id)
+        self.assertIn("not found", result.get("error", ""), result)
+        self.assertEqual(self._fresh(req).category, "X")
 
     def test_any_live_admin_may_undo(self):
         req = self._request(status=Request.STATUS_PROGRESS_1)
