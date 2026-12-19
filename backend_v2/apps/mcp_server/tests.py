@@ -1529,6 +1529,7 @@ EXPECTED_TOOL_ACCESS = {
     "set_request_status": ("module_admin", "requests", False),
     "set_approval_decision": ("module_admin", "requests", False),
     "delete_request": ("module_admin", "requests", False),
+    "merge_requests": ("module_admin", "requests", False),
 }
 
 
@@ -1570,7 +1571,7 @@ class ToolReadOnlyHintTests(TestCase):
         "resend_project_investment_approval_card", "send_message_to_approver", "add_request_comment",
         "notify_me", "send_message_to_user", "reject_request", "link_expense_to_request",
         "update_request", "unlink_expense", "undo_assistant_action",
-        "set_request_status", "set_approval_decision", "delete_request",
+        "set_request_status", "set_approval_decision", "delete_request", "merge_requests",
     ]
 
     def _tools(self):

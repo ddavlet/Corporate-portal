@@ -295,6 +295,31 @@ def delete_comment_text(*, actor_name: str, reason: str, unlinked_label: str = "
     return _comment(text + _reason_suffix(reason))
 
 
+def merge_source_comment_text(
+    *, actor_name: str, target_id: int, amount_label: str, reason: str, unlinked_label: str = ""
+) -> str:
+    """Comment from "Система" on a request merged into another one (status DELETED, nothing removed)."""
+    target = int(target_id)
+    text = f"заявка объединена в №{target} {ACTOR_PHRASE} ({actor_name}); сумма {amount_label} перенесена в №{target}."
+    if unlinked_label:
+        text += f" Привязка к расходу {unlinked_label} снята; расход снова без заявки."
+    return _comment(text + _reason_suffix(reason))
+
+
+def merge_target_comment_text(*, actor_name: str, source_ids, lines, attachments, reason: str) -> str:
+    """Comment from "Система" on the request others were merged into (attachments listed, not copied)."""
+    numbers = ", ".join(f"№{int(i)}" for i in source_ids)
+    text = f"в заявку объединены заявки {numbers} {ACTOR_PHRASE} ({actor_name})."
+    details = changes_text(lines)
+    if details:
+        text += f" {details}."
+    text += " Описание дополнено."
+    if attachments:
+        listed = ", ".join(f"№{int(a['request_id'])}: {a['file_name']} (вложение #{int(a['id'])})" for a in attachments)
+        text += f" Вложения остаются в исходных заявках: {listed}."
+    return _comment(text + _reason_suffix(reason))
+
+
 # ---------------------------------------------------------------------------
 # Notify effects (phase B)
 # ---------------------------------------------------------------------------
