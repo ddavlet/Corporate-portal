@@ -400,11 +400,17 @@ Liveness check.
 
 **Response (200):**
 ```json
-{ "ok": true, "db": true }
+{ "ok": true, "db": true, "outbox": "enabled", "token_store": "private", "outbox_worker": "not_started" }
 ```
 
 `db` is `false` if `DATABASE_URL` is unset or the pool is down. The gateway remains functional
 without a database (all DB ops are no-ops).
+
+- `outbox`: `enabled` when `TG_GATEWAY_OUTBOX_ENABLED` is on, the pool is up, `telegram_outbox` is
+  ready and a token store exists; otherwise `disabled` (requests with `idempotency_key` go the legacy way).
+- `token_store`: `private` (`gateway_private.bot_tokens`), `public_revoked`
+  (`public.telegram_bot_tokens`, revoked from PUBLIC and the MCP role) or `none`.
+- `outbox_worker`: `not_started` until the resend worker exists (v2.8).
 
 ---
 
