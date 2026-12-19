@@ -9,6 +9,8 @@ Plumbing of the confirmed request edits (apps/mcp_server/tools/assistant_request
   snapshots and the used confirmation token in one transaction. If anything fails, all of it
   rolls back and action_log writes an error row instead (like journaled_effect).
 - *_comment_text / journal_text: Russian texts of the "Система" comments and the journal text.
+- finish_notify_effects: closes phase B of an edit with notify=true (after-snapshots and
+  effects_state='done', or 'failed' and the error in the journal row).
 
 Shared helpers of package 1/2 stay in assistant_actions.py and are not changed here.
 """
@@ -22,6 +24,7 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 
 from apps.mcp_server.assistant_actions import (
+    _ERROR_MAX_CHARS,
     COMMENT_MAX_CHARS,
     COMMENT_PREFIX,
     ActionEntry,
@@ -230,3 +233,100 @@ def undo_comment_text(*, actor_name: str, undone_action_id: int, lines, reason: 
     if details:
         text += f" Возвращено: {details}."
     return _comment(text + _reason_suffix(reason))
+
+
+def _notify_suffix(notify: bool) -> str:
+    if notify:
+        return " Уведомления и обработчики статуса будут запущены после сохранения."
+    return " Без уведомлений и обработчиков статуса."
+
+
+def status_notify_done_comment_text() -> str:
+    """Comment from "Система" after phase B of set_request_status went through."""
+    return _comment("уведомления и обработчики статуса выполнены.")
+
+
+def status_notify_failed_comment_text(action_id: int) -> str:
+    """Comment from "Система" when phase B of set_request_status failed (details in the journal)."""
+    return _comment(
+        f"уведомления и обработчики статуса не выполнены: ошибка, см. журнал помощника (действие №{int(action_id)})."
+    )
+
+
+def status_comment_text(
+    *, actor_name: str, lines, reason: str = "", unlinked_label: str = "", notify: bool = False
+) -> str:
+    """Comment from "Система" on a request whose status the assistant set."""
+    text = f"статус заявки изменён {ACTOR_PHRASE} ({actor_name})."
+    details = changes_text(lines)
+    if details:
+        text += f" {details}."
+    if unlinked_label:
+        text += f" Привязка к расходу {unlinked_label} снята."
+    return _comment(text + _notify_suffix(notify) + _reason_suffix(reason))
+
+
+def approval_decision_comment_text(
+    *, actor_name: str, step: int, decision: str, lines, comment: str = "", notify: bool = False
+) -> str:
+    """Comment from "Система" on a request where the assistant set an approval decision."""
+    text = (
+        f"решение поставлено помощником по команде владельца ({actor_name}): "
+        f"этап {int(step)} — {decision}."
+    )
+    details = changes_text(lines)
+    if details:
+        text += f" {details}."
+    if notify:
+        text += " Решение проведено обычным путём согласования (как из Telegram)."
+    else:
+        text += " Без уведомлений и обработчиков статуса."
+    clean = (comment or "").strip()
+    if clean:
+        text += f" Комментарий: {clean}"
+    return _comment(text)
+
+
+def delete_comment_text(*, actor_name: str, reason: str, unlinked_label: str = "") -> str:
+    """Comment from "Система" on a request the assistant deleted (status DELETED, nothing removed)."""
+    text = f"заявка удалена {ACTOR_PHRASE} ({actor_name})."
+    if unlinked_label:
+        text += f" Привязка к расходу {unlinked_label} снята; расход снова без заявки."
+    return _comment(text + _reason_suffix(reason))
+
+
+# ---------------------------------------------------------------------------
+# Notify effects (phase B)
+# ---------------------------------------------------------------------------
+
+def finish_notify_effects(*, action_id: int, states=None, error: str = "", fail_action: bool = False) -> None:
+    """Close phase B of an edit with notify=true, in its own transaction.
+
+    Success (states given): the after-snapshots and after-hashes are replaced by the state
+    after the effects, effects_state='done'. Failure (error given): effects_state='failed' and
+    the error goes to the journal row (fail_action=True also sets result=error: nothing was
+    changed by the action itself); an undo is refused until someone checks by hand.
+    """
+    from apps.modules.requests.admin_request_state import hash_state
+
+    with transaction.atomic():
+        snapshots = list(
+            AssistantRequestSnapshot.objects.select_for_update().filter(action_log_id=action_id).order_by("request_id")
+        )
+        if error:
+            AssistantRequestSnapshot.objects.filter(action_log_id=action_id).update(
+                effects_state=AssistantRequestSnapshot.EFFECTS_FAILED
+            )
+            fields = {"error": error[:_ERROR_MAX_CHARS]}
+            if fail_action:
+                fields["result"] = AssistantActionLog.RESULT_ERROR
+            AssistantActionLog.objects.filter(pk=action_id).update(**fields)
+            return
+        by_id = {int(state["request_id"]): state for state in states or []}
+        for snapshot in snapshots:
+            after = by_id.get(int(snapshot.request_id))
+            if after is not None:
+                snapshot.after = after
+                snapshot.after_hash = hash_state(after)
+            snapshot.effects_state = AssistantRequestSnapshot.EFFECTS_DONE
+            snapshot.save(update_fields=["after", "after_hash", "effects_state"])
