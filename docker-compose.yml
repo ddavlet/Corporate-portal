@@ -865,6 +865,12 @@ services:
       DATABASE_URL: ${TG_GATEWAY_DATABASE_URL:-}
       # Telegram user ids (comma-separated) allowed to delete bot messages by replying "-". Empty = off.
       OWNER_TELEGRAM_IDS: ${TG_GATEWAY_OWNER_TELEGRAM_IDS:-}
+      # Idempotent sends via telegram_outbox; 0 = rollback to the legacy path (key ignored).
+      TG_GATEWAY_OUTBOX_ENABLED: ${TG_GATEWAY_OUTBOX_ENABLED:-1}
+      # Seconds /send waits for the first outbox attempt before answering 202.
+      TG_GATEWAY_SYNC_BUDGET_SECONDS: ${TG_GATEWAY_SYNC_BUDGET_SECONDS:-8}
+      # Postgres MCP reader, revoked from the fallback token table; same role as postgres-mcp.
+      TG_GATEWAY_MCP_ROLE: ${POSTGRES_MCP_USER:-mcp_readonly}
     labels:
       - traefik.enable=true
       - traefik.docker.network=traefik-public
