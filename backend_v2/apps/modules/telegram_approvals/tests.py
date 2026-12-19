@@ -1871,16 +1871,24 @@ class MessagingGatewaySystemCheckTests(APITestCase):
     def test_warns_when_url_missing_in_non_debug(self):
         from apps.modules.telegram_approvals.checks import check_messaging_gateway_url
 
-        with override_settings(DEBUG=False, MESSAGING_GATEWAY_SEND_URL=""):
+        with override_settings(DEBUG=False, RUNNING_TESTS=False, MESSAGING_GATEWAY_SEND_URL=""):
             errors = check_messaging_gateway_url(None)
 
         self.assertEqual(len(errors), 1)
         self.assertEqual(errors[0].id, "telegram_approvals.W001")
 
+    def test_no_warning_under_test_run_without_url(self):
+        from apps.modules.telegram_approvals.checks import check_messaging_gateway_url
+
+        with override_settings(DEBUG=False, RUNNING_TESTS=True, MESSAGING_GATEWAY_SEND_URL=""):
+            errors = check_messaging_gateway_url(None)
+
+        self.assertEqual(errors, [])
+
     def test_no_warning_when_url_configured(self):
         from apps.modules.telegram_approvals.checks import check_messaging_gateway_url
 
-        with override_settings(DEBUG=False, MESSAGING_GATEWAY_SEND_URL="http://tg_gateway:8080/send"):
+        with override_settings(DEBUG=False, RUNNING_TESTS=False, MESSAGING_GATEWAY_SEND_URL="http://tg_gateway:8080/send"):
             errors = check_messaging_gateway_url(None)
 
         self.assertEqual(errors, [])
