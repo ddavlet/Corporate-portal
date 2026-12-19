@@ -17,12 +17,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
+    # test_outbox.py needs a real PostgreSQL (superuser: it creates a scratch database and roles).
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: tg_gateway_test
+          POSTGRES_USER: tg_gateway_ci
+          POSTGRES_PASSWORD: tg_gateway_ci_pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tg_gateway_ci -d tg_gateway_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     defaults:
       run:
         working-directory: tg-gateway
 
     env:
+      # Empty: the gateway module itself runs without a DB, old tests stay DB-free.
       DATABASE_URL: ""
+      TEST_DATABASE_URL: postgresql://tg_gateway_ci:tg_gateway_ci_pass@127.0.0.1:5432/tg_gateway_test
 
     steps:
       - name: Checkout repository
@@ -40,4 +58,4 @@ jobs:
 
       # test_endpoints.py is a manual integration script against a live gateway — not run here.
       - name: Run tests
-        run: python -m pytest test_log_redaction.py test_gateway.py test_delivery.py -v
+        run: python -m pytest test_log_redaction.py test_gateway.py test_delivery.py test_outbox.py -v

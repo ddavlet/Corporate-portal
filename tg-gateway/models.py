@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
@@ -7,6 +8,8 @@ EDIT_ACTIONS   = {"edit", "edit_interactive"}
 DELETE_ACTIONS = {"delete"}
 CHAT_ACTIONS   = {"typing"}
 ALL_ACTIONS    = SEND_ACTIONS | EDIT_ACTIONS | DELETE_ACTIONS | CHAT_ACTIONS
+
+_IDEMPOTENCY_KEY_RE = re.compile(r"[A-Za-z0-9:._-]{1,200}")
 
 # Universal format → Telegram parse_mode
 _FORMAT_TO_TG: dict[str, str | None] = {
@@ -34,6 +37,15 @@ class DispatchRequest(BaseModel):
     buttons:      list[list[Button]] = []       # [[{label, value}, ...], ...]
     request_id:   int | None = None
     approval_id:  str | None = None
+    # Send actions only: the same key never produces a second Telegram message.
+    idempotency_key: str | None = None
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def _validate_idempotency_key(cls, v: str | None) -> str | None:
+        if v is not None and not _IDEMPOTENCY_KEY_RE.fullmatch(v):
+            raise ValueError("idempotency_key must match [A-Za-z0-9:._-]{1,200}")
+        return v
 
     @field_validator("action")
     @classmethod

@@ -86,6 +86,11 @@ TG_DB_PY = ROLE_SQL.parents[1] / "tg-gateway" / "db.py"
 BACKEND_WORKFLOW = ROLE_SQL.parents[1] / ".github" / "workflows" / "backend-tests.yml"
 
 TG_HIDDEN_LOG_COLUMNS = {"error_text"}
+# telegram_outbox.last_error is redacted by the gateway and still hidden; bot_token must never be open.
+TG_HIDDEN_OUTBOX_COLUMNS = {"last_error"}
+TG_HIDDEN_TOKEN_COLUMNS = {"bot_token"}
+# Schema of the preferred bot token store: no USAGE for the MCP role, never granted by the script.
+TG_PRIVATE_SCHEMA = "gateway_private"
 # tg-gateway columns reviewed and left readable through Postgres MCP (no secrets).
 # payload / tg_response hold Telegram user data (names, phones); open by the owner's decision
 # of 2026-12-04 (inspection found no bot tokens there).
@@ -96,6 +101,14 @@ TG_REVIEWED_OPEN_COLUMNS = {
         "message_id", "ok", "status_code", "payload", "tg_response",
     },
     "callback_cooldown": {"recipient_id", "cb_key", "last_called"},
+    # Outbox of idempotent sends: payload is the send request without bot_token.
+    "telegram_outbox": {
+        "id", "idempotency_key", "tenant_id", "bot_id", "action", "recipient_id", "payload",
+        "status", "attempts", "next_attempt_at", "lease_until", "last_error_code", "message_id",
+        "created_at", "updated_at", "sent_at",
+    },
+    # Fallback bot token store (public schema): only the public bot id and the timestamp are open.
+    "telegram_bot_tokens": {"bot_id", "updated_at"},
 }
 DESCRIPTIONS = {
     "tg_gateway": "Все сообщения и действия Telegram, которые относятся к финансовому порталу Corporate portal",
@@ -103,11 +116,27 @@ DESCRIPTIONS = {
 }
 
 
+def _gateway_tables():
+    """(schema, table, body) of every CREATE TABLE in tg-gateway/db.py; schema "public" if not qualified."""
+    source = TG_DB_PY.read_text()
+    return [
+        (schema or "public", table, body)
+        for schema, table, body in re.findall(
+            r"CREATE TABLE IF NOT EXISTS (?:(\w+)\.)?(\w+) \((.*?)\"\"\"", source, re.S
+        )
+    ]
+
+
 def _gateway_columns():
-    """Columns of the tg-gateway tables, as created by tg-gateway/db.py."""
+    """Columns of the tg-gateway tables in schema public, as created by tg-gateway/db.py.
+
+    Tables in other schemas (gateway_private) are not readable through MCP and are left out.
+    """
     source = TG_DB_PY.read_text()
     columns = {}
-    for table, body in re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \((.*?)\"\"\"", source, re.S):
+    for schema, table, body in _gateway_tables():
+        if schema != "public":
+            continue
         columns.setdefault(table, set()).update(re.findall(r"^\s*([a-z_]+)\s+[A-Z]", body, re.M))
     for table, body in re.findall(r"ALTER TABLE (\w+)(.*?)\"\"\"", source, re.S):
         columns.setdefault(table, set()).update(re.findall(r"ADD COLUMN IF NOT EXISTS (\w+)", body))
@@ -151,6 +180,8 @@ class PostgresMcpExtraDbsTests(SimpleTestCase):
         hidden = self._hidden_for("tg_gateway")
         self.assertEqual({col for tbl, col in hidden if tbl == "gateway_logs"}, TG_HIDDEN_LOG_COLUMNS)
         self.assertNotIn("callback_cooldown", {tbl for tbl, _ in hidden})
+        self.assertEqual({col for tbl, col in hidden if tbl == "telegram_outbox"}, TG_HIDDEN_OUTBOX_COLUMNS)
+        self.assertEqual({col for tbl, col in hidden if tbl == "telegram_bot_tokens"}, TG_HIDDEN_TOKEN_COLUMNS)
         self.assertLessEqual({p for p, _, _ in self.hidden}, set(DESCRIPTIONS))
 
     def test_every_gateway_column_is_hidden_or_reviewed(self):
@@ -184,6 +215,33 @@ class PostgresMcpExtraDbsTests(SimpleTestCase):
             if SECRET_COLUMN_RE.search(col) and (tbl, col) not in hidden
         )
         self.assertEqual(exposed, [])
+
+    def test_bot_token_columns_are_always_hidden(self):
+        hidden = self._hidden_for("tg_gateway")
+        self.assertIn(("telegram_bot_tokens", "bot_token"), hidden)
+        self.assertIn(("telegram_outbox", "last_error"), hidden)
+        columns = _gateway_columns()
+        self.assertEqual(columns.get("telegram_bot_tokens"), {"bot_id", "bot_token", "updated_at"})
+        exposed = sorted(
+            f"{tbl}.{col}" for tbl, cols in columns.items() for col in cols
+            if "token" in col and (tbl, col) not in hidden
+        )
+        self.assertEqual(exposed, [])
+        self.assertNotIn("bot_token", columns.get("telegram_outbox", set()))
+
+    def test_private_schema_tables_are_parsed_and_left_out(self):
+        tables = {(schema, table) for schema, table, _ in _gateway_tables()}
+        self.assertIn((TG_PRIVATE_SCHEMA, "bot_tokens"), tables)
+        self.assertIn(("public", "telegram_bot_tokens"), tables)
+        self.assertIn(("public", "telegram_outbox"), tables)
+        self.assertEqual({schema for schema, _ in tables}, {"public", TG_PRIVATE_SCHEMA})
+        self.assertNotIn("bot_tokens", _gateway_columns())
+
+    def test_script_grants_on_schema_public_only(self):
+        code = re.sub(r"--[^\n]*", "", self.sql)
+        self.assertNotIn(TG_PRIVATE_SCHEMA, code)
+        schemas = set(re.findall(r"(?i)\bSCHEMA\s+(\w+)", code))
+        self.assertEqual(schemas, {"public"})
 
     def test_script_verifies_hidden_columns_before_commit(self):
         body = self.sql.rsplit("COMMIT;", 1)[0]
