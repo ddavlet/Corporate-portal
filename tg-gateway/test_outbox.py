@@ -614,8 +614,10 @@ def test_no_bot_token_in_outbox_or_gateway_logs(scratch_db):
     m = _client(_tg_ok(999))
 
     async def check(pool):
-        await main.dispatch(_send(key, action="send_interactive", buttons=[[{"label": "OK", "value": "v"}]]))
-        await main.dispatch(_send(key))  # duplicate is logged too
+        buttons = [[{"label": "OK", "value": "v"}]]
+        await main.dispatch(_send(key, action="send_interactive", buttons=buttons))
+        # The same message again (same action): the duplicate is logged too.
+        await main.dispatch(_send(key, action="send_interactive", buttons=buttons))
         row = await _row(pool, key)
         payload = json.loads(row["payload"])
         assert "bot_token" not in payload and payload["idempotency_key"] == key
