@@ -7,6 +7,9 @@ def check_messaging_gateway_url(app_configs, **kwargs):
     errors = []
     if getattr(settings, "DEBUG", False):
         return errors
+    # The test run blanks the gateway URL on purpose (config/settings.py), so the warning is noise there.
+    if getattr(settings, "RUNNING_TESTS", False):
+        return errors
     url = (getattr(settings, "MESSAGING_GATEWAY_SEND_URL", "") or "").strip()
     if not url:
         errors.append(Warning(

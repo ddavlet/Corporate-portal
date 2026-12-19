@@ -72,6 +72,8 @@
 
 Переменные окружения (фрагмент): [settings.py](../backend_v2/config/settings.py) — `BASE_DOMAIN`, `N8N_INTEGRATION_*`, webhook Telegram bridge. Токен file gateway — только в `TenantIntegrationConfig.requests_file_gateway_token`.
 
+Тесты и боевой tg-gateway: при `manage.py test` (`RUNNING_TESTS`) `settings.py` обнуляет `MESSAGING_GATEWAY_SEND_URL` и `MESSAGING_GATEWAY_ADMIN_URL` и ставит guard ([gateway_test_guard.py](../backend_v2/config/gateway_test_guard.py)): запрос через `requests` к хостам `tg_gateway`, `tg-gateway` и хостам исходных URL падает с `RealGatewayCallInTests` (подкласс `requests.ConnectionError`). Guard не закрывает `httpx` и `urllib`. System check `telegram_approvals.W001` под тестами не выдаётся. Код OTP генерируется через `secrets.randbelow` ([otp.py](../backend_v2/apps/accounts/otp.py)).
+
 Подробный контракт n8n: [n8n_integration.md](../backend_v2/n8n_integration.md).
 
 ---

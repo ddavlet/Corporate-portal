@@ -362,6 +362,18 @@ MESSAGING_GATEWAY_SEND_ACTION = os.getenv("MESSAGING_GATEWAY_SEND_ACTION", "send
 MESSAGING_GATEWAY_EDIT_ACTION = os.getenv("MESSAGING_GATEWAY_EDIT_ACTION", "edit_interactive").strip()
 MESSAGING_GATEWAY_DRAFT_ACTION = os.getenv("MESSAGING_GATEWAY_DRAFT_ACTION", "send").strip()
 
+# Test runs only: post-deploy tests and `make test` run in the prod container with the live
+# gateway URLs in env. Clear them and block any HTTP call to a gateway host (settings is imported
+# in every process, --parallel workers included). Tests that need a URL use override_settings + mock.
+if RUNNING_TESTS:
+    from config.gateway_test_guard import host_of, install as install_gateway_test_guard
+
+    install_gateway_test_guard(
+        extra_hosts=(host_of(MESSAGING_GATEWAY_SEND_URL), host_of(MESSAGING_GATEWAY_ADMIN_URL))
+    )
+    MESSAGING_GATEWAY_SEND_URL = ""
+    MESSAGING_GATEWAY_ADMIN_URL = ""
+
 # Reports payload cache (seconds). Keep short to reduce staleness while smoothing n8n latency spikes.
 REPORTS_CACHE_TTL_SECONDS = int(os.getenv("REPORTS_CACHE_TTL_SECONDS", "60"))
 
