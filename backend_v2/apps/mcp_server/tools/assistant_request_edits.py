@@ -1,6 +1,7 @@
 """MCP assistant tools, confirmed request edits: update_request, unlink_expense,
 undo_assistant_action (stage 1); set_request_status, set_approval_decision, delete_request
-(stage 2). Live tenant admins only (ensure_live_admin, module "requests");
+(stage 2); merge_requests (stage 3: no notify, the expense is linked by a separate
+link_expense_to_request call). Live tenant admins only (ensure_live_admin, module "requests");
 setting, removing or restoring a link to an expense also needs that expense's module.
 
 Every tool takes dry_run (default True):
@@ -24,7 +25,8 @@ failure effects_state='failed', the error goes to the journal and undo is refuse
 
 Order of every tool: resolve_caller -> action_log -> ensure_live_admin, so each call that
 reaches the tenant leaves exactly one AssistantActionLog row. Business rules live in
-apps/modules/requests/admin_request_edit.py and admin_request_state.py; Russian texts in
+apps/modules/requests/admin_request_edit.py, admin_request_state.py, admin_request_status.py
+and admin_request_merge.py; Russian texts in
 apps/mcp_server/request_edit_actions.py.
 """
 
@@ -63,6 +65,8 @@ from apps.mcp_server.request_edit_actions import (
     finish_notify_effects,
     journal_text,
     journaled_edit,
+    merge_source_comment_text,
+    merge_target_comment_text,
     status_comment_text,
     status_notify_done_comment_text,
     status_notify_failed_comment_text,
@@ -1122,3 +1126,171 @@ def delete_request(
             entry=entry, user=user, tenant=tenant, dry_run=dry_run, confirm_token=confirm_token,
         )
     return json_safe(answer)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: merge_requests
+# ---------------------------------------------------------------------------
+
+MERGE_SIDE_EFFECTS = (
+    "The target gets the sum of all requests as its amount and one description line per source; "
+    "its status, approvals and expense link stay.",
+    "Every source gets status DELETED (nothing is removed), its pending approvals are cancelled and "
+    "its expense link is removed; each request gets a comment from the system user.",
+    "Attachments stay on the sources; the target's comment lists them by id (nothing is copied).",
+    "Existing Telegram cards of all requests are refreshed; no new cards, no approval routing, "
+    "no payment or rejection hooks, no notifications.",
+    "Cash revenues listed in cash_revenues are not changed.",
+    "The expense is not linked here: after the merge call link_expense_to_request for the target.",
+)
+
+
+def _source_ids(source_ids) -> list[int]:
+    """source_ids as a list of ids (a list, "1,2" or a JSON list), in the order given."""
+    if isinstance(source_ids, str):
+        text = source_ids.strip()
+        if text.startswith("["):
+            try:
+                source_ids = json.loads(text)
+            except ValueError:
+                raise ValueError("source_ids must be a list of request ids") from None
+        else:
+            source_ids = [part for part in text.split(",") if part.strip()]
+    if isinstance(source_ids, int) and not isinstance(source_ids, bool):
+        source_ids = [source_ids]
+    if not isinstance(source_ids, (list, tuple)):
+        raise ValueError("source_ids must be a list of request ids")
+    result = []
+    for item in source_ids:
+        if isinstance(item, bool):
+            raise ValueError("source_ids must be a list of request ids")
+        try:
+            result.append(int(str(item).strip()))
+        except (TypeError, ValueError):
+            raise ValueError("source_ids must be a list of request ids") from None
+    return result
+
+
+def merge_requests(
+    tenant_id: int,
+    target_id: int,
+    source_ids,
+    reason: str,
+    dry_run: bool = True,
+    confirm_token: str = "",
+) -> dict[str, Any]:
+    """Merge source requests into the target on the owner's command (sources become DELETED)."""
+    user, tenant = resolve_caller(tenant_id)
+    tool = AssistantActionLog.ACTION_MERGE_REQUESTS
+    with action_log(
+        tenant=tenant,
+        user=user,
+        action=tool,
+        target_type=AssistantActionLog.TARGET_REQUEST,
+        target_id=target_id,
+    ) as entry:
+        entry.phase = _phase(dry_run)
+        ensure_live_admin(user, tenant, REQUESTS_MODULE)
+
+        from apps.modules.requests.admin_request_merge import (
+            amount_text,
+            apply_merge_plan,
+            check_merge_ids,
+            merge_context,
+            plan_merge_requests,
+            source_attachments,
+        )
+
+        clean_reason = _clean_reason(reason)
+        ids = _source_ids(source_ids)
+        entry.text = journal_text(sources=ids, details=clean_reason)
+        params = {"target_id": int(target_id), "source_ids": sorted(ids), "reason": clean_reason}
+
+        def plan_for(target, sources):
+            return _plan_or_error(lambda: plan_merge_requests(
+                tenant=tenant, target=target, sources=sources, reason=clean_reason
+            ))
+
+        # Before any load: a long list must not cost one query per id.
+        check_merge_ids(int(target_id), ids)
+        target = _load_request(tenant, target_id)
+        sources = [_load_request(tenant, i) for i in ids]
+        plan = plan_for(target, sources)
+        for source_plan in plan.sources:
+            if source_plan.unlink:
+                _ensure_expense_module(user, tenant, source_plan.link_before)
+        all_ids = [plan.target_id, *plan.source_ids]
+
+        if dry_run:
+            states = capture_states(tenant=tenant, requests=[target, *sources])
+            context = merge_context(tenant=tenant, plan=plan, target=target, sources=sources)
+            return _preview(
+                tenant=tenant, user=user, tool=tool, params=params, diff=plan.diff(),
+                current_hash=state_hash(states),
+                body={
+                    "target": _request_summary(target),
+                    "sources": [_request_summary(s) for s in sorted(sources, key=lambda s: s.pk)],
+                    "diff": plan.diff(),
+                    "side_effects": list(MERGE_SIDE_EFFECTS),
+                    "warnings": plan.warnings + context.pop("warnings"),
+                    "related": {str(p.request_id): p.related for p in plan.sources},
+                    **context,
+                },
+            )
+
+        _require_token(confirm_token)
+        actor_name = display_name(user)
+        _limits(tenant, True)
+        with journaled_edit(entry) as journal:
+            check_under_lock(lock_key=tenant_lock_key(tenant), check=lambda: _limits(tenant, True))
+            # One SELECT ... FOR UPDATE over all requests in ascending id order.
+            locked = _lock_requests(tenant, all_ids)
+            states = capture_states(tenant=tenant, requests=locked)
+            journal.token_hash = verify_confirm_token(
+                confirm_token, tenant_id=tenant.id, actor_id=user.id, tool=tool, params=params,
+                state_hash=state_hash(states),
+            )
+            by_id = {r.pk: r for r in locked}
+            locked_sources = [by_id[i] for i in plan.source_ids]
+            plan = plan_for(by_id[plan.target_id], locked_sources)
+            verify_confirm_diff(confirm_token, diff=plan.diff())
+            journal.snapshots = drafts_before(states)
+            for source_plan in plan.sources:
+                source = by_id[source_plan.request_id]
+                _system_comment(
+                    source.pk,
+                    merge_source_comment_text(
+                        actor_name=actor_name,
+                        target_id=plan.target_id,
+                        amount_label=f"{amount_text(source.amount)} {source.currency}",
+                        reason=clean_reason,
+                        unlinked_label=_unlinked_label(tenant, source_plan),
+                    ),
+                )
+            _system_comment(
+                plan.target_id,
+                merge_target_comment_text(
+                    actor_name=actor_name,
+                    source_ids=plan.source_ids,
+                    lines=plan.target_lines(),
+                    attachments=source_attachments(sources=locked_sources),
+                    reason=clean_reason,
+                ),
+            )
+            apply_merge_plan(tenant=tenant, plan=plan)
+            fill_after(journal.snapshots, capture_states(tenant=tenant, requests=_reload(tenant, all_ids)))
+            _refresh_cards_on_commit(tenant, all_ids)
+        return json_safe({
+            "ok": True,
+            "mode": "execute",
+            "action_id": entry.row_id,
+            "request_id": plan.target_id,
+            "source_ids": plan.source_ids,
+            "diff": plan.diff(),
+            "warnings": plan.warnings,
+            "effects_state": AssistantRequestSnapshot.EFFECTS_NONE,
+            "next_step": (
+                "To link the expense call link_expense_to_request for the target request "
+                "(preview first, then the owner's yes)."
+            ),
+        })
