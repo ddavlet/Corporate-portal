@@ -2231,7 +2231,9 @@ def merge_requests(
     Attachments stay on the sources and are listed by id in the target's
     comment. No notifications, no hooks; existing cards are refreshed.
     Refused: same_request, currency_mismatch, request_deleted,
-    request_linked_to_payroll_or_investment, guard texts. The preview shows
+    request_linked_to_payroll_or_investment, request_has_money_records (a
+    dividend payout, cash withdrawal or cash transfer holds a request),
+    guard texts. The preview shows
     expense_candidates for the merged amount, expenses that become "without
     a request", attachments and cash revenues that look related (not
     changed). The expense is linked afterwards with link_expense_to_request.

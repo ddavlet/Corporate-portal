@@ -52,7 +52,7 @@ from apps.modules.requests.admin_request_edit import (
     _resolved_ref,
     linked_expense_summary,
 )
-from apps.modules.requests.admin_request_state import _json_value, effective_expense_link
+from apps.modules.requests.admin_request_state import _json_value, capture_related, effective_expense_link
 from apps.modules.requests.admin_request_status import (
     StatusPlan,
     _ensure_tenant,
@@ -77,6 +77,23 @@ MATCH_COMMENT = "comment"
 
 # Written into the target's description, one line per source.
 MERGED_DESCRIPTION_LINE = "Объединена с №{request_id} (сумма {amount} {currency})"
+
+# Records of other modules that carry money on a request (RELATED_LINKS keys). A merge moves the
+# amount into the target and deletes the sources, so a request held by any of them is refused
+# (owner's decision 19.12): the payout / withdrawal / transfer would stay on a deleted request or
+# no longer match the target's new amount. Investments and payroll are refused separately.
+MONEY_LINK_KEYS: tuple[str, ...] = ("dividend_payout_link", "cash_withdrawal_receipt", "cash_transfer_target")
+
+
+def _ensure_no_money_records(request_obj: Request) -> None:
+    related = capture_related(request_id=request_obj.pk)
+    held = [f"{key} {related[key]}" for key in MONEY_LINK_KEYS if related.get(key)]
+    if held:
+        raise RequestEditRefused(
+            "request_has_money_records",
+            f"request #{request_obj.pk} is held by {', '.join(held)}; settle them in their module first",
+        )
+
 
 STATUSES_DIFFER_WARNING = (
     "The requests have different statuses ({statuses}); the merged request keeps the target's status {status}."
@@ -230,6 +247,7 @@ def plan_merge_requests(*, tenant, target: Request, sources: list[Request], reas
     for r in everything:
         # Moving money away from a payroll document or an investment request would break them.
         _ensure_not_payroll_or_investment(r, links[r.pk])
+        _ensure_no_money_records(r)
 
     sources = sorted(sources, key=lambda s: s.pk)
     total = _clean("amount", sum((Decimal(r.amount) for r in everything), Decimal("0")))

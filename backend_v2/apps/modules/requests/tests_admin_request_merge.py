@@ -13,6 +13,7 @@ from apps.modules.requests.admin_request_edit import LINK_BREAK_WARNING, PAID_RE
 from apps.modules.requests.admin_request_merge import (
     MATCH_AMOUNT,
     MATCH_DOCUMENT_NUMBER,
+    MONEY_LINK_KEYS,
     apply_merge_plan,
     expense_candidates,
     merge_context,
@@ -160,6 +161,51 @@ class PlanMergeTests(_MergeTestBase):
                 RequestEditRefused, "request_linked_to_payroll_or_investment"
             ):
                 self._plan(t, [s])
+
+    def _money_record(self, key, req):
+        cash_wallet = get_or_create_cash_wallet(tenant=self.tenant, currency="UZS")
+        if key == "dividend_payout_link":
+            from apps.modules.dividend_payouts.models import DividendPayoutLink
+
+            return DividendPayoutLink.objects.create(request=req, status=DividendPayoutLink.Status.CREATED)
+        if key == "cash_withdrawal_receipt":
+            from apps.modules.cash_withdrawals.models import CashWithdrawalReceipt
+
+            return CashWithdrawalReceipt.objects.create(
+                tenant=self.tenant, request=req, wallet=cash_wallet, amount=req.amount, currency="UZS"
+            )
+        from apps.modules.cash_desk.models import CashRegisterTransferTarget
+
+        return CashRegisterTransferTarget.objects.create(
+            tenant=self.tenant, request=req, to_wallet=cash_wallet, to_amount=req.amount
+        )
+
+    def test_money_records_refuse_source_and_target_and_name_the_record(self):
+        for key in MONEY_LINK_KEYS:
+            for role in ("source", "target"):
+                with self.subTest(key=key, role=role):
+                    target = self._paid("38.00")
+                    source = self._paid("100.00")
+                    held = source if role == "source" else target
+                    record = self._money_record(key, held)
+
+                    with self.assertRaises(RequestEditRefused) as ctx:
+                        self._plan(target, [source])
+
+                    self.assertEqual(ctx.exception.code, "request_has_money_records")
+                    self.assertIn(f"#{held.pk}", str(ctx.exception))
+                    self.assertIn(f"{key} [{record.pk}]", str(ctx.exception))
+                    self.assertEqual(self._fresh(source).status, Request.STATUS_PAYED)
+                    self.assertEqual(self._fresh(target).amount, Decimal("38.00"))
+
+    def test_messages_without_money_do_not_refuse(self):
+        from apps.modules.cash_desk.models import CashDeskMessage
+
+        target = self._paid("38.00")
+        source = self._paid("100.00")
+        CashDeskMessage.objects.create(tenant=self.tenant, request=source, kind=CashDeskMessage.Kind.EXPENSE)
+
+        self.assertEqual(self._plan(target, [source]).amount_after, Decimal("138.00"))
 
     def test_amount_overflow_is_refused(self):
         target = self._paid("9999999999.00")
