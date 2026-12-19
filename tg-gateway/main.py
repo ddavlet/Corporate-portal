@@ -42,6 +42,7 @@ from fastapi import FastAPI, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
 
 import db
+from delivery import CONNECT_ERRORS, TgResult, classify_exception, classify_tg_response
 from log_redaction import install_log_redaction
 from models import (
     CHAT_ACTIONS,
@@ -121,18 +122,58 @@ def _markup(tg_keyboard: list[list[dict]]) -> dict | None:
     return {"inline_keyboard": tg_keyboard} if tg_keyboard else None
 
 
-async def _tg_post(bot_token: str, method: str, body: dict) -> dict:
-    """Call Telegram API with 1 retry on transient network errors."""
-    last_exc: Exception | None = None
+# Pause before the single retry after a connection error (request never left the gateway).
+_CONNECT_RETRY_DELAY = 0.3
+
+
+async def _tg_request(bot_token: str, method: str, body: dict) -> tuple[int, dict]:
+    """POST to Telegram → (HTTP status, parsed body).
+
+    Retries once only when the connection was never established (ConnectError,
+    ConnectTimeout, PoolTimeout). ReadTimeout/WriteTimeout and other transport
+    errors are raised without a retry: the request may already have reached
+    Telegram, and repeating it could duplicate the message.
+    A non-JSON or non-object body (e.g. 502 HTML from a proxy) becomes an ok=False
+    dict; an ok=False body without error_code gets the HTTP status as error_code.
+    """
     async with httpx.AsyncClient(timeout=10) as client:
         for attempt in range(2):
             try:
                 resp = await client.post(_tg_url(bot_token, method), json=body)
-                return resp.json()
-            except httpx.TransportError as exc:
+            except CONNECT_ERRORS as exc:
                 logger.warning("TG %s attempt %d failed: %s", method, attempt + 1, exc)
-                last_exc = exc
-    raise last_exc  # type: ignore[misc]
+                if attempt == 1:
+                    raise
+                await asyncio.sleep(_CONNECT_RETRY_DELAY)
+                continue
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                logger.warning("TG %s non-JSON or non-object response: HTTP %s", method, resp.status_code)
+                data = {"ok": False, "error_code": resp.status_code, "description": resp.text[:300]}
+            elif not data.get("ok") and data.get("error_code") is None:
+                data["error_code"] = resp.status_code
+            return resp.status_code, data
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+async def _tg_post(bot_token: str, method: str, body: dict) -> dict:
+    """Call Telegram API → parsed body; transport errors are raised (see _tg_request)."""
+    _, data = await _tg_request(bot_token, method, body)
+    return data
+
+
+async def _tg_call(bot_token: str, method: str, body: dict) -> TgResult:
+    """Same HTTP call and retry rule as _tg_post, but classified; never raises."""
+    try:
+        status_code, data = await _tg_request(bot_token, method, body)
+    except Exception as exc:
+        result = classify_exception(exc, bot_token)
+        logger.warning("TG %s failed outcome=%s: %s", method, result.outcome, result.description)
+        return result
+    return classify_tg_response(status_code, data)
 
 
 async def _telegram_api(bot_token: str, method: str, body: dict) -> tuple[int, dict]:
@@ -298,13 +339,20 @@ async def dispatch(payload: DispatchRequest) -> JSONResponse:
                 message_id = result.get("message_id") if isinstance(result, dict) else payload.message_id
         else:
             error_text = tg_data.get("description", "Unknown Telegram error")
-            logger.error("Telegram %s failed: %s", action, error_text)
+            classified = classify_tg_response(0, tg_data)
+            logger.error(
+                "Telegram %s failed outcome=%s retry_after=%s: %s",
+                action, classified.outcome, classified.retry_after, error_text,
+            )
 
     except HTTPException:
         raise
     except Exception as exc:
         error_text = str(exc)
-        logger.error("dispatch error action=%s: %s", action, exc)
+        logger.error(
+            "dispatch error action=%s outcome=%s: %s",
+            action, classify_exception(exc, payload.bot_token).outcome, exc,
+        )
     finally:
         await db.log_event(
             direction="out",

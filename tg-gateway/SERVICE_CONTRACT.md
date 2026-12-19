@@ -1,6 +1,6 @@
 # Service Contract — Messaging Gateway
 
-Version: 2.5
+Version: 2.6
 Base URL:
 - Internal (backend -> gateway): `http://tg-gateway:8080`
 - Public (Telegram -> gateway webhook only): `https://<TG_GATEWAY_PUBLIC_HOST>`
@@ -100,7 +100,15 @@ For `edit`/`edit_interactive`, passing `buttons: []` clears buttons.
 |------|-------|
 | 400  | Missing `message_id` for edit/delete |
 | 422  | Unknown `action` or invalid field types |
-| 502  | Telegram API error or network failure after 1 retry |
+| 502  | Telegram API error or network failure (see "Retries to Telegram") |
+
+**Retries to Telegram:** the gateway repeats a Telegram call once (after 0.3 s) only on a connection
+error where the request never left the gateway (`ConnectError`, `ConnectTimeout`, `PoolTimeout`).
+Read and write timeouts and any other failures are **not** retried: the request may already have
+reached Telegram, and a repeat could deliver the message twice. A non-JSON or non-object Telegram
+response is treated as an error (`ok=false`, `error_code` = HTTP status). In the gateway log each
+failure is classified as `temporary`, `permanent` or `ambiguous` (`outcome`; for HTTP 429 also
+`retry_after`); the response to the backend is unchanged.
 
 **Edge case:** Telegram returns 400 "message is not modified" on edits with identical content. The
 gateway treats this as success (200) and returns the original `message_id`.
