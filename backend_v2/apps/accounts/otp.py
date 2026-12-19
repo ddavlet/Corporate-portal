@@ -5,7 +5,7 @@ Shared OTP send/verify helpers (portal API and MCP OAuth login).
 from __future__ import annotations
 
 import os
-import random
+import secrets
 from datetime import timedelta
 
 from django.conf import settings
@@ -33,6 +33,11 @@ class OtpError(Exception):
 
 def _otp_cache_key(tenant_id: int, username: str, ip: str) -> str:
     return f"otp:req:{tenant_id}:{username.lower()}:{ip or 'na'}"
+
+
+def _generate_code() -> str:
+    """OTP_DIGITS decimal digits from a CSPRNG, zero-padded."""
+    return str(secrets.randbelow(10**OTP_DIGITS)).zfill(OTP_DIGITS)
 
 
 def _hash_code(code: str) -> str:
@@ -111,7 +116,7 @@ def send_otp(*, user: User, tenant: Tenant | None = None, ip: str = "", purpose:
     if not bot_token or not user.telegram_chat_id:
         raise OtpError("OTP недоступен: нет Telegram chat_id или бота организации.")
 
-    code = "".join(str(random.randint(0, 9)) for _ in range(OTP_DIGITS))
+    code = _generate_code()
     expires_at = timezone.now() + timedelta(seconds=OTP_TTL_SECONDS)
     OtpChallenge.objects.create(
         user=user,
