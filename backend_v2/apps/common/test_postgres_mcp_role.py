@@ -86,8 +86,9 @@ TG_DB_PY = ROLE_SQL.parents[1] / "tg-gateway" / "db.py"
 BACKEND_WORKFLOW = ROLE_SQL.parents[1] / ".github" / "workflows" / "backend-tests.yml"
 
 TG_HIDDEN_LOG_COLUMNS = {"error_text"}
-# telegram_outbox.last_error is redacted by the gateway and still hidden; bot_token must never be open.
-TG_HIDDEN_OUTBOX_COLUMNS = {"last_error"}
+# telegram_outbox.last_error is redacted by the gateway and still hidden; bot_token must never be open,
+# bot_token_hash (sha256 of the caller's token) is hidden as derived from a secret.
+TG_HIDDEN_OUTBOX_COLUMNS = {"last_error", "bot_token_hash"}
 TG_HIDDEN_TOKEN_COLUMNS = {"bot_token"}
 # Schema of the preferred bot token store: no USAGE for the MCP role, never granted by the script.
 TG_PRIVATE_SCHEMA = "gateway_private"

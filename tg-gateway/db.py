@@ -154,7 +154,8 @@ async def is_cooldown_ok(recipient_id: str, cb_key: str) -> bool:
 #
 # telegram_outbox lives in public and is readable through Postgres MCP (default
 # privileges of the grant script), so it never holds a secret: payload excludes
-# bot_token, last_error is redacted and hidden by the grant script.
+# bot_token, last_error is redacted and hidden by the grant script, bot_token_hash (sha256 of
+# the caller's token) is hidden too.
 # Bot tokens are kept apart, in the first store that can be set up:
 #   private        — gateway_private.bot_tokens (schema without USAGE for anyone else);
 #   public_revoked — public.telegram_bot_tokens, REVOKE in the same transaction;
@@ -219,10 +220,17 @@ async def init_outbox(pool) -> bool:
                     last_error      TEXT,
                     last_error_code INT,
                     message_id      BIGINT,
+                    bot_token_hash  VARCHAR(64),
                     created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
                     updated_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
                     sent_at         TIMESTAMPTZ
                 )
+            """)
+            # sha256 of the caller's token: the worker sends a row only with a stored token
+            # that hashes the same (nullable, no default — a metadata-only change).
+            await conn.execute("""
+                ALTER TABLE telegram_outbox
+                    ADD COLUMN IF NOT EXISTS bot_token_hash VARCHAR(64)
             """)
             await conn.execute("""
                 CREATE INDEX IF NOT EXISTS telegram_outbox_due_idx
@@ -382,9 +390,11 @@ async def outbox_insert_or_get(
     recipient_id: str,
     payload: dict[str, Any],
     lease_seconds: float,
+    bot_token_hash: str | None = None,
 ):
     """Insert a new row in status "sending" with a lease → (row, True);
-    if the key exists → (existing row, False). (None, False) without a pool."""
+    if the key exists → (existing row, False). (None, False) without a pool.
+    bot_token_hash — sha256 of the caller's token; a row without it is never sent by the worker."""
     pool = get_pool()
     if pool is None:
         return None, False
@@ -392,14 +402,14 @@ async def outbox_insert_or_get(
         """
         INSERT INTO telegram_outbox
           (idempotency_key, tenant_id, bot_id, action, recipient_id, payload,
-           status, attempts, lease_until)
+           status, attempts, lease_until, bot_token_hash)
         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'sending', 0,
-                NOW() + $7::double precision * INTERVAL '1 second')
+                NOW() + $7::double precision * INTERVAL '1 second', $8)
         ON CONFLICT (idempotency_key) DO NOTHING
         RETURNING *
         """,
         idempotency_key, tenant_id, bot_id, action, recipient_id,
-        json.dumps(payload), float(lease_seconds),
+        json.dumps(payload), float(lease_seconds), bot_token_hash,
     )
     if row is not None:
         return row, True
@@ -487,4 +497,35 @@ async def outbox_try_lease(outbox_id: int, lease_seconds: float):
         RETURNING *
         """,
         outbox_id, float(lease_seconds),
+    )
+
+
+async def outbox_claim_due(limit: int, lease_seconds: float) -> list:
+    """Atomically lease up to limit rows for the outbox worker → list of rows ([] without a pool).
+
+    Takes the same rows as outbox_try_lease: pending with next_attempt_at reached, or sending
+    with an expired lease; the database clock decides. SKIP LOCKED: a row another worker or a
+    repeated /send is leasing right now is left to it. The status predicate repeats the
+    partial index condition, so the scan goes through telegram_outbox_due_idx."""
+    pool = get_pool()
+    if pool is None:
+        return []
+    return await pool.fetch(
+        """
+        UPDATE telegram_outbox
+           SET status = 'sending', updated_at = NOW(),
+               lease_until = NOW() + $2::double precision * INTERVAL '1 second'
+         WHERE id IN (
+                SELECT id
+                  FROM telegram_outbox
+                 WHERE status IN ('pending', 'sending')
+                   AND ((status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= NOW()))
+                     OR (status = 'sending' AND lease_until < NOW()))
+                 ORDER BY next_attempt_at NULLS FIRST, id
+                 LIMIT $1
+                   FOR UPDATE SKIP LOCKED
+               )
+        RETURNING *
+        """,
+        int(limit), float(lease_seconds),
     )
