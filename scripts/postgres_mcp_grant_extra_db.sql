@@ -55,7 +55,8 @@ ORDER BY o.owner, k.kind\gexec
 -- tg_gateway.gateway_logs: error_text holds str(exc) from httpx, which may contain the bot<token> URL.
 -- payload / tg_response (Telegram user data: names, phones) stay readable by the owner's decision
 -- of 2026-12-04 — see docs/POSTGRES_MCP.md.
--- tg_gateway.telegram_outbox: last_error is redacted by the gateway, hidden as a second line of defence.
+-- tg_gateway.telegram_outbox: last_error is redacted by the gateway, hidden as a second line of defence;
+-- bot_token_hash (sha256 of the caller's bot token) is hidden as derived from a secret.
 -- tg_gateway.telegram_bot_tokens: fallback token store (only when tg-gateway cannot create the
 -- gateway_private schema); the gateway already revokes it from the MCP role on creation.
 -- gateway_private.* is never granted here: this script works on schema public only.
@@ -64,6 +65,7 @@ CREATE TEMP TABLE mcp_extra_hidden_columns (profile text, tbl text, col text) ON
 INSERT INTO mcp_extra_hidden_columns (profile, tbl, col) VALUES
     ('tg_gateway', 'gateway_logs', 'error_text'),
     ('tg_gateway', 'telegram_outbox', 'last_error'),
+    ('tg_gateway', 'telegram_outbox', 'bot_token_hash'),
     ('tg_gateway', 'telegram_bot_tokens', 'bot_token');
 
 -- Table-level REVOKE also drops any column-level grants left from a previous run.

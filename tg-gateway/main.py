@@ -32,6 +32,9 @@ the "-" reply. Nothing is forwarded to the backend; one gateway_logs row
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import os
 import random
@@ -45,6 +48,7 @@ from fastapi import FastAPI, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
 
 import db
+import outbox_worker
 from delivery import CONNECT_ERRORS, TgResult, classify_exception, classify_tg_response
 from log_redaction import install_log_redaction, redact
 from models import (
@@ -99,7 +103,9 @@ async def lifespan(app: FastAPI):
     if pool:
         await db.init_tables(pool)
         await _init_outbox_safely(pool)
+    worker = _start_outbox_worker()
     yield
+    await outbox_worker.stop(worker)
     pool = db.get_pool()
     if pool:
         await pool.close()
@@ -299,7 +305,9 @@ _OUTBOX_MARK_SENT_PAUSE = 0.2
 _OUTBOX_RETRY_BASE_SECONDS = 5
 _OUTBOX_AMBIGUOUS_RETRY_SECONDS = 60
 _OUTBOX_ERROR_MAX_LEN = 1000
-_BOT_ID_RE = re.compile(r"\d{1,32}")
+# Telegram token: numeric bot id and a URL-safe secret. Anything else (spaces, slashes,
+# control characters) could break the request URL and must not reach the outbox.
+_BOT_TOKEN_RE = re.compile(r"\d{1,32}:[A-Za-z0-9_-]{1,128}")
 
 
 def _float_env(name: str, default: float) -> float:
@@ -346,6 +354,12 @@ def _outbox_error_text(result: TgResult, bot_token: str) -> str | None:
     if token:
         text = text.replace(token, "***")
     return redact(text)[:_OUTBOX_ERROR_MAX_LEN]
+
+
+def _bot_token_hash(bot_token: str) -> str:
+    """sha256 of the token kept in telegram_outbox: the worker may send a row only with a
+    stored token of the same hash, i.e. the one the caller of /send knew."""
+    return hashlib.sha256(bot_token.encode()).hexdigest()
 
 
 def _outbox_retry_delay(result: TgResult) -> float:
@@ -532,13 +546,13 @@ async def _dispatch_via_outbox(payload: DispatchRequest) -> JSONResponse | None:
     Returns None only when the request cannot use the outbox at all (malformed token,
     non-numeric recipient, no pool or token store) — the caller then sends the legacy way.
     A DB error answers 503 without calling Telegram: the key may already be sent.
-    Rows left pending are not resent until the outbox worker exists (PR D).
+    Rows left pending are resent by the outbox worker (_outbox_worker_attempt).
     """
     token = payload.bot_token or ""
     bot_id = _bot_id_from_token(token)
-    if ":" not in token or not _BOT_ID_RE.fullmatch(bot_id):
+    if not _BOT_TOKEN_RE.fullmatch(token):
         # Never store anything that may be the secret part of a malformed token.
-        logger.warning("outbox skipped: bot token has no numeric bot id")
+        logger.warning("outbox skipped: bot token is malformed")
         return None
     try:
         body = _send_message_body(payload)
@@ -556,6 +570,7 @@ async def _dispatch_via_outbox(payload: DispatchRequest) -> JSONResponse | None:
             recipient_id=payload.recipient_id,
             payload=payload.model_dump(exclude={"bot_token"}),
             lease_seconds=OUTBOX_LEASE_SECONDS,
+            bot_token_hash=_bot_token_hash(token),
         )
     except Exception as exc:
         logger.error("outbox storage failed, 503 without Telegram call: %s", type(exc).__name__)
@@ -619,6 +634,214 @@ async def _dispatch_via_outbox(payload: DispatchRequest) -> JSONResponse | None:
         return _outbox_failed_permanent(error, result.error_code)
     await _log_outbox_response(payload, status_code=202, error_text=error, tg_response=result.data or None)
     return _outbox_queued(outbox_id, updated["status"] if updated is not None else "pending")
+
+
+# ── Outbox worker: attempts for rows claimed by outbox_worker.run_tick ────────
+
+# A claimed row's Telegram call starts at least this long before the deadline would carry it
+# past the lease: claim + token lookup + call + row update all fit into OUTBOX_LEASE_SECONDS.
+OUTBOX_LEASE_MARGIN_SECONDS = 2
+# No token stored for the bot yet: look again in a minute.
+_OUTBOX_NO_TOKEN_RETRY_SECONDS = 60
+_OUTBOX_WORKER_ENDPOINT = "outbox_worker"
+
+# The invariant the worker relies on: while the first attempt of /send may still reach
+# Telegram, its row keeps a live lease and the worker cannot claim it.
+assert OUTBOX_ATTEMPT_DEADLINE_SECONDS + OUTBOX_LEASE_MARGIN_SECONDS < OUTBOX_LEASE_SECONDS
+
+
+def _outbox_worker_start_window() -> float:
+    """Seconds after the claim during which a worker attempt may still call Telegram."""
+    return OUTBOX_LEASE_SECONDS - OUTBOX_ATTEMPT_DEADLINE_SECONDS - OUTBOX_LEASE_MARGIN_SECONDS
+
+
+def _outbox_worker_stall_after() -> float:
+    # One group of claimed rows may wait for Telegram up to the attempt deadline.
+    return 3 * outbox_worker.POLL_SECONDS + OUTBOX_ATTEMPT_DEADLINE_SECONDS
+
+
+async def _outbox_worker_claim(limit: int) -> list:
+    return await db.outbox_claim_due(limit, OUTBOX_LEASE_SECONDS)
+
+
+def _outbox_row_payload(row) -> Any:
+    """Stored payload as a dict without bot_token (never stored, dropped just in case);
+    None when it cannot be read."""
+    payload = row["payload"]
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return None
+    if isinstance(payload, dict):
+        payload = {k: v for k, v in payload.items() if k != "bot_token"}
+    return payload
+
+
+async def _log_outbox_worker(
+    row,
+    payload: Any,
+    *,
+    status_code: int,
+    message_id: int | None = None,
+    error_text: str | None = None,
+    tg_response: dict | None = None,
+) -> None:
+    """gateway_logs row of one worker attempt: 200 sent, 502 Telegram refused, 0 no answer
+    or no call (no token, bad payload)."""
+    await db.log_event(
+        direction="out",
+        endpoint=_OUTBOX_WORKER_ENDPOINT,
+        action=row["action"],
+        tenant_id=row["tenant_id"],
+        recipient_id=row["recipient_id"],
+        message_id=message_id,
+        ok=status_code == 200,
+        status_code=status_code,
+        error_text=error_text,
+        payload=payload if isinstance(payload, dict) else None,
+        tg_response=tg_response,
+    )
+
+
+async def _outbox_worker_fail(row, code: int | None, error: str | None, outcome: str, retry_in: float) -> None:
+    """Failed attempt that may be repeated: back to pending after retry_in, or failed_permanent
+    when it was the last attempt allowed. Only the lease holder moves the row. Never raises."""
+    outbox_id = row["id"]
+    attempts_done = row["attempts"] + 1
+    try:
+        if outbox_worker.gives_up(attempts_done):
+            last_error = f"{outcome}: {error}" if error else outcome
+            updated = await db.outbox_mark_failed_permanent(
+                outbox_id, code, last_error, lease_until=row["lease_until"],
+            )
+            if updated is not None:
+                logger.error(
+                    "OUTBOX_GAVE_UP outbox_id=%s idempotency_key=%s attempts=%s last_error_code=%s",
+                    outbox_id, row["idempotency_key"], attempts_done, code,
+                )
+        else:
+            next_at = datetime.now(timezone.utc) + timedelta(seconds=retry_in)
+            updated = await db.outbox_mark_retry(
+                outbox_id, next_at, code, error, outcome, lease_until=row["lease_until"],
+            )
+        if updated is None:
+            logger.warning("outbox worker id=%s: lease lost, row left to its current owner", outbox_id)
+    except Exception as exc:
+        logger.error("outbox worker id=%s outcome=%s: row update failed: %s", outbox_id, outcome, type(exc).__name__)
+
+
+async def _outbox_worker_attempt(row, start_by: float) -> None:
+    """One worker attempt for a row it has just claimed (status sending, its lease).
+
+    The token comes from the token store by bot_id and is used only if its hash matches the
+    row's bot_token_hash; Telegram is called the same way as by the first attempt of /send
+    (_outbox_tg_call, same classification). Never raises."""
+    outbox_id = row["id"]
+    stored = _outbox_row_payload(row)
+    try:
+        token = await db.get_bot_token(row["bot_id"])
+    except Exception as exc:
+        # The row keeps its lease and is claimed again after it.
+        logger.error("outbox worker id=%s: token lookup failed: %s", outbox_id, type(exc).__name__)
+        return
+    if not token:
+        await _outbox_worker_fail(row, None, None, "no_token", _OUTBOX_NO_TOKEN_RETRY_SECONDS)
+        await _log_outbox_worker(row, stored, status_code=0, error_text="no_token")
+        return
+    row_hash = row["bot_token_hash"] or ""
+    if not hmac.compare_digest(row_hash, _bot_token_hash(token)):
+        # The caller of /send did not know the stored token: either a garbage secret with a real
+        # bot id, or a rotated token the store has not taken yet (it does after Telegram accepts
+        # it). Telegram is not called; the row waits for the store within the attempt limit.
+        delay = outbox_worker.backoff_seconds(row["attempts"] + 1)
+        await _outbox_worker_fail(row, None, None, "token_mismatch", delay)
+        await _log_outbox_worker(row, stored, status_code=0, error_text="token_mismatch")
+        return
+    try:
+        if not isinstance(stored, dict):
+            raise TypeError("payload is not an object")
+        payload = DispatchRequest(**stored, bot_token=token)
+        if payload.action not in SEND_ACTIONS:
+            raise ValueError("not a send action")
+        body = _send_message_body(payload)
+    except (TypeError, ValueError) as exc:
+        logger.error("outbox worker id=%s: bad payload (%s), failed_permanent", outbox_id, type(exc).__name__)
+        try:
+            await db.outbox_mark_failed_permanent(outbox_id, None, "bad_payload", lease_until=row["lease_until"])
+        except Exception as db_exc:
+            logger.error("outbox worker id=%s: row update failed: %s", outbox_id, type(db_exc).__name__)
+        await _log_outbox_worker(row, stored, status_code=0, error_text="bad_payload")
+        return
+    if asyncio.get_running_loop().time() > start_by:
+        # A call started now could outlive the lease; the row is claimed again after it.
+        logger.warning("outbox worker id=%s: too late to call Telegram within the lease, skipped", outbox_id)
+        return
+
+    result = await _outbox_tg_call(token, body)
+    error = _outbox_error_text(result, token)
+    if result.ok:
+        await _outbox_mark_sent(payload, outbox_id, result.message_id)
+    elif result.outcome == "permanent":
+        try:
+            updated = await db.outbox_mark_failed_permanent(
+                outbox_id, result.error_code, error, lease_until=row["lease_until"],
+            )
+            if updated is None:
+                logger.warning("outbox worker id=%s: lease lost, row left to its current owner", outbox_id)
+        except Exception as exc:
+            logger.error("outbox worker id=%s: row update failed: %s", outbox_id, type(exc).__name__)
+    else:
+        delay = outbox_worker.backoff_seconds(
+            row["attempts"] + 1, result.retry_after, ambiguous=result.outcome == "ambiguous",
+        )
+        await _outbox_worker_fail(row, result.error_code, error, result.outcome, delay)
+    if not result.ok:
+        logger.error(
+            "Telegram %s via outbox worker id=%s failed outcome=%s retry_after=%s: %s",
+            row["action"], outbox_id, result.outcome, result.retry_after, error,
+        )
+
+    if result.ok:
+        status_code = 200
+    elif result.error_code is not None:
+        status_code = 502
+    else:
+        status_code = 0
+    await _log_outbox_worker(
+        row, stored, status_code=status_code, message_id=result.message_id,
+        error_text=error, tg_response=result.data or None,
+    )
+    _schedule(_forward_event_log({
+        "direction":    "outgoing",
+        "event_type":   payload.action,
+        "recipient_id": payload.recipient_id,
+        "tenant_id":    payload.tenant_id,
+        "payload":      payload.model_dump(exclude={"bot_token"}),
+        "tg_response":  result.data or None,
+    }))
+
+
+async def _outbox_worker_tick() -> int:
+    """One tick of the worker (the loop calls the same thing every poll)."""
+    return await outbox_worker.run_tick(
+        _outbox_worker_claim, _outbox_worker_attempt,
+        batch=outbox_worker.BATCH, start_window=_outbox_worker_start_window(),
+    )
+
+
+def _start_outbox_worker() -> asyncio.Task | None:
+    if not outbox_worker.WORKER_ENABLED:
+        logger.info("Outbox worker disabled by TG_GATEWAY_OUTBOX_WORKER_ENABLED")
+        outbox_worker.state.disable()
+        return None
+    if not db.outbox_enabled():
+        logger.info("Outbox worker not started: outbox disabled")
+        outbox_worker.state.disable()
+        return None
+    return outbox_worker.start(
+        _outbox_worker_claim, _outbox_worker_attempt, start_window=_outbox_worker_start_window(),
+    )
 
 
 # ── POST /v1/messaging/send ───────────────────────────────────────────────────
@@ -1395,5 +1618,6 @@ async def health() -> dict:
         "db": db.get_pool() is not None,
         "outbox": "enabled" if db.outbox_enabled() else "disabled",
         "token_store": db.get_token_store(),
-        "outbox_worker": "not_started",
+        "outbox_worker": outbox_worker.state.health(_outbox_worker_stall_after()),
+        "outbox_worker_last_tick": outbox_worker.state.last_tick_iso(),
     }

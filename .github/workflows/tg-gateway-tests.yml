@@ -58,4 +58,4 @@ jobs:
 
       # test_endpoints.py is a manual integration script against a live gateway — not run here.
       - name: Run tests
-        run: python -m pytest test_log_redaction.py test_gateway.py test_delivery.py test_outbox.py -v
+        run: python -m pytest test_log_redaction.py test_gateway.py test_delivery.py test_outbox.py test_outbox_worker.py -v

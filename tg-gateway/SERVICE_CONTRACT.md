@@ -1,6 +1,6 @@
 # Service Contract — Messaging Gateway
 
-Version: 2.7
+Version: 2.8
 Base URL:
 - Internal (backend -> gateway): `http://tg-gateway:8080`
 - Public (Telegram -> gateway webhook only): `https://<TG_GATEWAY_PUBLIC_HOST>`
@@ -120,7 +120,7 @@ Optional field `idempotency_key` (`^[A-Za-z0-9:._-]{1,200}$`, otherwise 422) for
 uniqueness **including the tenant and the source** (e.g. `t<tenant>:req-approval:<id>:to:<user>:g<n>`):
 it is global in the gateway, not scoped per tenant or bot. Edit/delete/typing and requests without a
 key take the legacy path; so does any key while the outbox is off (`TG_GATEWAY_OUTBOX_ENABLED=0`, no
-DB, token store `none`), a token without a numeric bot id, or a non-numeric `recipient_id`.
+DB, token store `none`), a malformed token (see below), or a non-numeric `recipient_id`.
 
 One `telegram_outbox` row per key (`pending` / `sending` / `sent` / `failed_permanent`); at most one
 Telegram call at a time per key. Responses:
@@ -140,17 +140,48 @@ Rules of the attempt:
 - If "sent" still cannot be recorded, the row stays `sending` and the log has
   `OUTBOX_SENT_NOT_RECORDED idempotency_key=… outbox_id=… message_id=…`. Therefore a `sending` row
   with an expired lease is **ambiguous**: the message may already be delivered. The outbox worker
-  (PR D) must not resend such rows blindly.
+  takes such a row again after the lease expires (at-least-once), so the recipient may get a duplicate.
 - `ambiguous` (read timeout, deadline) → `pending` with `next_attempt_at` +60 s; `temporary` →
   `pending` with +5 s ± jitter, at least `retry_after`.
-- Until the outbox worker exists (PR D), nobody resends `pending` rows; only a repeat of the same key
-  does, once `next_attempt_at` has passed. The backend starts sending keys after PR D (PR E1).
+- The outbox worker resends `pending` rows once `next_attempt_at` has passed (and `sending` rows with an
+  expired lease), polling every `TG_GATEWAY_OUTBOX_POLL_SECONDS` (default 5), `TG_GATEWAY_OUTBOX_BATCH`
+  rows per tick (default 20, claimed atomically in groups of 5 with `FOR UPDATE SKIP LOCKED`). Backoff
+  after a failed attempt n is the same as above (5 s ± jitter, 60 s for ambiguous, at least `retry_after`);
+  a permanent Telegram error ends the row at once, and after `TG_GATEWAY_OUTBOX_MAX_ATTEMPTS` (default 10)
+  attempts the row becomes `failed_permanent` (log `OUTBOX_GAVE_UP`). A repeat of the same key still
+  works as before. `TG_GATEWAY_OUTBOX_WORKER_ENABLED=0` and a restart switch off the worker only.
 - The bot token is kept in a separate store (`gateway_private.bot_tokens`, fallback
   `public.telegram_bot_tokens` closed to the MCP role) for the worker: stored when the bot id is seen
   first, replaced only after Telegram accepted a call with the new token. Neither `telegram_outbox`
   nor `gateway_logs` holds the token.
 - Rollback: `TG_GATEWAY_OUTBOX_ENABLED=0` and restart; keys are ignored, answers are 200/502 as before.
   Deploy order: gateway before backend.
+- The outbox takes only a well-formed token (`<digits>:<A-Za-z0-9_->`); any other token goes the legacy
+  path. The row keeps `bot_token_hash` (sha256 of the caller's token, hidden from the MCP role).
+
+#### Outbox worker (v2.8)
+
+- The worker resends rows left `pending` (or `sending` with an expired lease) with the **stored** token
+  of the bot, and only if its sha256 equals the row's `bot_token_hash`. Otherwise Telegram is not
+  called: the row goes back to `pending` with `last_error = token_mismatch` and the usual backoff, and
+  becomes `failed_permanent` at the attempt limit. So a `/send` with a real bot id and a wrong secret
+  never gets the stored token used for it; rows created before v2.8 (no hash) are never resent.
+- Token rotation: the store takes a new token only after Telegram accepted a call with it. A row whose
+  first attempt with the new token was not confirmed waits (`token_mismatch`) until any later send
+  with the new token succeeds, then goes out with it. A row created with the old token after the old
+  one was revoked is not sent with the new one; it ends `failed_permanent`. Runbook: after rotating a
+  bot token, send one message with the new token (or let the backend do it) and check that no rows
+  stay in `token_mismatch`.
+- `/health` `outbox_worker`: `alive` while the last **successful** claim of due rows is younger than
+  3 × `TG_GATEWAY_OUTBOX_POLL_SECONDS` + 25 s (one group may wait for Telegram up to the attempt
+  deadline); `stalled` when ticks keep failing (e.g. no database) or the loop hangs; `disabled`;
+  `not_started`. `outbox_worker_last_tick` is the time of that claim.
+- Throughput: up to 20 rows per tick in groups of 5; after a full tick the next one starts in 1 s instead
+  of the poll interval, so a backlog drains at about 20 messages per second at most.
+- Shutdown is soft: the worker takes no more rows and gives the group in flight up to 5 s to finish its
+  Telegram calls and record them, then it is cancelled. Residual risk: a call cut there leaves its row
+  `sending`; once the lease expires it is sent again, and the recipient may get the message twice —
+  the same at-least-once case as an ambiguous attempt.
 
 ---
 
@@ -400,7 +431,7 @@ Liveness check.
 
 **Response (200):**
 ```json
-{ "ok": true, "db": true, "outbox": "enabled", "token_store": "private", "outbox_worker": "not_started" }
+{ "ok": true, "db": true, "outbox": "enabled", "token_store": "private", "outbox_worker": "alive", "outbox_worker_last_tick": "2026-12-20T10:00:00+05:00" }
 ```
 
 `db` is `false` if `DATABASE_URL` is unset or the pool is down. The gateway remains functional
@@ -410,7 +441,8 @@ without a database (all DB ops are no-ops).
   ready and a token store exists; otherwise `disabled` (requests with `idempotency_key` go the legacy way).
 - `token_store`: `private` (`gateway_private.bot_tokens`), `public_revoked`
   (`public.telegram_bot_tokens`, revoked from PUBLIC and the MCP role) or `none`.
-- `outbox_worker`: `not_started` until the resend worker exists (v2.8).
+- `outbox_worker`: `alive` / `stalled` / `disabled` / `not_started`, with `outbox_worker_last_tick`
+  (ISO time of the last successful claim); see "Outbox worker (v2.8)".
 
 ---
 
