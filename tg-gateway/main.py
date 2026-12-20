@@ -34,7 +34,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
+import re
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -43,7 +46,7 @@ from fastapi.responses import JSONResponse
 
 import db
 from delivery import CONNECT_ERRORS, TgResult, classify_exception, classify_tg_response
-from log_redaction import install_log_redaction
+from log_redaction import install_log_redaction, redact
 from models import (
     CHAT_ACTIONS,
     DELETE_ACTIONS,
@@ -95,10 +98,27 @@ async def lifespan(app: FastAPI):
     pool = await db.create_pool()
     if pool:
         await db.init_tables(pool)
+        await _init_outbox_safely(pool)
     yield
     pool = db.get_pool()
     if pool:
         await pool.close()
+
+
+async def _init_outbox_safely(pool) -> None:
+    """Outbox DDL and token store. A failure only disables the outbox; startup goes on."""
+    if not db.OUTBOX_ENABLED:
+        logger.info("Outbox disabled by TG_GATEWAY_OUTBOX_ENABLED")
+        return
+    try:
+        await db.init_outbox(pool)
+    except Exception as exc:
+        logger.error("Outbox init failed — outbox disabled: %s: %s", type(exc).__name__, exc)
+        return
+    try:
+        await db.init_token_store(pool)
+    except Exception as exc:
+        logger.error("Token store init failed — outbox disabled: %s: %s", type(exc).__name__, exc)
 
 
 app = FastAPI(title="Messaging Gateway", version="2.0", lifespan=lifespan)
@@ -265,6 +285,342 @@ async def _forward_event_log(data: dict) -> None:
         logger.warning("event_log forward failed: %s", exc)
 
 
+# ── Outbox path of /v1/messaging/send (requests with idempotency_key) ─────────
+
+# A sending row is owned by its attempt for this long; afterwards it may be taken again.
+OUTBOX_LEASE_SECONDS = 30
+# Hard deadline of one Telegram call (connect retry included) — well inside the lease, so a
+# row is never taken by another attempt while this one may still reach Telegram.
+OUTBOX_ATTEMPT_DEADLINE_SECONDS = OUTBOX_LEASE_SECONDS - 5
+# Recording "sent" is retried: a lost update would leave the row to be sent again.
+_OUTBOX_MARK_SENT_TRIES = 3
+_OUTBOX_MARK_SENT_PAUSE = 0.2
+# Pause before the next attempt after a temporary failure (jittered) and an ambiguous one.
+_OUTBOX_RETRY_BASE_SECONDS = 5
+_OUTBOX_AMBIGUOUS_RETRY_SECONDS = 60
+_OUTBOX_ERROR_MAX_LEN = 1000
+_BOT_ID_RE = re.compile(r"\d{1,32}")
+
+
+def _float_env(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("%s=%r is not a number, using %s", name, raw, default)
+        return default
+    return value if value > 0 else default
+
+
+# How long /send waits for the first attempt before answering 202 queued.
+SYNC_BUDGET_SECONDS = _float_env("TG_GATEWAY_SYNC_BUDGET_SECONDS", 8.0)
+
+
+def _send_message_body(payload: DispatchRequest) -> dict:
+    """sendMessage body for send actions (same fields as the legacy path)."""
+    body: dict = {
+        "chat_id":    payload.tg_recipient(),
+        "text":       payload.text,
+        "parse_mode": payload.tg_parse_mode(),
+    }
+    if payload.action == "send_interactive":
+        markup = _markup(payload.tg_keyboard())
+        if markup:
+            body["reply_markup"] = markup
+    if payload.reply_to_message_id:
+        body["reply_parameters"] = {
+            "message_id": payload.reply_to_message_id,
+            "allow_sending_without_reply": True,
+        }
+    return body
+
+
+def _outbox_error_text(result: TgResult, bot_token: str) -> str | None:
+    """Error text safe for telegram_outbox and gateway_logs: no token, bounded length."""
+    if not result.description:
+        return None
+    text = result.description
+    token = (bot_token or "").strip()
+    if token:
+        text = text.replace(token, "***")
+    return redact(text)[:_OUTBOX_ERROR_MAX_LEN]
+
+
+def _outbox_retry_delay(result: TgResult) -> float:
+    if result.outcome == "ambiguous":
+        # The message may have reached Telegram; the worker decides later.
+        return float(_OUTBOX_AMBIGUOUS_RETRY_SECONDS)
+    jittered = _OUTBOX_RETRY_BASE_SECONDS * random.uniform(0.5, 1.5)
+    return max(jittered, float(result.retry_after or 0))
+
+
+async def _outbox_tg_call(bot_token: str, body: dict) -> TgResult:
+    """sendMessage bounded by OUTBOX_ATTEMPT_DEADLINE_SECONDS; past it the outcome is ambiguous."""
+    try:
+        return await asyncio.wait_for(
+            _tg_call(bot_token, "sendMessage", body), OUTBOX_ATTEMPT_DEADLINE_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        description = f"no answer from Telegram within {OUTBOX_ATTEMPT_DEADLINE_SECONDS}s"
+        logger.warning("TG sendMessage via outbox: %s", description)
+        return TgResult(
+            ok=False, outcome="ambiguous",
+            data={"ok": False, "description": description}, description=description,
+        )
+
+
+async def _outbox_mark_sent(payload: DispatchRequest, outbox_id: int, message_id: int | None):
+    """Record the delivery, retrying short DB failures; never raises."""
+    for attempt in range(1, _OUTBOX_MARK_SENT_TRIES + 1):
+        try:
+            return await db.outbox_mark_sent(outbox_id, message_id)
+        except Exception as exc:
+            logger.warning(
+                "outbox id=%s: mark sent try %d failed: %s", outbox_id, attempt, type(exc).__name__,
+            )
+            if attempt < _OUTBOX_MARK_SENT_TRIES:
+                await asyncio.sleep(_OUTBOX_MARK_SENT_PAUSE)
+    # The row stays "sending" although Telegram has the message: a later attempt would
+    # duplicate it. The marker keeps the facts for manual reconciliation.
+    logger.error(
+        "OUTBOX_SENT_NOT_RECORDED idempotency_key=%s outbox_id=%s message_id=%s",
+        payload.idempotency_key, outbox_id, message_id,
+    )
+    return None
+
+
+async def _outbox_attempt(
+    payload: DispatchRequest, outbox_id: int, body: dict, lease_until: datetime,
+) -> tuple[TgResult, Any]:
+    """One Telegram call for a row leased until lease_until, then the row is updated.
+    Never raises."""
+    result = await _outbox_tg_call(payload.bot_token, body)
+    error = _outbox_error_text(result, payload.bot_token)
+    row = None
+    if result.ok:
+        row = await _outbox_mark_sent(payload, outbox_id, result.message_id)
+        try:
+            # Telegram has just accepted this token, so it may replace the stored one.
+            await db.upsert_bot_token(_bot_id_from_token(payload.bot_token), payload.bot_token)
+        except Exception as exc:
+            logger.warning("outbox id=%s: bot token update failed: %s", outbox_id, type(exc).__name__)
+    else:
+        try:
+            if result.outcome == "permanent":
+                row = await db.outbox_mark_failed_permanent(
+                    outbox_id, result.error_code, error, lease_until=lease_until,
+                )
+            else:
+                next_at = datetime.now(timezone.utc) + timedelta(seconds=_outbox_retry_delay(result))
+                row = await db.outbox_mark_retry(
+                    outbox_id, next_at, result.error_code, error, result.outcome, lease_until=lease_until,
+                )
+            if row is None:
+                logger.warning("outbox id=%s: lease lost, row left to its current owner", outbox_id)
+        except Exception as exc:
+            logger.error(
+                "outbox id=%s outcome=%s: row update failed: %s",
+                outbox_id, result.outcome, type(exc).__name__,
+            )
+    if not result.ok:
+        logger.error(
+            "Telegram %s via outbox id=%s failed outcome=%s retry_after=%s: %s",
+            payload.action, outbox_id, result.outcome, result.retry_after, error,
+        )
+    _schedule(_forward_event_log({
+        "direction":    "outgoing",
+        "event_type":   payload.action,
+        "recipient_id": payload.recipient_id,
+        "tenant_id":    payload.tenant_id,
+        "payload":      payload.model_dump(exclude={"bot_token"}),
+        "tg_response":  result.data or None,
+    }))
+    return result, row
+
+
+async def _log_outbox_response(
+    payload: DispatchRequest,
+    *,
+    status_code: int,
+    message_id: int | None = None,
+    error_text: str | None = None,
+    tg_response: dict | None = None,
+) -> None:
+    await db.log_event(
+        direction="out",
+        endpoint="/v1/messaging/send",
+        action=payload.action,
+        tenant_id=payload.tenant_id,
+        recipient_id=payload.recipient_id,
+        message_id=message_id,
+        ok=status_code == 200,
+        status_code=status_code,
+        error_text=error_text,
+        payload=payload.model_dump(exclude={"bot_token"}),  # never log credentials
+        tg_response=tg_response,
+    )
+
+
+def _outbox_ok(payload: DispatchRequest, outbox_id: int, message_id: int | None, duplicate: bool) -> JSONResponse:
+    content: dict[str, Any] = {
+        "ok":           True,
+        "tenant":       payload.tenant_id,
+        "recipient_id": payload.recipient_id,
+        "message_id":   message_id,
+        "outbox_id":    outbox_id,
+    }
+    if duplicate:
+        content["duplicate"] = True
+    return JSONResponse(content)
+
+
+def _outbox_failed_permanent(error_text: str | None, error_code: int | None) -> JSONResponse:
+    return JSONResponse(
+        status_code=502,
+        content={
+            "detail":     f"Telegram error: {error_text or 'Unknown Telegram error'}",
+            "status":     "failed_permanent",
+            "error_code": error_code,
+        },
+    )
+
+
+def _outbox_queued(outbox_id: int, status: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=202,
+        content={"ok": True, "queued": True, "outbox_id": outbox_id, "status": status},
+    )
+
+
+def _outbox_unavailable() -> JSONResponse:
+    # The key may already be sent: answering without a Telegram call is the only way not to
+    # duplicate it. The caller repeats the request with the same key.
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Outbox storage unavailable, retry with the same idempotency_key",
+                 "status": "outbox_unavailable"},
+    )
+
+
+def _outbox_key_conflict() -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": "idempotency_key is already used for another message",
+                 "status": "key_conflict"},
+    )
+
+
+# A stored row must belong to the same message as the request that repeats its key.
+_OUTBOX_KEY_OWNER_FIELDS = ("tenant_id", "bot_id", "action", "recipient_id")
+
+
+def _outbox_key_owner_mismatch(row, payload: DispatchRequest, bot_id: str) -> list[str]:
+    expected = {
+        "tenant_id": payload.tenant_id,
+        "bot_id": bot_id,
+        "action": payload.action,
+        "recipient_id": payload.recipient_id,
+    }
+    return [name for name in _OUTBOX_KEY_OWNER_FIELDS if row[name] != expected[name]]
+
+
+async def _dispatch_via_outbox(payload: DispatchRequest) -> JSONResponse | None:
+    """Idempotent send: one telegram_outbox row per key, at most one Telegram call at a time.
+
+    Returns None only when the request cannot use the outbox at all (malformed token,
+    non-numeric recipient, no pool or token store) — the caller then sends the legacy way.
+    A DB error answers 503 without calling Telegram: the key may already be sent.
+    Rows left pending are not resent until the outbox worker exists (PR D).
+    """
+    token = payload.bot_token or ""
+    bot_id = _bot_id_from_token(token)
+    if ":" not in token or not _BOT_ID_RE.fullmatch(bot_id):
+        # Never store anything that may be the secret part of a malformed token.
+        logger.warning("outbox skipped: bot token has no numeric bot id")
+        return None
+    try:
+        body = _send_message_body(payload)
+    except ValueError:
+        return None  # e.g. non-numeric recipient_id: the legacy path answers 502 as before
+    try:
+        # The token is replaced only after Telegram accepts it (_outbox_attempt).
+        if not await db.store_bot_token_if_absent(bot_id, token):
+            return None
+        row, created = await db.outbox_insert_or_get(
+            idempotency_key=payload.idempotency_key,
+            tenant_id=payload.tenant_id,
+            bot_id=bot_id,
+            action=payload.action,
+            recipient_id=payload.recipient_id,
+            payload=payload.model_dump(exclude={"bot_token"}),
+            lease_seconds=OUTBOX_LEASE_SECONDS,
+        )
+    except Exception as exc:
+        logger.error("outbox storage failed, 503 without Telegram call: %s", type(exc).__name__)
+        await _log_outbox_response(payload, status_code=503, error_text="outbox storage unavailable")
+        return _outbox_unavailable()
+    if row is None:
+        return None
+    outbox_id = row["id"]
+    lease_until = row["lease_until"]
+
+    if not created:
+        mismatch = _outbox_key_owner_mismatch(row, payload, bot_id)
+        if mismatch:
+            logger.warning(
+                "outbox id=%s: idempotency_key reused with other %s, 409",
+                outbox_id, ",".join(mismatch),
+            )
+            await _log_outbox_response(payload, status_code=409, error_text="idempotency_key conflict")
+            return _outbox_key_conflict()
+        status = row["status"]
+        if status == "sent":
+            await _log_outbox_response(payload, status_code=200, message_id=row["message_id"])
+            return _outbox_ok(payload, outbox_id, row["message_id"], duplicate=True)
+        if status == "failed_permanent":
+            await _log_outbox_response(payload, status_code=502, error_text=row["last_error"])
+            return _outbox_failed_permanent(row["last_error"], row["last_error_code"])
+        try:
+            leased = await db.outbox_try_lease(outbox_id, OUTBOX_LEASE_SECONDS)
+        except Exception as exc:
+            logger.error("outbox id=%s lease failed: %s", outbox_id, type(exc).__name__)
+            leased = None
+        if leased is None:
+            await _log_outbox_response(payload, status_code=202)
+            return _outbox_queued(outbox_id, status)
+        lease_until = leased["lease_until"]
+
+    # The attempt is shielded: on budget timeout the HTTP call goes on and the task
+    # updates the row itself; _background_tasks keeps it from being garbage-collected.
+    task = asyncio.create_task(_outbox_attempt(payload, outbox_id, body, lease_until))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    try:
+        result, updated = await asyncio.wait_for(asyncio.shield(task), SYNC_BUDGET_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("outbox id=%s: no answer within %ss, queued", outbox_id, SYNC_BUDGET_SECONDS)
+        await _log_outbox_response(payload, status_code=202)
+        return _outbox_queued(outbox_id, "sending")
+    except Exception as exc:  # pragma: no cover — _outbox_attempt does not raise
+        logger.error("outbox id=%s attempt crashed: %s", outbox_id, type(exc).__name__)
+        await _log_outbox_response(payload, status_code=202)
+        return _outbox_queued(outbox_id, "sending")
+
+    error = _outbox_error_text(result, token)
+    if result.ok:
+        await _log_outbox_response(
+            payload, status_code=200, message_id=result.message_id, tg_response=result.data or None,
+        )
+        return _outbox_ok(payload, outbox_id, result.message_id, duplicate=False)
+    if result.outcome == "permanent":
+        await _log_outbox_response(payload, status_code=502, error_text=error, tg_response=result.data or None)
+        return _outbox_failed_permanent(error, result.error_code)
+    await _log_outbox_response(payload, status_code=202, error_text=error, tg_response=result.data or None)
+    return _outbox_queued(outbox_id, updated["status"] if updated is not None else "pending")
+
+
 # ── POST /v1/messaging/send ───────────────────────────────────────────────────
 
 @app.post("/v1/messaging/send")
@@ -275,6 +631,13 @@ async def dispatch(payload: DispatchRequest) -> JSONResponse:
         payload.tenant_id, action, payload.recipient_id,
         payload.approval_id, payload.request_id,
     )
+
+    if payload.idempotency_key and action in SEND_ACTIONS and db.outbox_enabled():
+        response = await _dispatch_via_outbox(payload)
+        if response is not None:
+            return response
+        # The request cannot use the outbox (malformed token, non-numeric recipient,
+        # no pool or token store): send the legacy way below. DB errors answer 503 above.
 
     tg_data: dict[str, Any] = {}
     ok = False
@@ -1027,4 +1390,10 @@ async def set_telegram_menu_button(payload: MenuButtonSetRequest) -> JSONRespons
 
 @app.get("/health")
 async def health() -> dict:
-    return {"ok": True, "db": db.get_pool() is not None}
+    return {
+        "ok": True,
+        "db": db.get_pool() is not None,
+        "outbox": "enabled" if db.outbox_enabled() else "disabled",
+        "token_store": db.get_token_store(),
+        "outbox_worker": "not_started",
+    }

@@ -1,6 +1,6 @@
 # Service Contract — Messaging Gateway
 
-Version: 2.6
+Version: 2.7
 Base URL:
 - Internal (backend -> gateway): `http://tg-gateway:8080`
 - Public (Telegram -> gateway webhook only): `https://<TG_GATEWAY_PUBLIC_HOST>`
@@ -112,6 +112,45 @@ failure is classified as `temporary`, `permanent` or `ambiguous` (`outcome`; for
 
 **Edge case:** Telegram returns 400 "message is not modified" on edits with identical content. The
 gateway treats this as success (200) and returns the original `message_id`.
+
+#### Idempotent sends (`idempotency_key`)
+
+Optional field `idempotency_key` (`^[A-Za-z0-9:._-]{1,200}$`, otherwise 422) for `send` and
+`send_interactive`. The key is unique forever and must be built from the source of the event's
+uniqueness **including the tenant and the source** (e.g. `t<tenant>:req-approval:<id>:to:<user>:g<n>`):
+it is global in the gateway, not scoped per tenant or bot. Edit/delete/typing and requests without a
+key take the legacy path; so does any key while the outbox is off (`TG_GATEWAY_OUTBOX_ENABLED=0`, no
+DB, token store `none`), a token without a numeric bot id, or a non-numeric `recipient_id`.
+
+One `telegram_outbox` row per key (`pending` / `sending` / `sent` / `failed_permanent`); at most one
+Telegram call at a time per key. Responses:
+
+| Code | Body | Meaning |
+|------|------|---------|
+| 200  | legacy fields + `outbox_id` (+ `duplicate: true`) | Sent now, or already sent earlier (no Telegram call) |
+| 202  | `{ok: true, queued: true, outbox_id, status}` | Not confirmed within `TG_GATEWAY_SYNC_BUDGET_SECONDS`, temporary or ambiguous failure, or another attempt holds the key |
+| 409  | `{detail, status: "key_conflict"}` | The key already belongs to another message (different `tenant_id`, bot, `action` or `recipient_id`); nothing is sent |
+| 502  | `{detail, status: "failed_permanent", error_code}` | Telegram refused (400/401/403/404); repeats of the key answer the same without a call |
+| 503  | `{detail, status: "outbox_unavailable"}` | Outbox DB error; nothing is sent. Repeat later **with the same key** (the key may already be sent, so the gateway does not fall back to the legacy path) |
+
+Rules of the attempt:
+- A `sending` row is leased for 30 s; one Telegram call (connect retry included) is cut at 25 s and
+  then counts as `ambiguous`. Row updates after a failure apply only for the attempt that holds the
+  lease; "sent" is always recorded (it is the truth) and retried up to 3 times.
+- If "sent" still cannot be recorded, the row stays `sending` and the log has
+  `OUTBOX_SENT_NOT_RECORDED idempotency_key=… outbox_id=… message_id=…`. Therefore a `sending` row
+  with an expired lease is **ambiguous**: the message may already be delivered. The outbox worker
+  (PR D) must not resend such rows blindly.
+- `ambiguous` (read timeout, deadline) → `pending` with `next_attempt_at` +60 s; `temporary` →
+  `pending` with +5 s ± jitter, at least `retry_after`.
+- Until the outbox worker exists (PR D), nobody resends `pending` rows; only a repeat of the same key
+  does, once `next_attempt_at` has passed. The backend starts sending keys after PR D (PR E1).
+- The bot token is kept in a separate store (`gateway_private.bot_tokens`, fallback
+  `public.telegram_bot_tokens` closed to the MCP role) for the worker: stored when the bot id is seen
+  first, replaced only after Telegram accepted a call with the new token. Neither `telegram_outbox`
+  nor `gateway_logs` holds the token.
+- Rollback: `TG_GATEWAY_OUTBOX_ENABLED=0` and restart; keys are ignored, answers are 200/502 as before.
+  Deploy order: gateway before backend.
 
 ---
 
@@ -361,11 +400,17 @@ Liveness check.
 
 **Response (200):**
 ```json
-{ "ok": true, "db": true }
+{ "ok": true, "db": true, "outbox": "enabled", "token_store": "private", "outbox_worker": "not_started" }
 ```
 
 `db` is `false` if `DATABASE_URL` is unset or the pool is down. The gateway remains functional
 without a database (all DB ops are no-ops).
+
+- `outbox`: `enabled` when `TG_GATEWAY_OUTBOX_ENABLED` is on, the pool is up, `telegram_outbox` is
+  ready and a token store exists; otherwise `disabled` (requests with `idempotency_key` go the legacy way).
+- `token_store`: `private` (`gateway_private.bot_tokens`), `public_revoked`
+  (`public.telegram_bot_tokens`, revoked from PUBLIC and the MCP role) or `none`.
+- `outbox_worker`: `not_started` until the resend worker exists (v2.8).
 
 ---
 
@@ -404,6 +449,9 @@ hidden or marked as reviewed in `backend_v2/apps/common/test_postgres_mcp_role.p
 | `DATABASE_URL`         | no       | —       | PostgreSQL DSN; omit to disable logging |
 | `CALLBACK_COOLDOWN_SECS` | no     | `10`    | Dedup window for identical button clicks |
 | `OWNER_TELEGRAM_IDS`   | no       | empty   | Comma-separated Telegram user ids allowed to delete bot messages by replying `-` (spaces ignored); empty → owner delete off. In compose: `TG_GATEWAY_OWNER_TELEGRAM_IDS` |
+| `TG_GATEWAY_OUTBOX_ENABLED` | no  | `1`     | `0`/`false`/`no` turns the outbox off (`idempotency_key` ignored) |
+| `TG_GATEWAY_SYNC_BUDGET_SECONDS` | no | `8` | How long `/send` waits for the first outbox attempt before answering 202 |
+| `TG_GATEWAY_MCP_ROLE`  | no       | `mcp_readonly` | Postgres MCP role revoked from the fallback token table; in compose taken from `POSTGRES_MCP_USER`. If other roles still hold a grant on that table, the store is refused and the outbox stays off |
 
 `BACKEND_TOKEN` and `N8N_INTEGRATION_TOKEN` are **removed** — network isolation replaces them.
 Bot tokens are passed per-request in the `bot_token` field, not as env vars.

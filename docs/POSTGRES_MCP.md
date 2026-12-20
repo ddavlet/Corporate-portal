@@ -85,6 +85,7 @@ Before `COMMIT` the script checks the result: if a hidden column is still readab
 Accepted risk: because of default privileges, a table created later (by tg-gateway or an n8n workflow) is readable through MCP immediately, without review. For `tg_gateway` the schema lives in this repo and is guarded by a test (below). For `short_term_invest` nothing guards it: re-run `make inspect-postgres-mcp-extra-dbs` after n8n schema changes and update the list below.
 
 - **tg_gateway:** only `gateway_logs.error_text` is hidden (`str(exc)` from httpx, may contain the `bot<token>` URL). `gateway_logs` gets a column-level grant, so `SELECT *` on it fails — list columns explicitly. `payload`, `tg_response` and `callback_cooldown` are readable.
+  Outbox (tg-gateway, `idempotency_key` in `/send`): `telegram_outbox.last_error` is hidden (the gateway redacts it, the column is hidden as a second line of defence); `telegram_outbox.payload` has no bot token and stays readable. Bot tokens live in the schema `gateway_private` (table `bot_tokens`), which this script never grants, so MCP cannot read it. Only if tg-gateway cannot create that schema, it falls back to `public.telegram_bot_tokens`: the gateway revokes it from PUBLIC and from the MCP role (`TG_GATEWAY_MCP_ROLE`, taken from `POSTGRES_MCP_USER`) on creation, and `bot_token` is also in the hidden list. `GET /health` shows the store in `token_store` (`private`, `public_revoked` or `none`). After deploying the outbox run `make grant-postgres-mcp-extra-dbs`: until then `telegram_outbox.last_error` is readable.
   Inspection 2026-12-04 (63 028 rows in `gateway_logs`): no bot-token matches in `payload`, `tg_response` or `error_text`; `first_name`/`last_name`/`phone_number` keys found in `payload` (about 9.8k / 6.7k / 11 rows) and `tg_response` (about 39k / 27k / 37 rows). Owner's decision (2026-12-04): names and phones of Telegram users are not hidden, `payload` and `tg_response` stay open. `error_text` stays hidden as a precaution against a token in an httpx error. No PUBLIC grants, no views.
 - **short_term_invest:** no hidden columns. Inspected 2026-12-04: four tables owned by `ddavlet`, no PUBLIC grants, no views; no token, phone, card, passport, PINFL or e-mail matches in any text/numeric column. Decision: open fully. If n8n adds columns with personal data, hide them in `mcp_extra_hidden_columns` (profile `short_term_invest`).
 
@@ -144,7 +145,7 @@ for host in postgres-mcp.kolberg.uz postgres-mcp-tg.kolberg.uz postgres-mcp-inve
 done
 ```
 
-From an MCP client: `list_schemas` / read-only `execute_sql` should work; writes should fail. On `kolberg-tg-gateway-postgres`, selecting `gateway_logs.error_text` must fail with permission denied; `gateway_logs.payload` is readable.
+From an MCP client: `list_schemas` / read-only `execute_sql` should work; writes should fail. On `kolberg-tg-gateway-postgres`, selecting `gateway_logs.error_text` must fail with permission denied; `gateway_logs.payload` is readable. The same for `telegram_outbox.last_error`; the schema `gateway_private` must be unavailable.
 
 ## Failure modes
 
