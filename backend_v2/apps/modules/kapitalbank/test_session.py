@@ -152,12 +152,12 @@ class PauseOnAuthErrorTests(KapitalbankFixtures, TestCase):
 
 
 class ExchangeWindowTests(SimpleTestCase):
-    def test_window_is_7_to_19_tashkent(self):
+    def test_window_is_7_to_20_tashkent(self):
         tashkent = lambda h, m: datetime(2026, 12, 17, h, m, tzinfo=dt_timezone.utc) - timedelta(hours=5)  # noqa: E731
         self.assertFalse(in_exchange_window(tashkent(6, 59)))
         self.assertTrue(in_exchange_window(tashkent(7, 0)))
-        self.assertTrue(in_exchange_window(tashkent(18, 59)))
-        self.assertFalse(in_exchange_window(tashkent(19, 0)))
+        self.assertTrue(in_exchange_window(tashkent(19, 59)))
+        self.assertFalse(in_exchange_window(tashkent(20, 0)))
 
     def test_no_exchange_on_saturday_and_sunday(self):
         for day in (19, 20):  # 19.12.2026 is a Saturday
@@ -180,14 +180,14 @@ class ExchangeWindowTests(SimpleTestCase):
             self.assertEqual(weekday, "1-5", (minute, hour))  # Monday to Friday only
             hours = _expand(hour, 0, 23)
             minutes = _expand(minute, 0, 59)
-            self.assertTrue(hours and min(hours) >= 7 and max(hours) <= 18, (minute, hour))
+            self.assertTrue(hours and min(hours) >= 7 and max(hours) <= 19, (minute, hour))
             self.assertTrue(minutes)
         starts = {
             (" ".join(job[:2]), next(job[i + 1] for i, w in enumerate(job) if w == "--mode")): job
             for job in jobs
         }
-        # Full runs at 07:00 (statements) and 07:30 (payroll, after the statements resolve batch tenants);
-        # daytime import never at 07:00, where it would take the run lock from the full run.
+        # Account list run at 07:00 (statements), full run at 07:30 (payroll, after the statements resolve batch tenants);
+        # daytime import never at 07:00, where it would take the run lock from the account list run.
         self.assertIn(("0 7", "nightly"), starts)
         self.assertIn(("30 7", "nightly"), starts)
         for (when, mode), job in starts.items():

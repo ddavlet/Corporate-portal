@@ -128,7 +128,7 @@ class Command(BaseCommand):
 
     def _print_report(self, report, dry_run):
         if report.skipped_window:
-            self.stdout.write("Outside the Kapitalbank exchange window (Mon–Fri 07:00–19:00 Tashkent); nothing was sent to the bank.")
+            self.stdout.write("Outside the Kapitalbank exchange window (Mon–Fri 07:00–20:00 Tashkent); nothing was sent to the bank.")
             return
         if report.skipped_locked:
             self.stdout.write("Another Kapitalbank run holds the lock; this run was skipped.")

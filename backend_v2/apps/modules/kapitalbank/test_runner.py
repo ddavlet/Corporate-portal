@@ -26,7 +26,7 @@ from .client import (
 from .fixtures import ACCOUNT_1, ACCOUNT_2, MFO, KapitalbankFixtures
 from .ingest import IngestResult
 from .models import AccountSyncState, BankAccountLink, KapitalbankAlertSettings, KapitalbankConnection, SyncEvent
-from .runner import LOCK_ID, NIGHTLY_DAYS_BACK, days_for, refresh_accounts, run
+from .runner import LOCK_ID, RECHECK_DAYS_BACK, days_for, refresh_accounts, run
 
 PASSWORD = "S3cret-bank-pass"
 LOGIN = "IB#secretlogin"
@@ -42,9 +42,7 @@ NEW_CARD_ACCOUNT = "22620000900000000001"
 COUNTERPARTY = "20208840100400002020"
 NOW = datetime(2026, 10, 26, 7, 0, tzinfo=dt_timezone.utc)  # 12:00 in Tashkent
 TODAY = date(2026, 10, 26)
-NIGHTLY_DAYS = [TODAY - timedelta(days=n) for n in range(NIGHTLY_DAYS_BACK, -1, -1)]
-PAST_DAYS = NIGHTLY_DAYS[:-1]  # oldest first, as re-fetched by the self-heal
-NIGHTLY_ORDER = [TODAY] + PAST_DAYS[::-1]  # nightly load order: today, then newest to oldest
+PAST_DAYS = [TODAY - timedelta(days=n) for n in range(RECHECK_DAYS_BACK, 0, -1)]  # oldest first, as re-fetched
 BASIC_TOKEN = base64.b64encode(f"{LOGIN}:{PASSWORD}".encode()).decode()
 
 
@@ -181,7 +179,7 @@ class RunnerTests(KapitalbankFixtures, TestCase):
 
     def test_days_for(self):
         self.assertEqual(days_for("daytime", TODAY), [TODAY])
-        self.assertEqual(days_for("nightly", TODAY), NIGHTLY_DAYS)
+        self.assertEqual(days_for("nightly", TODAY), [TODAY])
         manual = [date(2026, 10, 20), date(2026, 10, 21)]
         self.assertEqual(days_for("manual", TODAY, manual), manual)
         with self.assertRaises(ValueError):
@@ -200,13 +198,13 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertEqual(state.consecutive_failures, 0)
         self.gw.assert_not_called()
 
-    def test_nightly_loads_six_days_and_refreshes_accounts(self):
+    def test_nightly_loads_today_only_and_refreshes_accounts(self):
         self.fake.accounts = [listed(ACCOUNT_1), listed(NEW_ACCOUNT)]
 
         report = self.run_import("nightly")
 
-        self.assertEqual(self.fake.days(ACCOUNT_1), NIGHTLY_ORDER)
-        self.assertEqual(self.fake.days(ACCOUNT_2), NIGHTLY_ORDER)
+        self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY])
+        self.assertEqual(self.fake.days(ACCOUNT_2), [TODAY])
         self.assertEqual(self.fake.list_calls, 1)
         # A new account is attached the same night and loaded from today (see the new-account tests).
         new = BankAccountLink.objects.get(tenant=self.tenant, account_no=NEW_ACCOUNT)
@@ -361,9 +359,9 @@ class RunnerTests(KapitalbankFixtures, TestCase):
             statement(make_doc(1, day=TODAY, incoming=True), saldo_out="1000.00")
         ]
 
-        report = self.run_import("nightly")
+        report = self.run_import("manual", days=[*PAST_DAYS, TODAY], tenant_subdomain="kp")
 
-        self.assertEqual(self.fake.days(ACCOUNT_1), NIGHTLY_ORDER)  # today first, all days tried
+        self.assertEqual(self.fake.days(ACCOUNT_1), [*PAST_DAYS, TODAY])  # all days tried
         self.assertTrue(BankRevenue.objects.filter(external_id="RUN1", wallet=self.wallet1).exists())
         self.assertEqual((report.accounts_ok, report.accounts_failed), (1, 1))
         state = AccountSyncState.objects.get(link=self.link1)
@@ -372,9 +370,7 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertTrue(
             SyncEvent.objects.filter(link=self.link1, kind=SyncEvent.ERROR, day=TODAY - timedelta(days=2)).exists()
         )
-        # balance matched; the only message is the nightly down alert
-        self.assertEqual(self.gw.call_count, 1)
-        self.assertIn("не работает", self.texts()[0])
+        self.gw.assert_not_called()  # balance matched, and a single failure is not "down" yet
 
     def test_account_list_failure_still_loads_statements(self):
         self.fake.list_error = KapitalbankError(None, "HTTP 503")
@@ -382,7 +378,7 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         report = self.run_import("nightly")
 
         self.assertTrue(SyncEvent.objects.filter(kind=SyncEvent.ERROR, link=None, tenant=self.tenant).exists())
-        self.assertEqual(self.fake.days(ACCOUNT_1), NIGHTLY_ORDER)
+        self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY])
         self.assertEqual(report.accounts_ok, 2)
 
     def test_alert_failure_does_not_fail_run(self):
@@ -406,22 +402,22 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         for day in PAST_DAYS:
             self.fake.statements[(ACCOUNT_1, day)] = [statement(saldo_out="999999.00")]
 
-        self.run_import("nightly")
+        self.run_import("manual", days=PAST_DAYS, tenant_subdomain="kp")
 
         self.gw.assert_not_called()
-        self.assertEqual(self.fake.days(ACCOUNT_1), NIGHTLY_ORDER)  # no re-fetch
+        self.assertEqual(self.fake.days(ACCOUNT_1), PAST_DAYS)  # no re-fetch
 
     def test_mismatch_self_heals_before_alert(self):
         late_day = TODAY - timedelta(days=3)
         late = make_doc(1, day=late_day, incoming=True, amount="1000.00")
-        self.fake.statements[(ACCOUNT_1, late_day)] = [statement(), statement(late)]
+        self.fake.statements[(ACCOUNT_1, late_day)] = [statement(late)]
         self.fake.statements[(ACCOUNT_1, TODAY)] = [statement(saldo_out="1000.00")]
 
         report = self.run_import("nightly")
 
         self.gw.assert_not_called()
         self.assertTrue(BankRevenue.objects.filter(external_id="RUN1", wallet=self.wallet1).exists())
-        self.assertEqual(self.fake.days(ACCOUNT_1), NIGHTLY_ORDER + PAST_DAYS + [TODAY])
+        self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY] + PAST_DAYS + [TODAY])
         self.assertEqual((report.created, report.alerts), (1, 0))
         self.assertIsNone(AccountSyncState.objects.get(link=self.link1).mismatch_alerted_at)
 
@@ -597,7 +593,7 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertEqual(AccountSyncState.objects.get(link=self.link2).consecutive_failures, 6)
 
     def test_single_daytime_failure_does_not_alert_down(self):
-        # e.g. the first daytime run after the 05:45 nightly success fails once at 06:10
+        # a daytime run fails once after an earlier success
         AccountSyncState.objects.create(link=self.link2, last_success_at=NOW - timedelta(hours=7))
         self.fake.errors[ACCOUNT_2] = KapitalbankError(None, "HTTP 502")
 
@@ -870,7 +866,7 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertEqual(len(self.texts()), 1)
 
     def test_pause_between_two_days_stops_further_requests(self):
-        # A pause set while a nightly run goes (make kapitalbank-pause, or the payroll sync's refused
+        # A pause set while a run goes (make kapitalbank-pause, or the payroll sync's refused
         # login on the same bank login) stops it before the next day, not at the end of the run.
         fetched = []
 
@@ -880,10 +876,11 @@ class RunnerTests(KapitalbankFixtures, TestCase):
             return statement()
 
         self.fake.get_statement = pause_after_first
+        yesterday = TODAY - timedelta(days=1)
 
-        report = self.run_import("nightly")
+        report = self.run_import("manual", days=[yesterday, TODAY], tenant_subdomain="kp")
 
-        self.assertEqual(fetched, [(ACCOUNT_2, TODAY)])
+        self.assertEqual(fetched, [(ACCOUNT_2, yesterday)])
         self.assertEqual(report.accounts_failed, 2)
         self.assertEqual(report.paused, 0)  # the owner's pause: no second message
         self.conn.refresh_from_db()
@@ -906,16 +903,35 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         for link in (self.link1, self.link2):
             self.assertEqual(AccountSyncState.objects.get(link=link).consecutive_failures, 1)
 
-    def test_monday_nightly_loads_friday_to_sunday(self):
-        # No exchange at weekends: Monday's 07:00 full run must load the weekend days itself.
+    def test_failed_past_day_in_recheck_keeps_other_days_and_is_reported(self):
+        late_day, broken = TODAY - timedelta(days=3), TODAY - timedelta(days=2)
+        self.fake.statements[(ACCOUNT_1, late_day)] = [statement(make_doc(1, day=late_day, incoming=True))]
+        self.fake.statements[(ACCOUNT_1, TODAY)] = [statement(saldo_out="3000.00")]
+        self.fake.day_errors[(ACCOUNT_1, broken)] = KapitalbankError(None, "HTTP 502")
+
+        report = self.run_import("nightly")
+
+        self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY] + PAST_DAYS + [TODAY])
+        self.assertTrue(BankRevenue.objects.filter(external_id="RUN1", wallet=self.wallet1).exists())
+        self.assertEqual((report.accounts_ok, report.accounts_failed), (1, 1))
+        self.assertFalse(SyncEvent.objects.filter(kind=SyncEvent.ALERT_MISMATCH).exists())  # unverified
+        self.assertEqual(self.gw.call_count, 1)
+        self.assertIn("не работает", self.texts()[0])
+
+    def test_monday_loads_weekend_when_balance_differs(self):
+        # No exchange at weekends: a weekend document changes the balance, so Monday's 07:00 run re-fetches it.
         self.assertEqual(TODAY.weekday(), 0)
         monday_7 = NOW.replace(hour=2)  # 07:00 in Tashkent
+        friday, saturday, sunday = (TODAY - timedelta(days=n) for n in (3, 2, 1))
+        self.fake.statements[(ACCOUNT_1, saturday)] = [statement(make_doc(1, day=saturday, incoming=True))]
+        self.fake.statements[(ACCOUNT_1, TODAY)] = [statement(saldo_out="1000.00")]
 
         self.run_import("nightly", now=monday_7)
 
-        friday, saturday, sunday = (TODAY - timedelta(days=n) for n in (3, 2, 1))
-        for account in (ACCOUNT_1, ACCOUNT_2):
-            self.assertTrue({friday, saturday, sunday, TODAY} <= set(self.fake.days(account)))
+        self.assertTrue({friday, saturday, sunday, TODAY} <= set(self.fake.days(ACCOUNT_1)))
+        self.assertTrue(BankRevenue.objects.filter(external_id="RUN1", wallet=self.wallet1).exists())
+        self.assertEqual(self.fake.days(ACCOUNT_2), [TODAY])  # its balance matches: no past day is asked
+        self.gw.assert_not_called()
 
     def test_weekend_scheduled_runs_send_nothing(self):
         for days_back in (1, 2):  # Sunday and Saturday at 12:00 Tashkent
@@ -935,8 +951,8 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY])
 
     def test_scheduled_runs_outside_window_send_nothing(self):
-        # Exchange window 07:00–19:00 Tashkent (UTC+5): 06:59, 19:00 and the old 05:45 / 22:00 runs.
-        for mode, utc in (("daytime", (1, 59)), ("daytime", (14, 0)), ("nightly", (0, 45)), ("daytime", (17, 0))):
+        # Exchange window 07:00–20:00 Tashkent (UTC+5): 06:59, 20:00 and the old 05:45 / 22:00 runs.
+        for mode, utc in (("daytime", (1, 59)), ("daytime", (15, 0)), ("nightly", (0, 45)), ("daytime", (17, 0))):
             with self.subTest(mode=mode, utc=utc):
                 report = self.run_import(mode, now=NOW.replace(hour=utc[0], minute=utc[1]))
                 self.assertTrue(report.skipped_window)
@@ -1016,7 +1032,7 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertNotIn("secretlogin", text)
         event = SyncEvent.objects.get(dedup_key=f"accounts_refresh:{self.tenant.pk}:{TODAY.isoformat()}")
         self.assertNotIn(PASSWORD, event.message)
-        self.assertEqual(self.fake.days(ACCOUNT_1), NIGHTLY_ORDER * 2)  # statements still loaded on both runs
+        self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY] * 2)  # statements still loaded on both runs
 
     # --- tracking start, opening balance, service accounts --------------------------------
 
@@ -1026,10 +1042,10 @@ class RunnerTests(KapitalbankFixtures, TestCase):
     def test_days_before_track_from_are_not_loaded(self):
         self.track_link1_from(TODAY)
 
-        report = self.run_import("nightly")
+        report = self.run_import("manual", days=[*PAST_DAYS, TODAY], tenant_subdomain="kp")
 
         self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY])
-        self.assertEqual(self.fake.days(ACCOUNT_2), NIGHTLY_ORDER)  # no track_from: unchanged
+        self.assertEqual(self.fake.days(ACCOUNT_2), [*PAST_DAYS, TODAY])  # no track_from: every day
         self.assertEqual((report.accounts_ok, report.accounts_failed), (2, 0))
         self.assertFalse(SyncEvent.objects.filter(link=self.link1).exclude(kind=SyncEvent.IMPORTED).exists())
         self.gw.assert_not_called()
@@ -1068,6 +1084,25 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertEqual(self.link1.opening_synced_at, NOW)
         self.wallet2.refresh_from_db()
         self.assertEqual(self.wallet2.opening_balance, Decimal("0.00"))  # no track_from: never synced
+
+    def test_missed_opening_day_is_loaded_even_when_balances_match(self):
+        # Attached at a weekend, emptied before Monday: 0 = 0, but the start day was never loaded.
+        start = TODAY - timedelta(days=2)
+        self.track_link1_from(start)
+        self.fake.statements[(ACCOUNT_1, start)] = [
+            statement(make_doc(1, day=start, incoming=False, amount="500.00"), saldo_in="500.00", saldo_out="0.00")
+        ]
+
+        self.run_import("daytime")
+
+        self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY, start, TODAY - timedelta(days=1), TODAY])
+        self.link1.refresh_from_db()
+        self.assertEqual(self.link1.opening_synced_at, NOW)
+        self.assertTrue(BankExpense.objects.filter(external_id="RUN1", wallet=self.wallet1).exists())
+        self.assertFalse(SyncEvent.objects.filter(kind=SyncEvent.ALERT_MISMATCH).exists())
+
+        self.run_import("daytime", now=NOW + timedelta(minutes=10))
+        self.assertEqual(len(self.fake.days(ACCOUNT_1)), 5)  # once: the next run asks only for today
 
     def test_first_night_after_attach_has_no_mismatch_alert(self):
         self.track_link1_from(TODAY)
@@ -1302,7 +1337,7 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertEqual(ok.decision, BankAccountLink.LINKED)
         self.assertEqual(self.new_account_events().count(), 2)
         self.assertEqual(self.new_account_events().get(link=failed).payload["decision"], BankAccountLink.PENDING)
-        self.assertEqual(self.fake.days(ACCOUNT_1), NIGHTLY_ORDER)  # the tenant is still loaded
+        self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY])  # the tenant is still loaded
         self.assertEqual((report.accounts_ok, report.accounts_failed), (3, 0))
         for text in [*logs.output, *self.texts()]:
             self.assertNotIn(PASSWORD, text)

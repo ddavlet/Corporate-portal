@@ -1,8 +1,9 @@
-"""Exchange window with Kapitalbank: Monday to Friday, 07:00–19:00 Tashkent (settings.TIME_ZONE).
+"""Exchange window with Kapitalbank: Monday to Friday, 07:00–20:00 Tashkent (settings.TIME_ZONE).
 
 Scheduled runs (statement import daytime/nightly, payroll card hourly/nightly) send nothing to the
-bank outside it, whatever started them; no exchange at weekends (Monday's full run loads Friday to
-Sunday: runner.NIGHTLY_DAYS_BACK = 5). Manual runs are allowed with an explicit warning.
+bank outside it, whatever started them; no exchange at weekends (if the balance differs on Monday, the
+last runner.RECHECK_DAYS_BACK = 5 days are re-fetched, Friday to Sunday included). Manual runs are
+allowed with an explicit warning.
 """
 
 from __future__ import annotations
@@ -12,8 +13,8 @@ from datetime import datetime, time
 from django.utils import timezone
 
 WINDOW_START = time(7, 0)
-WINDOW_END = time(19, 0)  # exclusive: a run started at 19:00 or later does not go to the bank
-WINDOW_LABEL = "пн–пт 07:00–19:00 по Ташкенту"
+WINDOW_END = time(20, 0)  # exclusive: a run started at 20:00 or later does not go to the bank
+WINDOW_LABEL = "пн–пт 07:00–20:00 по Ташкенту"
 
 
 def in_exchange_window(now: datetime) -> bool:

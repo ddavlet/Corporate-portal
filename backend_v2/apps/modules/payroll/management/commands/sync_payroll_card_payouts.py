@@ -37,7 +37,7 @@ class Command(BaseCommand):
             mode=mode, now=now, since=since, tenant_subdomain=options.get("tenant"), dry_run=options["dry_run"]
         )
         if report.skipped_window:
-            self.stdout.write("Outside the Kapitalbank exchange window (Mon–Fri 07:00–19:00 Tashkent); nothing was sent to the bank.")
+            self.stdout.write("Outside the Kapitalbank exchange window (Mon–Fri 07:00–20:00 Tashkent); nothing was sent to the bank.")
             return
         if report.skipped_locked:
             self.stdout.write("Another payroll card sync holds the lock; this run was skipped.")
