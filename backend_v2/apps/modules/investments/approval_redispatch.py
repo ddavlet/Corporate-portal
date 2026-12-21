@@ -5,7 +5,7 @@ finds records whose current step has a pending approval without a card and runs 
 dispatch for them. The key of a card is deterministic, so a repeat never sends a second message.
 Records already confirmed (by hand in the API or the admin) are left out.
 
-``retry_failed_cards`` is the admin's retry after a permanent failure (command
+``retry_failed_card`` is the admin's retry after a permanent failure (command
 ``retry_failed_invest_cards``): neither the automatic re-send nor the resend button of a
 notification step gets past a failed_permanent row.
 """

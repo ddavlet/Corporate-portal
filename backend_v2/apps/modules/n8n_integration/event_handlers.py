@@ -13,7 +13,7 @@ def _start_sender(target) -> None:
     """Send in a thread, so a web request does not wait for n8n.
 
     Not a daemon: a cron command (delivery reconcile, card re-send) may be what closed the last
-    step, and its process must not exit before the event is sent (10 s timeout at most).
+    step, and its process must not exit before the event is sent (10 s to connect and 10 s to read at most).
     """
     threading.Thread(target=target, daemon=False).start()
 
