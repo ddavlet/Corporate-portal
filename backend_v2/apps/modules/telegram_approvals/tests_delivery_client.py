@@ -93,13 +93,13 @@ class DeliveryKeysTests(SimpleTestCase):
         self.assertNotEqual(nonce, new_event_nonce())
 
 
-@override_settings(MESSAGING_GATEWAY_SEND_URL=GATEWAY_URL, MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED=False)
+@override_settings(MESSAGING_GATEWAY_SEND_URL=GATEWAY_URL)
 @patch(f"{SERVICES}.time.sleep")
 @patch(f"{SERVICES}.requests.post")
-class GatewayResultFlagOffTests(TestCase):
-    def test_key_is_not_sent_and_timeout_is_legacy(self, mocked_post, _sleep):
+class GatewayResultWithoutKeyTests(TestCase):
+    def test_no_key_keeps_legacy_timeout(self, mocked_post, _sleep):
         mocked_post.return_value = _resp(200, {"ok": True, "message_id": 77})
-        result = post_messaging_gateway_result(tenant=None, payload=_payload(), idempotency_key="t1:x:1")
+        result = post_messaging_gateway_result(tenant=None, payload=_payload(), idempotency_key=None)
         self.assertEqual(result.outcome, OUTCOME_SENT)
         self.assertEqual(result.message_id, 77)
         mocked_post.assert_called_once()
@@ -108,7 +108,7 @@ class GatewayResultFlagOffTests(TestCase):
 
     def test_connection_error_is_not_repeated(self, mocked_post, sleep):
         mocked_post.side_effect = _refused()
-        result = post_messaging_gateway_result(tenant=None, payload=_payload(), idempotency_key="t1:x:1")
+        result = post_messaging_gateway_result(tenant=None, payload=_payload(), idempotency_key=None)
         self.assertEqual(result.outcome, OUTCOME_FAILED_TEMPORARY)
         self.assertEqual(mocked_post.call_count, 1)
         sleep.assert_not_called()
@@ -116,12 +116,11 @@ class GatewayResultFlagOffTests(TestCase):
 
 @override_settings(
     MESSAGING_GATEWAY_SEND_URL=GATEWAY_URL,
-    MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED=True,
     MESSAGING_GATEWAY_TIMEOUT_SECONDS=12,
 )
 @patch(f"{SERVICES}.time.sleep")
 @patch(f"{SERVICES}.requests.post")
-class GatewayResultFlagOnTests(TestCase):
+class GatewayResultWithKeyTests(TestCase):
     KEY = "t1:cashdesk-msg:5"
 
     def _call(self):
@@ -258,7 +257,7 @@ class GatewayResultFlagOnTests(TestCase):
         self.assertFalse(any(BOT_TOKEN in line for line in logs.output))
 
 
-@override_settings(MESSAGING_GATEWAY_SEND_URL=GATEWAY_URL, MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED=True)
+@override_settings(MESSAGING_GATEWAY_SEND_URL=GATEWAY_URL)
 @patch(f"{SERVICES}.time.sleep")
 @patch(f"{SERVICES}.requests.post")
 class DeliverTests(TestCase):
@@ -353,10 +352,9 @@ class DeliverTests(TestCase):
         self.assertEqual(len(keys), 2)
         self.assertEqual(keys[0], keys[1])
 
-    @override_settings(MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED=False)
-    def test_flag_off_sends_without_key(self, mocked_post, _sleep):
+    def test_deliver_always_sends_key_with_keyed_timeout(self, mocked_post, _sleep):
         mocked_post.return_value = _resp(200, {"ok": True, "message_id": 3})
-        outcome = self._deliver()
+        outcome = self._deliver(idempotency_key=None)
         self.assertEqual(outcome.outcome, OUTCOME_SENT)
-        self.assertNotIn("idempotency_key", mocked_post.call_args.kwargs["json"])
-        self.assertEqual(mocked_post.call_args.kwargs["timeout"], 10)
+        self.assertIn("idempotency_key", mocked_post.call_args.kwargs["json"])
+        self.assertIsInstance(mocked_post.call_args.kwargs["timeout"], tuple)

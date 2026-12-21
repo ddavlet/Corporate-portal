@@ -325,10 +325,6 @@ class GatewayResult:
     error: str = ""
 
 
-def messaging_gateway_idempotency_enabled() -> bool:
-    return bool(getattr(settings, "MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED", False))
-
-
 def _scrub_secret(text: str, secret: str) -> str:
     text = str(text or "")
     if secret:
@@ -417,11 +413,11 @@ def _classify_gateway_response(
 def post_messaging_gateway_result(*, tenant, payload: dict, idempotency_key: str | None = None) -> GatewayResult:
     """POST to tg-gateway and classify the answer; never raises.
 
-    With MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED and a key: the key goes into the payload, the
+    With a key: the key goes into the payload, the
     timeout is (MESSAGING_GATEWAY_CONNECT_TIMEOUT_SECONDS, MESSAGING_GATEWAY_TIMEOUT_SECONDS) and
     the request is repeated once with the same key, only when it surely did not reach the gateway
     (connect failure) or the gateway answered 503 outbox_unavailable (Telegram not called).
-    Otherwise: no key, timeout 10 s, no repeat. A keyed call may block for up to read timeout plus
+    Without a key: timeout 10 s, no repeat. A keyed call may block for up to read timeout plus
     one connect timeout and pause: do not call it inside transaction.atomic() or an HTTP request.
     """
     url = _resolve_gateway_url_for_tenant(tenant)
@@ -430,7 +426,7 @@ def post_messaging_gateway_result(*, tenant, payload: dict, idempotency_key: str
         return GatewayResult(outcome=OUTCOME_SKIPPED, error="Messaging gateway URL is not configured.")
     bot_token = str(payload.get("bot_token") or "")
     body = {k: v for k, v in payload.items() if k != "idempotency_key"}
-    keyed = bool(idempotency_key) and messaging_gateway_idempotency_enabled()
+    keyed = bool(idempotency_key)
     if keyed:
         body["idempotency_key"] = idempotency_key
         timeout = (
@@ -854,20 +850,16 @@ class TelegramDispatcher:
 
         ``sent`` with message_id persists a TelegramMessage (history + ``link``) like ``send``; a
         repeat of a key whose message is already persisted returns that message and creates
-        nothing. Any other outcome creates no TelegramMessage. With
-        MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED the request carries ``idempotency_key`` (an ad-hoc
-        nonce key when none is given) and outcomes other than sent/skipped are written to the
-        TelegramDelivery journal. An explicit key must start with ``t{tenant.id}:``.
+        nothing. Any other outcome creates no TelegramMessage. The request always carries
+        ``idempotency_key`` (an ad-hoc nonce key when none is given) and outcomes other than
+        sent/skipped are written to the TelegramDelivery journal. An explicit key must start with ``t{tenant.id}:``.
         Blocks on the gateway: do not call it inside transaction.atomic() or an HTTP request.
         """
         validate_delivery_binder(binder)
         tenant_id = getattr(self.tenant, "id", None)
         if idempotency_key and not idempotency_key.startswith(f"t{tenant_id}:"):
             raise ValueError(f"idempotency_key does not belong to tenant {tenant_id}: {idempotency_key!r}")
-        keyed = messaging_gateway_idempotency_enabled()
-        key = idempotency_key or None
-        if keyed and not key:
-            key = make_delivery_key(getattr(self.tenant, "id", None), "adhoc", kind or action, new_event_nonce())
+        key = idempotency_key or make_delivery_key(tenant_id, "adhoc", kind or action, new_event_nonce())
         payload = build_gateway_payload(
             action=action,
             tenant_id=getattr(self.tenant, "id", None),
@@ -880,11 +872,10 @@ class TelegramDispatcher:
             reply_to_message_id=reply_to_message_id,
         )
         result = post_messaging_gateway_result(tenant=self.tenant, payload=payload, idempotency_key=key)
-        sent_payload = dict(payload, idempotency_key=key) if keyed and key else payload
+        sent_payload = dict(payload, idempotency_key=key)
         message = None
         if result.outcome == OUTCOME_SENT and result.message_id is not None:
-            if keyed and key:
-                message = self._persisted_message(key=key, result=result, recipient_id=recipient_id)
+            message = self._persisted_message(key=key, result=result, recipient_id=recipient_id)
             if message is None:
                 message = TelegramMessage.objects.create(
                     tenant=self.tenant,
@@ -904,7 +895,7 @@ class TelegramDispatcher:
                     response_payload=result.data,
                     success=True,
                 )
-        if keyed and key and result.outcome != OUTCOME_SKIPPED:
+        if result.outcome != OUTCOME_SKIPPED:
             self._journal_delivery(
                 key=key,
                 result=result,

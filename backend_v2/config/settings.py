@@ -361,14 +361,6 @@ MESSAGING_GATEWAY_ADMIN_URL = os.getenv("MESSAGING_GATEWAY_ADMIN_URL", "http://t
 MESSAGING_GATEWAY_SEND_ACTION = os.getenv("MESSAGING_GATEWAY_SEND_ACTION", "send_interactive").strip()
 MESSAGING_GATEWAY_EDIT_ACTION = os.getenv("MESSAGING_GATEWAY_EDIT_ACTION", "edit_interactive").strip()
 MESSAGING_GATEWAY_DRAFT_ACTION = os.getenv("MESSAGING_GATEWAY_DRAFT_ACTION", "send").strip()
-# TelegramDispatcher.deliver(): send idempotency_key to tg-gateway (outbox) and keep the
-# TelegramDelivery journal. Off by default: the old send path is unchanged.
-MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED = os.getenv("MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED", "0").lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
 # Read timeout of a keyed request; must exceed the gateway's synchronous budget (8 s).
 MESSAGING_GATEWAY_TIMEOUT_SECONDS = float(os.getenv("MESSAGING_GATEWAY_TIMEOUT_SECONDS", "12"))
 # Connect timeout of a keyed request: a gateway that does not accept the connection fails fast.

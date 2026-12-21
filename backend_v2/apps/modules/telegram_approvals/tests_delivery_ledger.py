@@ -21,6 +21,7 @@ from apps.modules.telegram_approvals.services import (
     OUTCOME_FAILED_TEMPORARY,
     OUTCOME_QUEUED,
     OUTCOME_SENT,
+    OUTCOME_SKIPPED,
     OUTCOME_UNKNOWN,
     TelegramDispatcher,
 )
@@ -45,7 +46,7 @@ def _resp(status: int, body=None) -> MagicMock:
 QUEUED = {"ok": True, "queued": True, "outbox_id": 3, "status": "pending"}
 
 
-@override_settings(MESSAGING_GATEWAY_SEND_URL=GATEWAY_URL, MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED=True)
+@override_settings(MESSAGING_GATEWAY_SEND_URL=GATEWAY_URL)
 @patch(f"{SERVICES}.time.sleep")
 @patch(f"{SERVICES}.requests.post")
 class TelegramDeliveryLedgerTests(TestCase):
@@ -307,11 +308,11 @@ class TelegramDeliveryLedgerTests(TestCase):
         with self.assertRaises(ValueError):
             row.save()
 
-    @override_settings(MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED=False)
-    def test_flag_off_writes_no_journal(self, mocked_post, _sleep):
-        mocked_post.return_value = _resp(500, {"detail": "boom"})
+    @override_settings(MESSAGING_GATEWAY_SEND_URL="")
+    def test_no_gateway_url_writes_no_journal(self, mocked_post, _sleep):
         outcome = self._deliver()
-        self.assertEqual(outcome.outcome, OUTCOME_FAILED_TEMPORARY)
+        self.assertEqual(outcome.outcome, OUTCOME_SKIPPED)
+        mocked_post.assert_not_called()
         self.assertFalse(TelegramDelivery.objects.exists())
 
     def test_journal_failure_does_not_break_deliver(self, mocked_post, _sleep):
