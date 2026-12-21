@@ -51,5 +51,13 @@ BASH_ENV=/etc/kolberg-cron.env
 * * * * * root cd /app && flock -n /tmp/sync_action_item_push_requested.lock python manage.py sync_action_item_push --requested-only --max-seconds 50 >> /proc/1/fd/1 2>&1
 */5 * * * * root cd /app && flock -n /tmp/sync_action_item_push.lock python manage.py sync_action_item_push --max-users 500 --max-seconds 240 >> /proc/1/fd/1 2>&1
 
+# Telegram delivery journal: repeat cards the gateway queued (202) or could not reach, bind the delivered ones
+# (late cards of decided approvals lose their buttons). --limit / --max-seconds have defaults 200 rows / 120 s.
+*/5 * * * * root cd /app && flock -n /tmp/reconcile_telegram_deliveries.lock python manage.py reconcile_telegram_deliveries >> /proc/1/fd/1 2>&1
+
+# Approval cards that never reached the approver: re-sent automatically (requests older than 2 minutes, not older
+# than 30 days; permanent failures wait for redispatch_unsent_approval_cards --retry-failed). 50 requests / 240 s.
+*/5 * * * * root cd /app && flock -n /tmp/auto_redispatch_approval_cards.lock python manage.py auto_redispatch_approval_cards >> /proc/1/fd/1 2>&1
+
 # AI-assistant: hard-delete reply-chain branches older than CHAIN_TTL_DAYS (owner-approved exception).
 30 3 * * * root cd /app && python manage.py purge_ai_assistant_chains >> /proc/1/fd/1 2>&1

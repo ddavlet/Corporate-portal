@@ -55,3 +55,23 @@ def new_event_nonce() -> str:
 def key_base(key: str) -> str:
     """The key without its generation suffix ``:g{n}``."""
     return _GENERATION_SUFFIX.sub("", key or "")
+
+
+REQ_APPROVAL_KIND = "req-approval"
+
+
+def approval_card_key(tenant_id, approval_id, recipient_id, generation: int) -> str:
+    """Card of a request approval: ``req-approval:{approval}:to:{recipient}:g{gen}``.
+
+    A new recipient gives a new key; ``generation`` is the number of resolved journal rows of the
+    key base (an admin ``--retry-failed`` resolves the failed row and so opens the next generation).
+    """
+    return make_delivery_key(tenant_id, REQ_APPROVAL_KIND, approval_id, "to", recipient_id, f"g{generation}")
+
+
+def approval_resend_key(tenant_id, approval_id, message_pk, attempt: int) -> str:
+    """Manual resend of a card: ``req-approval:{approval}:tm:{tm_pk}:resend:{n}``.
+
+    ``attempt`` is the number of resend_new history rows of that TelegramMessage plus one.
+    """
+    return make_delivery_key(tenant_id, REQ_APPROVAL_KIND, approval_id, "tm", message_pk, "resend", attempt)

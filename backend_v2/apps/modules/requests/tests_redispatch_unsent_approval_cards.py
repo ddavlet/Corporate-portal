@@ -21,6 +21,7 @@ from apps.modules.requests.approval_redispatch import find_requests_with_unsent_
 from apps.modules.requests.approval_workflow import route_request_approvals
 from apps.modules.requests.models import Approval, Request, RequestComment
 from apps.modules.telegram_approvals.models import TelegramMessage
+from apps.modules.telegram_approvals.tests_dispatch_on_commit import simulate_autocommit
 from apps.tenants.models import Tenant
 
 User = get_user_model()
@@ -37,6 +38,7 @@ class _GatewayResponse:
         self.status_code = status_code
         self._payload = payload if payload is not None else {"message_id": 777}
         self.content = b"{}"
+        self.text = ""
 
     def json(self):
         return self._payload
@@ -45,6 +47,7 @@ class _GatewayResponse:
 @override_settings(BASE_DOMAIN="example.com", MESSAGING_GATEWAY_SEND_URL="http://gw.example/v1/messaging/send")
 class RedispatchUnsentApprovalCardsCommandTests(TestCase):
     def setUp(self):
+        simulate_autocommit(self)
         self.tenant = Tenant.objects.create(name="Acme", subdomain="redispatch-a", is_active=True)
         self.other_tenant = Tenant.objects.create(name="Other", subdomain="redispatch-b", is_active=True)
 

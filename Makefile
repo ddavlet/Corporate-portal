@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards reconcile-telegram-deliveries backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local
 
 help:
 	@echo ""
@@ -58,6 +58,8 @@ help:
 	@echo "  make redispatch-unsent-approval-cards TENANT=5 — dry-run: заявки, ждущие карточку согласования, которая не была отправлена в Telegram"
 	@echo "  make redispatch-unsent-approval-cards TENANT=5 DATE_FROM=2026-09-18 DATE_TO=2026-09-19 PAYMENT_TYPE=\"Наличные,Перечисление\" — то же, с фильтрами (TENANT/PAYMENT_TYPE — через запятую; без TENANT — все тенанты)"
 	@echo "  make redispatch-unsent-approval-cards TENANT=5 APPLY=1 — то же самое, но с отправкой карточек"
+	@echo "  make redispatch-unsent-approval-cards REQUEST_ID=9142 APPLY=1 RETRY_FAILED=1 — дослать карточку после постоянного отказа доставки (новое поколение ключа; при ambiguous возможен дубль)"
+	@echo "  make reconcile-telegram-deliveries [LIMIT=200] [MAX_SECONDS=120] — прогнать сверку журнала доставки Telegram вне расписания (по расписанию — backend_cron)"
 	@echo "  make migrate-sftp-request-files [TENANT=neuron] [APPLY=1] [RELOAD=1] — dry-run: перенести старые файлы заявок (getfile n8n) из SFTP-папки в хранилище портала; RELOAD=1 — перезалить копию SFTP в контейнер"
 	@echo "  make attach-sftp-request-files MAP=map.tsv [APPLY=1] [MAX_GAP=120] — dry-run: прикрепить к заявкам без файла подтверждённые файлы SFTP (карта id<TAB>путь)"
 	@echo "  make migrate-sftp-request-files-report — список файлов SFTP, которые можно удалить (deletable.txt), и число перенесённых заявок"
@@ -672,7 +674,17 @@ redispatch-unsent-approval-cards:
 		$(if $(PAYMENT_TYPE),--payment-type='$(PAYMENT_TYPE)',) \
 		$(if $(DATE_FROM),--date-from=$(DATE_FROM),) \
 		$(if $(DATE_TO),--date-to=$(DATE_TO),) \
-		$(if $(APPLY),--apply,)"
+		$(if $(REQUEST_ID),--request-id='$(REQUEST_ID)',) \
+		$(if $(APPLY),--apply,) \
+		$(if $(RETRY_FAILED),--retry-failed,)"
+
+# ── 7g. По требованию: сверка журнала доставки Telegram (по расписанию — backend_cron) ──
+reconcile-telegram-deliveries:
+	ssh $(SERVER) "cd $(REMOTE_DIR) && \
+		docker compose --env-file ./.env exec -T backend_v2 \
+		python manage.py reconcile_telegram_deliveries \
+		$(if $(LIMIT),--limit=$(LIMIT),) \
+		$(if $(MAX_SECONDS),--max-seconds=$(MAX_SECONDS),)"
 
 # ── 8. Откат production ──────────────────────────────────────────────────────
 rollback:

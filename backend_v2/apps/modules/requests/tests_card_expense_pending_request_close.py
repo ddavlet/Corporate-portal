@@ -80,6 +80,7 @@ class CardExpensePendingRequestCloseTests(TestCase):
         payment_step_guards.PAYMENT_STEP_SUPPRESSORS = ()
 
         self.send_mock = self._patch_dispatcher("send")
+        self.deliver_mock = self._patch_dispatcher("deliver")
         self.edit_mock = self._patch_dispatcher("edit")
         self.deactivate_mock = self._patch_dispatcher("deactivate")
 
@@ -408,11 +409,15 @@ class CardExpensePendingRequestCloseTests(TestCase):
         payment.telegram_message = message
         payment.save(update_fields=["telegram_message"])
         self.send_mock.reset_mock()
+        self.deliver_mock.reset_mock()
         self.deactivate_mock.reset_mock()
         expense = self._expense()
 
-        self.assertEqual(process_card_expense_auto_request(expense.pk).action, ACTION_CLOSED)
+        # Cards are sent after commit: run the callbacks so a wrong send would show up.
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(process_card_expense_auto_request(expense.pk).action, ACTION_CLOSED)
 
         self.send_mock.assert_not_called()
+        self.deliver_mock.assert_not_called()
         self.assertTrue(self.deactivate_mock.called)
         self.assertEqual(self.deactivate_mock.call_args.args[0].pk, message.pk)

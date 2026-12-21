@@ -134,21 +134,22 @@ class TelegramApprovalsTests(APITestCase):
         mocked_post.return_value.json.return_value = {"result": {"message_id": 9001}}
         self.client.force_authenticate(self.requester)
 
-        res = self.client.post(
-            "/api/requests/",
-            {
-                "title": "Lemonfit",
-                "description": "TEST",
-                "amount": 100,
-                "currency": "UZS",
-                "payment_type": "Наличные",
-                "urgency": "Обычно",
-                "requester": self.requester.id,
-                "billing_date": "2026-03-31",
-            },
-            format="json",
-            HTTP_HOST=self.host,
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/requests/",
+                {
+                    "title": "Lemonfit",
+                    "description": "TEST",
+                    "amount": 100,
+                    "currency": "UZS",
+                    "payment_type": "Наличные",
+                    "urgency": "Обычно",
+                    "requester": self.requester.id,
+                    "billing_date": "2026-03-31",
+                },
+                format="json",
+                HTTP_HOST=self.host,
+            )
         self.assertEqual(res.status_code, 201, res.content)
 
         approval = Approval.objects.get(request_id=res.data["id"], approver_user=self.approver)
@@ -174,21 +175,22 @@ class TelegramApprovalsTests(APITestCase):
         mocked_post.return_value.json.return_value = {"ok": True}
         self.client.force_authenticate(self.requester)
 
-        res = self.client.post(
-            "/api/requests/",
-            {
-                "title": "Lemonfit",
-                "description": "TEST",
-                "amount": 100,
-                "currency": "UZS",
-                "payment_type": "Наличные",
-                "urgency": "Обычно",
-                "requester": self.requester.id,
-                "billing_date": "2026-03-31",
-            },
-            format="json",
-            HTTP_HOST=self.host,
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/requests/",
+                {
+                    "title": "Lemonfit",
+                    "description": "TEST",
+                    "amount": 100,
+                    "currency": "UZS",
+                    "payment_type": "Наличные",
+                    "urgency": "Обычно",
+                    "requester": self.requester.id,
+                    "billing_date": "2026-03-31",
+                },
+                format="json",
+                HTTP_HOST=self.host,
+            )
         self.assertEqual(res.status_code, 201, res.content)
         self.assertEqual(Request.objects.count(), 1)
         self.assertEqual(Approval.objects.count(), 1)
@@ -206,21 +208,22 @@ class TelegramApprovalsTests(APITestCase):
         mocked_post.return_value = err_resp
 
         self.client.force_authenticate(self.requester)
-        res = self.client.post(
-            "/api/requests/",
-            {
-                "title": "Lemonfit",
-                "description": "TEST",
-                "amount": 100,
-                "currency": "UZS",
-                "payment_type": "Наличные",
-                "urgency": "Обычно",
-                "requester": self.requester.id,
-                "billing_date": "2026-03-31",
-            },
-            format="json",
-            HTTP_HOST=self.host,
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/requests/",
+                {
+                    "title": "Lemonfit",
+                    "description": "TEST",
+                    "amount": 100,
+                    "currency": "UZS",
+                    "payment_type": "Наличные",
+                    "urgency": "Обычно",
+                    "requester": self.requester.id,
+                    "billing_date": "2026-03-31",
+                },
+                format="json",
+                HTTP_HOST=self.host,
+            )
         # Gateway failure is logged and skipped — request still created
         self.assertEqual(res.status_code, 201, res.content)
         # Only 1 call — no secondary error-webhook call
@@ -241,7 +244,7 @@ class TelegramApprovalsTests(APITestCase):
 
     @patch("apps.modules.telegram_approvals.services.requests.post")
     def test_resend_card_deactivates_old_and_sends_new_message(self, mocked_post):
-        """Per-card resend: same Approval + same TelegramMessage stay; only message_id mutates."""
+        """Per-card resend: same Approval stays; it is moved to the TelegramMessage of the new card."""
         edit_response = type("Resp", (), {"status_code": 200, "content": b'{"result":{"message_id":4321}}'})()
         edit_response.json = lambda: {"result": {"message_id": 4321}}
         send_response = type("Resp", (), {"status_code": 200, "content": b'{"result":{"message_id":9999}}'})()
@@ -280,11 +283,12 @@ class TelegramApprovalsTests(APITestCase):
         # Approval row stays PENDING — no cancel+create churn.
         approval.refresh_from_db()
         self.assertEqual(approval.decision, Approval.DECISION_PENDING)
-        # Same TelegramMessage row, new message_id, resend_count incremented.
-        self.assertEqual(approval.telegram_message_id, tm_pk)
+        # The approval moves to the TelegramMessage of the new card; resend_count moves with it.
+        self.assertNotEqual(approval.telegram_message_id, tm_pk)
         tm = approval.telegram_message
         self.assertEqual(tm.message_id, 9999)
         self.assertEqual(tm.resend_count, 1)
+        self.assertEqual(TelegramMessage.objects.get(pk=tm_pk).message_id, 4321)
         # Gateway called twice: deactivate (no buttons) then send (with buttons).
         self.assertEqual(mocked_post.call_count, 2)
         deact_payload = mocked_post.call_args_list[0].kwargs.get("json", {})
@@ -464,21 +468,22 @@ class TelegramApprovalsTests(APITestCase):
         mocked_post.return_value.json.return_value = {"result": {"message_id": 9100}}
 
         self.client.force_authenticate(self.requester)
-        res = self.client.post(
-            "/api/requests/",
-            {
-                "title": "Lemonfit",
-                "description": "TEST",
-                "amount": 100,
-                "currency": "UZS",
-                "payment_type": "Наличные",
-                "urgency": "Обычно",
-                "requester": self.requester.id,
-                "billing_date": "2026-03-31",
-            },
-            format="json",
-            HTTP_HOST=self.host,
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/requests/",
+                {
+                    "title": "Lemonfit",
+                    "description": "TEST",
+                    "amount": 100,
+                    "currency": "UZS",
+                    "payment_type": "Наличные",
+                    "urgency": "Обычно",
+                    "requester": self.requester.id,
+                    "billing_date": "2026-03-31",
+                },
+                format="json",
+                HTTP_HOST=self.host,
+            )
         self.assertEqual(res.status_code, 201, res.content)
 
         approval = Approval.objects.get(request_id=res.data["id"], approver_user=self.approver)
@@ -528,21 +533,22 @@ class TelegramApprovalsTests(APITestCase):
         mocked_post.return_value.json.return_value = {"result": {"message_id": 9200}}
 
         self.client.force_authenticate(self.requester)
-        res = self.client.post(
-            "/api/requests/",
-            {
-                "title": "Lemonfit",
-                "description": "TEST",
-                "amount": 100,
-                "currency": "UZS",
-                "payment_type": "Наличные",
-                "urgency": "Обычно",
-                "requester": self.requester.id,
-                "billing_date": "2026-03-31",
-            },
-            format="json",
-            HTTP_HOST=self.host,
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/requests/",
+                {
+                    "title": "Lemonfit",
+                    "description": "TEST",
+                    "amount": 100,
+                    "currency": "UZS",
+                    "payment_type": "Наличные",
+                    "urgency": "Обычно",
+                    "requester": self.requester.id,
+                    "billing_date": "2026-03-31",
+                },
+                format="json",
+                HTTP_HOST=self.host,
+            )
         self.assertEqual(res.status_code, 201, res.content)
 
         approval = Approval.objects.get(request_id=res.data["id"], approver_user=self.approver)
@@ -821,21 +827,22 @@ class TelegramApprovalsTests(APITestCase):
         )
         RequestApprovalStepApproverConfig.objects.create(step_config=step_cfg, approver_user=self.approver)
         self.client.force_authenticate(self.requester)
-        res = self.client.post(
-            "/api/requests/",
-            {
-                "title": "Payment request",
-                "description": "TEST",
-                "amount": 100,
-                "currency": "UZS",
-                "payment_type": "Перечисление",
-                "urgency": "Обычно",
-                "requester": self.requester.id,
-                "billing_date": "2026-03-31",
-            },
-            format="json",
-            HTTP_HOST=self.host,
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/requests/",
+                {
+                    "title": "Payment request",
+                    "description": "TEST",
+                    "amount": 100,
+                    "currency": "UZS",
+                    "payment_type": "Перечисление",
+                    "urgency": "Обычно",
+                    "requester": self.requester.id,
+                    "billing_date": "2026-03-31",
+                },
+                format="json",
+                HTTP_HOST=self.host,
+            )
         self.assertEqual(res.status_code, 201, res.content)
         payload = mocked_post.call_args.kwargs.get("json", {})
         row = payload.get("buttons", [[{}, {}]])[0]
@@ -862,21 +869,22 @@ class TelegramApprovalsTests(APITestCase):
         )
         RequestApprovalStepApproverConfig.objects.create(step_config=step_cfg, approver_user=self.approver)
         self.client.force_authenticate(self.requester)
-        res = self.client.post(
-            "/api/requests/",
-            {
-                "title": "Payment request",
-                "description": "TEST",
-                "amount": 100,
-                "currency": "UZS",
-                "payment_type": "Перечисление",
-                "urgency": "Обычно",
-                "requester": self.requester.id,
-                "billing_date": "2026-03-31",
-            },
-            format="json",
-            HTTP_HOST=self.host,
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/requests/",
+                {
+                    "title": "Payment request",
+                    "description": "TEST",
+                    "amount": 100,
+                    "currency": "UZS",
+                    "payment_type": "Перечисление",
+                    "urgency": "Обычно",
+                    "requester": self.requester.id,
+                    "billing_date": "2026-03-31",
+                },
+                format="json",
+                HTTP_HOST=self.host,
+            )
         self.assertEqual(res.status_code, 201, res.content)
         payload = mocked_post.call_args.kwargs.get("json", {})
         row = payload.get("buttons", [[{}, {}]])[0]
@@ -904,21 +912,22 @@ class TelegramApprovalsTests(APITestCase):
         )
         RequestApprovalStepApproverConfig.objects.create(step_config=step_cfg, approver_user=self.approver)
         self.client.force_authenticate(self.requester)
-        res = self.client.post(
-            "/api/requests/",
-            {
-                "title": "Payment request",
-                "description": "TEST",
-                "amount": 100,
-                "currency": "UZS",
-                "payment_type": "Перечисление",
-                "urgency": "Обычно",
-                "requester": self.requester.id,
-                "billing_date": "2026-03-31",
-            },
-            format="json",
-            HTTP_HOST=self.host,
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                "/api/requests/",
+                {
+                    "title": "Payment request",
+                    "description": "TEST",
+                    "amount": 100,
+                    "currency": "UZS",
+                    "payment_type": "Перечисление",
+                    "urgency": "Обычно",
+                    "requester": self.requester.id,
+                    "billing_date": "2026-03-31",
+                },
+                format="json",
+                HTTP_HOST=self.host,
+            )
         self.assertEqual(res.status_code, 201, res.content)
         payload = mocked_post.call_args.kwargs.get("json", {})
         aid = payload.get("approval_id")

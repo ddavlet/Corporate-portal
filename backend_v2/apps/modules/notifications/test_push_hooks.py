@@ -6,7 +6,7 @@ Hooks only mark subscriptions; `_flush()` runs the per-minute cron pass that sen
 from datetime import date
 from decimal import Decimal
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
@@ -42,12 +42,14 @@ from apps.modules.requests.models import (
     RequestApprovalStepApproverConfig,
     RequestApprovalStepConfig,
 )
+from apps.modules.telegram_approvals.services import OUTCOME_QUEUED, DeliveryOutcome
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
 User = get_user_model()
 
 WEBPUSH = "apps.modules.notifications.push_services.webpush"
 TG_SEND = "apps.modules.telegram_approvals.services.TelegramDispatcher.send"
+TG_DELIVER = "apps.modules.telegram_approvals.services.TelegramDispatcher.deliver"
 VAPID = {"VAPID_PUBLIC_KEY": "test-public-key", "VAPID_PRIVATE_KEY": "test-private-key", "VAPID_SUBJECT": "mailto:t@example.com"}
 NO_VAPID = {"VAPID_PUBLIC_KEY": "", "VAPID_PRIVATE_KEY": "", "VAPID_SUBJECT": ""}
 
@@ -122,6 +124,12 @@ class RequestPushHooksTests(TestCase):
         tg_patcher = patch(TG_SEND, return_value=None)
         self.tg_send = tg_patcher.start()
         self.addCleanup(tg_patcher.stop)
+        # Approval cards go through deliver(); "queued" keeps the binder out of these tests.
+        deliver_patcher = patch(
+            TG_DELIVER, return_value=DeliveryOutcome(outcome=OUTCOME_QUEUED, telegram_message=None, result=MagicMock())
+        )
+        self.tg_deliver = deliver_patcher.start()
+        self.addCleanup(deliver_patcher.stop)
         webpush_patcher = patch(WEBPUSH)
         self.webpush = webpush_patcher.start()
         self.addCleanup(webpush_patcher.stop)
@@ -270,6 +278,7 @@ class RequestPushHooksTests(TestCase):
     def test_push_failure_keeps_decision_and_telegram(self):  # p.23
         self.webpush.side_effect = RuntimeError("push service down")
         self.tg_send.reset_mock()
+        self.tg_deliver.reset_mock()
 
         with self.captureOnCommitCallbacks(execute=True):
             confirm_approval_by_id(tenant=self.tenant, approval_id=self._approval(self.first, 1).id, approver_user_id=self.first.id)
@@ -282,7 +291,7 @@ class RequestPushHooksTests(TestCase):
         self.req.refresh_from_db()
         self.assertEqual(self.req.status, Request.STATUS_PROGRESS_2)
         self.assertEqual(self._approval(self.first, 1).decision, Approval.DECISION_APPROVED)
-        sent_approval_ids = {call.kwargs.get("approval_id") for call in self.tg_send.call_args_list}
+        sent_approval_ids = {call.kwargs.get("approval_id") for call in self.tg_deliver.call_args_list}
         self.assertIn(self._approval(self.second, 2).id, sent_approval_ids)
         self.assertIsNone(PushSubscription.objects.get(user=self.second).revoked_at)
 

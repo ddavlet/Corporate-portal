@@ -22,7 +22,12 @@ from apps.modules.requests.models import (
     RequestApprovalStepApproverConfig,
     RequestApprovalStepConfig,
 )
-from apps.modules.telegram_approvals.services import dispatch_pending_approvals
+from apps.modules.telegram_approvals.services import (
+    OUTCOME_QUEUED,
+    DeliveryOutcome,
+    GatewayResult,
+    dispatch_pending_approvals,
+)
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
 User = get_user_model()
@@ -98,7 +103,7 @@ class PaymentStepGuardTests(TestCase):
         with self.assertRaises(ValidationError):
             confirm_approval_by_id(tenant=self.tenant, approval_id=pay.id, approver_user_id=self.payer.id)
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_suppressed_payment_step_not_dispatched(self, send_mock):
         payment_step_guards.register_payment_step_suppressor(_suppress_all)
         self._approve_step1()
@@ -107,13 +112,17 @@ class PaymentStepGuardTests(TestCase):
         self.assertEqual(sent, 0)
         send_mock.assert_not_called()
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send", return_value=None)
+    @patch(
+        "apps.modules.telegram_approvals.services.TelegramDispatcher.deliver",
+        return_value=DeliveryOutcome(
+            outcome=OUTCOME_QUEUED, telegram_message=None, result=GatewayResult(outcome=OUTCOME_QUEUED)
+        ),
+    )
     def test_without_suppressor_payment_step_dispatched_to_telegram(self, send_mock):
         # Control test for the above: with no suppressor registered, the payment
-        # approval is not excluded from approvals_qs and TelegramDispatcher.send is
-        # actually attempted. The mock returns None, which the dispatcher code
-        # treats as "gateway unreachable" (services.py ~687-689) and does not count
-        # as sent, but the call itself must have happened.
+        # approval is not excluded from approvals_qs and TelegramDispatcher.deliver is
+        # actually attempted. The mock answers "queued" (accepted by the gateway, no
+        # message yet), which is not counted as sent, but the call itself must have happened.
         self._approve_step1()
         send_mock.reset_mock()
         pay = Approval.objects.get(request=self.req, step_type=Approval.STEP_TYPE_PAYMENT)

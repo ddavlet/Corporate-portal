@@ -176,8 +176,9 @@ class TelegramDeliveryLedgerTests(TestCase):
         self.assertEqual(
             TelegramMessageHistory.objects.filter(action=TelegramMessageHistory.ACTION_SEND).count(), 1
         )
+        # With a binder deliver() does not wire the link itself: the caller runs the binder.
         self.approval.refresh_from_db()
-        self.assertEqual(self.approval.telegram_message_id, first.telegram_message.pk)
+        self.assertIsNone(self.approval.telegram_message_id)
         self.assertFalse(TelegramDelivery.objects.exists())
 
     def test_repeat_after_delivered_row_reuses_message(self, mocked_post, _sleep):

@@ -15,27 +15,34 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import date
-from typing import Iterable
+from datetime import date, datetime
+from typing import Iterable, Iterator
 
 from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.db.models import Exists, OuterRef, Q
+from django.utils import timezone
 
 from apps.modules.requests.approval_workflow import route_request_approvals
 from apps.modules.requests.models import Approval, Request, RequestComment
-from apps.modules.telegram_approvals.services import _current_pending_step
+from apps.modules.telegram_approvals.models import TelegramDelivery
+from apps.modules.telegram_approvals.services import (
+    _current_pending_step,
+    approval_card_delivery_key,
+    unsent_card_approvals,
+)
 
 logger = logging.getLogger(__name__)
 
 User = get_user_model()
 
-# Statuses in which a request is waiting on approvers and a card can be dispatched.
-_ACTIVE_STATUSES = (
+# Progress statuses in step order (status N waits on step N), as `_current_pending_step` maps them.
+_PROGRESS_STATUSES = (
     Request.STATUS_PROGRESS_1,
     Request.STATUS_PROGRESS_2,
     Request.STATUS_PROGRESS_3,
     Request.STATUS_PROGRESS_4,
     Request.STATUS_PROGRESS_5,
-    Request.STATUS_APPROVED,
 )
 
 
@@ -59,41 +66,54 @@ class RedispatchOutcome:
 def unsent_active_approvals(request_obj: Request) -> list[Approval]:
     """Approvals `dispatch_pending_approvals` would try to send right now for this request.
 
-    Mirrors its selection: current step only, pending, no card yet, has a recipient; for an
-    APPROVED request only the payment step is dispatched.
+    Uses the same selection (`unsent_card_approvals`): current step only, pending, no card yet,
+    has a recipient, a suppressed payment step excluded; for an APPROVED request only the payment
+    step is dispatched.
     """
     step = _current_pending_step(request_obj)
     if step is None:
         return []
-    qs = Approval.objects.filter(
-        request_id=request_obj.pk,
-        step=step,
+    step_type = Approval.STEP_TYPE_PAYMENT if request_obj.status == Request.STATUS_APPROVED else None
+    qs = unsent_card_approvals(request_obj=request_obj, step=step, step_type=step_type)
+    return list(qs.select_related("approver_user").order_by("id"))
+
+
+def _waits_on_unsent_card() -> Q:
+    """SQL pre-filter: the request has an unsent pending card on the step its status points to.
+
+    For APPROVED any pending payment step matches; the exact per-request check
+    (`unsent_active_approvals`) still decides.
+    """
+    unsent = Approval.objects.filter(
+        request_id=OuterRef("pk"),
         decision=Approval.DECISION_PENDING,
         telegram_message__isnull=True,
         approver_recipient_id__isnull=False,
     )
-    if request_obj.status == Request.STATUS_APPROVED:
-        qs = qs.filter(step_type=Approval.STEP_TYPE_PAYMENT)
-    return list(qs.select_related("approver_user").order_by("id"))
+    condition = Q(status=Request.STATUS_APPROVED) & Exists(unsent.filter(step_type=Approval.STEP_TYPE_PAYMENT))
+    for step, status in enumerate(_PROGRESS_STATUSES, start=1):
+        condition |= Q(status=status) & Exists(unsent.filter(step=step))
+    return condition
 
 
-def find_requests_with_unsent_approvals(
+def iter_requests_with_unsent_approvals(
     *,
     tenant_ids: Iterable[int] | None = None,
     payment_types: Iterable[str] | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
-) -> list[tuple[Request, list[Approval]]]:
-    """Requests that are waiting on a card which was never sent, oldest first.
+    request_ids: Iterable[int] | None = None,
+    submitted_after: datetime | None = None,
+    quiet_since: datetime | None = None,
+) -> Iterator[tuple[Request, list[Approval]]]:
+    """Requests that are waiting on a card which was never sent, oldest first, checked lazily.
 
     `date_from` / `date_to` are inclusive and apply to the request's `submitted_at` date.
+    `submitted_after` keeps requests submitted at or after this moment; `quiet_since` keeps
+    requests with no submission and no decision after this moment. The exact check of each
+    request runs only when the caller asks for the next one, so a caller with a limit stops early.
     """
-    candidates = Request.objects.filter(
-        status__in=_ACTIVE_STATUSES,
-        approvals__decision=Approval.DECISION_PENDING,
-        approvals__telegram_message__isnull=True,
-        approvals__approver_recipient_id__isnull=False,
-    )
+    candidates = Request.objects.filter(_waits_on_unsent_card())
     if tenant_ids:
         candidates = candidates.filter(tenant_id__in=list(tenant_ids))
     if payment_types:
@@ -102,15 +122,38 @@ def find_requests_with_unsent_approvals(
         candidates = candidates.filter(submitted_at__date__gte=date_from)
     if date_to is not None:
         candidates = candidates.filter(submitted_at__date__lte=date_to)
+    if request_ids:
+        candidates = candidates.filter(pk__in=list(request_ids))
+    if submitted_after is not None:
+        candidates = candidates.filter(submitted_at__gte=submitted_after)
+    if quiet_since is not None:
+        recent_decision = Approval.objects.filter(request_id=OuterRef("pk"), decided_at__gt=quiet_since)
+        candidates = candidates.filter(submitted_at__lte=quiet_since).exclude(Exists(recent_decision))
 
-    found: list[tuple[Request, list[Approval]]] = []
-    for request_obj in candidates.distinct().order_by("submitted_at", "id"):
-        # The coarse query above also matches pending approvals on future steps; the exact
-        # per-request check keeps only requests that are blocked on the *current* step.
+    for request_obj in list(candidates.order_by("submitted_at", "id")):
         unsent = unsent_active_approvals(request_obj)
         if unsent:
-            found.append((request_obj, unsent))
-    return found
+            yield request_obj, unsent
+
+
+def find_requests_with_unsent_approvals(
+    *,
+    tenant_ids: Iterable[int] | None = None,
+    payment_types: Iterable[str] | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    request_ids: Iterable[int] | None = None,
+) -> list[tuple[Request, list[Approval]]]:
+    """All requests that are waiting on a card which was never sent, oldest first."""
+    return list(
+        iter_requests_with_unsent_approvals(
+            tenant_ids=tenant_ids,
+            payment_types=payment_types,
+            date_from=date_from,
+            date_to=date_to,
+            request_ids=request_ids,
+        )
+    )
 
 
 def _approver_label(approval: Approval) -> str:
@@ -134,7 +177,13 @@ def _leave_system_comment(*, request_obj: Request, sent: list[Approval]) -> None
 
 
 def redispatch_request(request_obj: Request, unsent: list[Approval]) -> RedispatchOutcome:
-    """Run the regular routing for one request and report which cards actually went out."""
+    """Run the regular routing for one request and report which cards actually went out.
+
+    Must run outside transaction.atomic(): routing sends the cards after its own transaction
+    commits, so inside an outer transaction nothing has gone out yet when the result is counted.
+    """
+    if transaction.get_connection().in_atomic_block:
+        raise RuntimeError("redispatch_request must run outside transaction.atomic(): cards go out after commit")
     outcome = RedispatchOutcome(
         request_id=request_obj.pk,
         tenant_id=request_obj.tenant_id,
@@ -159,3 +208,24 @@ def redispatch_request(request_obj: Request, unsent: list[Approval]) -> Redispat
     if sent:
         _leave_system_comment(request_obj=request_obj, sent=sent)
     return outcome
+
+
+def resolve_failed_card_deliveries(request_obj: Request, approvals: list[Approval]) -> list[TelegramDelivery]:
+    """Admin decision (--retry-failed): close the failed_permanent journal rows of these cards.
+
+    A resolved row opens the next key generation, so the next dispatch really sends the card.
+    Returns the closed rows (their last_error tells whether the message may have arrived).
+    """
+    resolved: list[TelegramDelivery] = []
+    for approval in approvals:
+        key = approval_card_delivery_key(approval, tenant_id=request_obj.tenant_id)
+        row = TelegramDelivery.objects.filter(
+            idempotency_key=key, status=TelegramDelivery.STATUS_FAILED_PERMANENT
+        ).first()
+        if row is None:
+            continue
+        TelegramDelivery.objects.filter(pk=row.pk, status=TelegramDelivery.STATUS_FAILED_PERMANENT).update(
+            status=TelegramDelivery.STATUS_RESOLVED, updated_at=timezone.now()
+        )
+        resolved.append(row)
+    return resolved
