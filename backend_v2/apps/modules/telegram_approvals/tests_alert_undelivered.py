@@ -141,6 +141,29 @@ class AlertUndeliveredTests(InvestCardFixtureMixin, TestCase):
         self._run()
         self.assertEqual(len(self._alerts()), 1)
 
+    def test_reopened_binding_failure_is_reported_only_when_it_fails_again(self):
+        approval = self._aged_return()
+        row = self._row(
+            key=self.return_key(approval),
+            kind="invret-approval",
+            link=approval,
+            days=10,
+            last_error="ambiguous: binder: RuntimeError",
+        )
+        self._run()
+        call_command("retry_failed_invest_cards", "--tenant", str(self.tenant.pk), "--apply", stdout=StringIO())
+
+        self._run()
+
+        row.refresh_from_db()
+        self.assertEqual((row.status, row.alerted_at), (TelegramDelivery.STATUS_FAILED_TEMPORARY, None))
+        self.assertEqual(len(self._alerts()), 1)
+
+        TelegramDelivery.objects.filter(pk=row.pk).update(status=PERMANENT)
+        with patch.object(delivery_alerts.timezone, "now", return_value=timezone.now() + timedelta(hours=1)):
+            self._run()
+        self.assertEqual(len(self._alerts()), 2)
+
     def test_delivered_and_resolved_rows_are_silent(self):
         self._row(key="k-delivered", status=TelegramDelivery.STATUS_DELIVERED, days=9)
         self._row(key="k-resolved", status=TelegramDelivery.STATUS_RESOLVED, days=9)

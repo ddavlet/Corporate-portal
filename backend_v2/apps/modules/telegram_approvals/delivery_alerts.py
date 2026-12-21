@@ -1,7 +1,8 @@
 """
 Owner alerts about Telegram messages that were not delivered (cron ``alert_undelivered_telegram``).
 
-What is reported, once per journal row (``TelegramDelivery.alerted_at``, no time window):
+What is reported, once per journal row (``TelegramDelivery.alerted_at``, no time window;
+``retry_failed_invest_cards`` clears it on a row it reopens):
 
 - ``failed_permanent``: at the next run, nobody re-sends such a message any more;
 - ``queued`` / ``failed_temporary`` older than ``STUCK_AFTER``: the gateway gives up after 7 days,
@@ -48,6 +49,7 @@ from apps.modules.telegram_approvals.delivery_keys import (
     key_base,
     make_delivery_key,
 )
+from apps.modules.telegram_approvals.delivery_reconcile import BINDER_ERROR_PREFIX
 from apps.modules.telegram_approvals.models import TelegramDelivery
 from apps.modules.telegram_approvals.services import (
     TelegramDispatcher,
@@ -187,6 +189,8 @@ def _journal_rows(*, tenant, now: datetime):
             Q(status=TelegramDelivery.STATUS_FAILED_PERMANENT)
             | Q(status__in=waiting, created_at__lt=now - STUCK_AFTER)
         )
+        # Reopened by retry_failed_invest_cards: the reconcile job binds the card or gives up within hours.
+        .exclude(status__in=waiting, last_error__startswith=BINDER_ERROR_PREFIX)
         # An alert about an undelivered alert would never end.
         .exclude(kind=ALERT_KIND)
         # The newest first: a long list is cut at the end.
