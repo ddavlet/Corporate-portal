@@ -10,7 +10,14 @@ from django.core.management.base import CommandError
 from django.test import TestCase
 from django.utils import timezone
 
-from apps.modules.investments.models import InvestmentReturnApproval, ProjectInvestmentApproval
+from apps.modules.investments.approval_card_flow import INVEST_RETURN_FLOW, dispatch_pending_cards
+from apps.modules.investments.approval_redispatch import redispatch_record
+from apps.modules.investments.models import (
+    InvestmentReturnApproval,
+    InvestReturn,
+    ProjectInvestment,
+    ProjectInvestmentApproval,
+)
 from apps.modules.investments.tests_delivery_keys import ENSURE_REVENUE, NOTIFICATION, InvestCardFixtureMixin
 from apps.modules.requests.models import Approval, Request
 from apps.modules.telegram_approvals.fixtures import QUEUED, REFUSED, answers, sent_keys, sent_payloads
@@ -118,6 +125,26 @@ class AutoRedispatchInvestCardsTests(InvestCardFixtureMixin, TestCase):
         self._run()
 
         self.gw.assert_not_called()
+
+    def test_records_confirmed_by_hand_are_left_out(self):
+        payout, project = self._stuck_return(), self._stuck_project()
+        InvestReturn.objects.filter(pk=payout.invest_return_id).update(confirmed=True)
+        ProjectInvestment.objects.filter(pk=project.project_investment_id).update(confirmed=True)
+
+        self._run()
+
+        self.gw.assert_not_called()
+
+    def test_confirmation_between_the_search_and_the_send_is_seen_under_the_lock(self):
+        approval = self._stuck_return()
+        found_unconfirmed = approval.invest_return
+        InvestReturn.objects.filter(pk=found_unconfirmed.pk).update(confirmed=True)
+
+        self.assertEqual(redispatch_record(flow=INVEST_RETURN_FLOW, parent=found_unconfirmed), 0)
+        self.gw.assert_not_called()
+
+        # The regular dispatch still serves records created as confirmed.
+        self.assertEqual(dispatch_pending_cards(flow=INVEST_RETURN_FLOW, parent=found_unconfirmed), 1)
 
     def test_private_card_of_an_inactive_approver_is_skipped(self):
         self.membership.is_active = False

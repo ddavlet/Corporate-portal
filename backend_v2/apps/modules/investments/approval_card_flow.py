@@ -148,7 +148,9 @@ class _CardJob:
     buttons: list
 
 
-def _collect_card_jobs(*, flow: CardFlow, parent_pk: int, approval_pk: int | None = None):
+def _collect_card_jobs(
+    *, flow: CardFlow, parent_pk: int, approval_pk: int | None = None, only_unconfirmed: bool = False
+):
     """Phase A: (locked parent, cards to send). Cards that wait in the delivery journal are skipped."""
     with transaction.atomic():
         parent = (
@@ -159,6 +161,8 @@ def _collect_card_jobs(*, flow: CardFlow, parent_pk: int, approval_pk: int | Non
         )
         if parent is None:
             return None, []
+        if only_unconfirmed and parent.confirmed:
+            return parent, []
         approvals = unsent_cards(flow=flow, parent=parent)
         if approval_pk is not None:
             approvals = approvals.filter(pk=approval_pk)
@@ -215,13 +219,15 @@ def _send_card(*, flow: CardFlow, parent, job: _CardJob) -> DeliveryOutcome:
     return outcome
 
 
-def dispatch_pending_cards(*, flow: CardFlow, parent) -> int:
+def dispatch_pending_cards(*, flow: CardFlow, parent, only_unconfirmed: bool = False) -> int:
     """Send the unsent cards of the current step; returns how many went out at once.
 
     Queued and failed cards are left to the delivery journal (reconcile job, auto-redispatch).
+    ``only_unconfirmed`` (checked under the lock) is for re-sends: a record confirmed by hand must not
+    get live buttons, a rejection there would take the confirmation back.
     Blocks on the gateway: never call it inside transaction.atomic().
     """
-    locked, jobs = _collect_card_jobs(flow=flow, parent_pk=parent.pk)
+    locked, jobs = _collect_card_jobs(flow=flow, parent_pk=parent.pk, only_unconfirmed=only_unconfirmed)
     return sum(_send_card(flow=flow, parent=locked, job=job).delivered for job in jobs)
 
 
