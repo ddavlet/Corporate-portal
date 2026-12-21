@@ -54,6 +54,10 @@ class PostgresMcpReadonlyRoleTests(SimpleTestCase):
         self.assertIn(("accounts_user", "password"), self.hidden_columns)
         self.assertIn(("tenant_integration_configs", "n8n_integration_token_enc"), self.hidden_columns)
 
+    def test_telegram_delivery_payload_is_hidden(self):
+        # The journal keeps the full text of undelivered messages (names, amounts).
+        self.assertIn(("telegram_deliveries", "payload"), self.hidden_columns)
+
     def test_every_secret_looking_model_column_is_hidden(self):
         exposed = []
         for model in apps.get_models(include_auto_created=True):

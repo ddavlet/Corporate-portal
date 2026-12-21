@@ -772,3 +772,73 @@ def test_worker_not_started_when_outbox_is_disabled():
         assert main._start_outbox_worker() is None
     start.assert_not_called()
     assert outbox_worker.state.health(60) == "disabled"
+
+
+# ── Outage: Telegram unreachable for 10 minutes ───────────────────────────────
+
+class _FlakyTelegram:
+    """AsyncClient mock: ConnectError on every call while down, then sendMessage succeeds."""
+
+    def __init__(self, message_id: int):
+        self.down = True
+        self.failed_calls = 0
+        self.sent_calls = 0
+        self.message_id = message_id
+        self.client = AsyncMock()
+        self.client.__aenter__ = AsyncMock(return_value=self.client)
+        self.client.__aexit__ = AsyncMock(return_value=False)
+        self.client.post = AsyncMock(side_effect=self._post)
+
+    async def _post(self, *args, **kwargs):
+        if self.down:
+            self.failed_calls += 1
+            raise httpx.ConnectError("network is unreachable")
+        self.sent_calls += 1
+        return _tg_ok(self.message_id)
+
+
+@needs_db
+@pytest.mark.parametrize("outage_seconds", [300, 600])
+def test_outage_of_minutes_ends_with_exactly_one_message(fresh_db, outage_seconds):
+    """The server loses the network for 5–10 minutes: /send answers 202, the worker keeps failing
+    with ConnectError, and after the network is back the message goes out exactly once.
+
+    Time is virtual: after every failed attempt the pause the row got (next_attempt_at − NOW())
+    is added to the outage clock and the row is made due at once. Jitter is pinned to its lower
+    bound (×0.5), the case that spends the most attempts inside the outage."""
+    key = _key()
+    telegram = _FlakyTelegram(message_id=3101)
+
+    async def check(pool):
+        first = await main.dispatch(_send(key))
+        assert first.status_code == 202 and _body(first)["queued"] is True
+        elapsed = 0.0
+        ticks = 0
+        while True:
+            row = await _row(pool, key)
+            if row["status"] != "pending":
+                break
+            pause = await pool.fetchval("SELECT EXTRACT(EPOCH FROM ($1::timestamptz - NOW()))", row["next_attempt_at"])
+            elapsed += max(float(pause), 0.0)
+            telegram.down = elapsed < outage_seconds
+            await pool.execute(
+                "UPDATE telegram_outbox SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1", row["id"],
+            )
+            assert await main._outbox_worker_tick() == 1
+            ticks += 1
+            assert ticks < outbox_worker.MAX_ATTEMPTS + 1
+
+        assert row["status"] == "sent", (row["status"], row["attempts"], elapsed)
+        assert row["message_id"] == 3101
+        assert row["attempts"] <= outbox_worker.MAX_ATTEMPTS
+        assert elapsed >= outage_seconds
+        # Nothing is left for the worker, and a repeat of /send by the backend sends nothing.
+        assert await main._outbox_worker_tick() == 0
+        dup = await main.dispatch(_send(key))
+        assert dup.status_code == 200 and _body(dup)["duplicate"] is True and _body(dup)["message_id"] == 3101
+
+    with patch("httpx.AsyncClient", return_value=telegram.client), \
+         patch("random.uniform", lambda low, high: low):
+        _run(fresh_db, check)
+    assert telegram.sent_calls == 1
+    assert telegram.failed_calls > 0
