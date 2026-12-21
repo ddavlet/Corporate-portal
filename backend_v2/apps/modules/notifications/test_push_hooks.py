@@ -6,7 +6,7 @@ Hooks only mark subscriptions; `_flush()` runs the per-minute cron pass that sen
 from datetime import date
 from decimal import Decimal
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
