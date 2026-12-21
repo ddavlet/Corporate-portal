@@ -1,4 +1,5 @@
 from django.conf import settings
+from django.core.validators import RegexValidator
 from django.db import models
 
 from apps.tenants.security import decrypt_secret, encrypt_secret
@@ -159,3 +160,53 @@ class TenantIntegrationConfig(models.Model):
     def get_telegram_oidc_client_secret(self) -> str:
         return decrypt_secret(self.telegram_oidc_client_secret_enc).strip()
 
+
+def _digits_validator(length: int) -> RegexValidator:
+    return RegexValidator(rf"\A[0-9]{{{length}}}\Z", f"Должно быть ровно {length} цифр.")
+
+
+class TenantRequisites(models.Model):
+    """
+    Legal and bank details of the company, as printed in documents. One legal entity per tenant.
+
+    `bank_account` is the settlement account shown to counterparties; balances and statements
+    live on `wallets.BankAccount` and are not linked to it. Do not add identity document data
+    of the director (passport number, PINFL, birth date) here.
+    """
+
+    tenant = models.OneToOneField(Tenant, on_delete=models.CASCADE, related_name="requisites")
+
+    full_name = models.CharField("Полное название", max_length=255, blank=True, default="")
+    short_name = models.CharField("Краткое название", max_length=255, blank=True, default="")
+    legal_form = models.CharField("Организационно-правовая форма", max_length=120, blank=True, default="")
+    inn = models.CharField("ИНН (STIR)", max_length=9, blank=True, default="", validators=[_digits_validator(9)])
+
+    region = models.CharField("Регион", max_length=120, blank=True, default="")
+    district = models.CharField("Район", max_length=120, blank=True, default="")
+    address = models.CharField("Адрес", max_length=500, blank=True, default="")
+    phone = models.CharField("Телефон компании", max_length=50, blank=True, default="")
+
+    ifut_code = models.CharField("ИФУТ (ОКЭД)", max_length=20, blank=True, default="")
+    okonx_code = models.CharField("ОКОНХ", max_length=20, blank=True, default="")
+    ktut_code = models.CharField("КТУТ (ОКПО)", max_length=20, blank=True, default="")
+
+    registration_date = models.DateField("Дата регистрации", null=True, blank=True)
+    registration_number = models.CharField("Номер регистрации", max_length=50, blank=True, default="")
+    registration_authority = models.CharField("Кем зарегистрировано", max_length=255, blank=True, default="")
+
+    bank_name = models.CharField("Название банка", max_length=255, blank=True, default="")
+    bank_mfo = models.CharField("МФО банка", max_length=5, blank=True, default="", validators=[_digits_validator(5)])
+    bank_account = models.CharField(
+        "Расчётный счёт", max_length=20, blank=True, default="", validators=[_digits_validator(20)]
+    )
+
+    director_name = models.CharField("ФИО руководителя", max_length=255, blank=True, default="")
+    director_position = models.CharField("Должность руководителя", max_length=120, blank=True, default="")
+
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "tenant_requisites"
+
+    def __str__(self) -> str:
+        return f"{self.tenant_id}::requisites"
