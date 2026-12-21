@@ -186,8 +186,8 @@ class ExchangeWindowTests(SimpleTestCase):
             (" ".join(job[:2]), next(job[i + 1] for i, w in enumerate(job) if w == "--mode")): job
             for job in jobs
         }
-        # Full runs at 07:00 (statements) and 07:30 (payroll, after the statements resolve batch tenants);
-        # daytime import never at 07:00, where it would take the run lock from the full run.
+        # Account list run at 07:00 (statements), full run at 07:30 (payroll, after the statements resolve batch tenants);
+        # daytime import never at 07:00, where it would take the run lock from the account list run.
         self.assertIn(("0 7", "nightly"), starts)
         self.assertIn(("30 7", "nightly"), starts)
         for (when, mode), job in starts.items():

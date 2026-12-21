@@ -1,4 +1,4 @@
-"""One Kapitalbank import run: daytime (today), nightly (account list + today + last 5 days), manual.
+"""One Kapitalbank import run: daytime (today), nightly (account list + today), manual.
 
 The nightly run attaches an account the bank lists for the first time right away (by its kind,
 tracked from today, so it is loaded the same night) and tells the owner about it.
@@ -6,7 +6,8 @@ tracked from today, so it is loaded the same night) and tells the owner about it
 Per enabled tenant and per LINKED account: fetch the statement of every day, create the
 missing rows (ingest is create-only and atomic per call), then alert. Alerts are sent
 outside any transaction and never fail the run. Today's balance is reconciled only after
-a self-heal re-fetch of the last days, so a back-dated document is not a false alarm.
+a self-heal re-fetch of the last RECHECK_DAYS_BACK days: past days are loaded only then (the
+weekend on Monday, back-dated documents), so a late document is not a false alarm.
 
 Every failure is isolated to its day, account or tenant and recorded; the bank login and
 password (and their Basic-auth token) never reach logs, SyncEvent rows or alert texts.
@@ -55,7 +56,7 @@ from .window import in_exchange_window, outside_window_warning
 
 logger = logging.getLogger(__name__)
 
-NIGHTLY_DAYS_BACK = 5
+RECHECK_DAYS_BACK = 5  # past days re-fetched when the balance differs; must cover a weekend
 DOWN_AFTER = timedelta(hours=1)
 LOCK_ID = 7_301_026
 
@@ -86,10 +87,8 @@ def default_client_factory(conn: KapitalbankConnection) -> KapitalbankClient:
 
 
 def days_for(mode: Mode, today: date, days: list[date] | None = None) -> list[date]:
-    if mode == "daytime":
+    if mode in SCHEDULED_MODES:
         return [today]
-    if mode == "nightly":
-        return [today - timedelta(days=n) for n in range(NIGHTLY_DAYS_BACK, -1, -1)]
     if mode == "manual":
         if not days:
             raise ValueError("manual mode requires days")
@@ -480,18 +479,10 @@ def _run_link(ctx: _Run, link: BankAccountLink, client, own_targets: set[str]) -
         _record_failures(ctx, link, failures)
 
 
-def _ordered_days(ctx: _Run) -> list[date]:
-    if ctx.mode != "nightly":
-        return list(ctx.days)
-    # Today first, so a broken past day never delays today's load and reconciliation.
-    past = sorted((d for d in ctx.days if d != ctx.today), reverse=True)
-    return ([ctx.today] if ctx.today in ctx.days else []) + past
-
-
 def _load_link(ctx: _Run, link: BankAccountLink, client, own_targets: set[str]) -> list[tuple[date | None, Exception]]:
     failures: list[tuple[date | None, Exception]] = []
     today: tuple[Statement, dict] | None = None
-    for day in _ordered_days(ctx):
+    for day in ctx.days:
         if not _tracked(link, day):
             continue
         _stop_if_paused(link.tenant_id)
@@ -619,16 +610,16 @@ def _reconcile(
         return
     bank = _q(statement.saldo_out)
     portal = _portal_balance(link)
-    if bank != portal:
+    if bank != portal or _opening_day_missed(ctx, link):
         logger.info(
-            "kapitalbank: account …%s balance differs (bank=%s portal=%s); re-fetching last %s days",
+            "kapitalbank: account …%s balance differs or its opening day is not loaded (bank=%s portal=%s); re-fetching last %s days",
             link.account_no[-4:],
             bank,
             portal,
-            NIGHTLY_DAYS_BACK,
+            RECHECK_DAYS_BACK,
         )
         recheck_failed = False
-        for n in range(NIGHTLY_DAYS_BACK, 0, -1):
+        for n in range(RECHECK_DAYS_BACK, 0, -1):
             day = ctx.today - timedelta(days=n)
             if not _tracked(link, day):
                 continue
@@ -657,6 +648,14 @@ def _reconcile(
     else:
         detail["reconcile"] = "match"
         _alert(ctx, kb_alerts.notify_resolved, link, now=ctx.now)
+
+
+def _opening_day_missed(ctx: _Run, link: BankAccountLink) -> bool:
+    """The tracking start day was never loaded (an account attached after the day's last run or at a
+    weekend): equal balances prove nothing then, both may be zero. Loading that day clears it."""
+    if link.track_from is None or link.opening_synced_at is not None:
+        return False
+    return ctx.today - timedelta(days=RECHECK_DAYS_BACK) <= link.track_from < ctx.today
 
 
 def _skip_reconcile(link: BankAccountLink, detail: dict, reason: str) -> None:

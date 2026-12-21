@@ -31,9 +31,9 @@ BASH_ENV=/etc/kolberg-cron.env
 # container run in Asia/Tashkent; the commands also refuse scheduled runs outside the window). One bank login
 # a day per bank login: the session (sid, 24 h) is stored on the connection; a refused login pauses every
 # connection on it (make kapitalbank-resume).
-# Statement import: full run at 07:00 on weekdays (account list, today + last 5 days: Monday loads Friday
-# to Sunday); daytime every 10 min on weekdays from 07:10 to 19:50 (07:00 is left to the full run: both
-# share one run lock).
+# Statement import: at 07:00 on weekdays with the bank account list, then daytime every 10 min from 07:10 to
+# 19:50 (07:00 is left to the account list run: both share one run lock). Each run loads today; the last 5 days
+# are re-fetched only when the portal balance differs from the bank (Monday loads Friday to Sunday this way).
 0 7 * * 1-5 root cd /app && python manage.py import_kapitalbank_statements --mode nightly >> /proc/1/fd/1 2>&1
 10-50/10 7 * * 1-5 root cd /app && python manage.py import_kapitalbank_statements --mode daytime >> /proc/1/fd/1 2>&1
 */10 8-19 * * 1-5 root cd /app && python manage.py import_kapitalbank_statements --mode daytime >> /proc/1/fd/1 2>&1

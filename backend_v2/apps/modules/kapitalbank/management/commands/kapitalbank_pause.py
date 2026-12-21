@@ -93,7 +93,7 @@ class Command(BaseCommand):
         self._print_links(locked)
         if options["resume"]:
             for link, since in resumed:
-                # The daytime and nightly runs fetch only recent days: older days of the pause need a manual load.
+                # Scheduled runs fetch today, and the last 5 days when the balance differs: older days need a manual load.
                 self.stdout.write(
                     f"Догрузить выписки счёта {link.account_no} за время паузы: make import-kapitalbank MODE=manual "
                     f"TENANT={conn.tenant.subdomain} DATE_FROM={since:%Y-%m-%d} DATE_TO=<сегодня>"

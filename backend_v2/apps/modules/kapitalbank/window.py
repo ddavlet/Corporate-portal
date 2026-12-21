@@ -1,8 +1,9 @@
 """Exchange window with Kapitalbank: Monday to Friday, 07:00–20:00 Tashkent (settings.TIME_ZONE).
 
 Scheduled runs (statement import daytime/nightly, payroll card hourly/nightly) send nothing to the
-bank outside it, whatever started them; no exchange at weekends (Monday's full run loads Friday to
-Sunday: runner.NIGHTLY_DAYS_BACK = 5). Manual runs are allowed with an explicit warning.
+bank outside it, whatever started them; no exchange at weekends (if the balance differs on Monday, the
+last runner.RECHECK_DAYS_BACK = 5 days are re-fetched, Friday to Sunday included). Manual runs are
+allowed with an explicit warning.
 """
 
 from __future__ import annotations
