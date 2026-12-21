@@ -1,6 +1,6 @@
 from django import forms
 from django.contrib import admin
-from django.db import transaction
+from django.db import router, transaction
 
 from apps.modules.registry import list_modules
 from apps.common.admin_labels import register_portal, set_portal_labels
@@ -9,6 +9,7 @@ from apps.tenants.models import (
     TenantIntegrationConfig,
     TenantMembership,
     TenantModuleConfig,
+    TenantRequisites,
     TenantUserRole,
 )
 from apps.tenants.shared_host import validate_subdomain_not_reserved
@@ -116,6 +117,38 @@ class TenantMembershipInline(admin.TabularInline):
     fields = ("user", "is_active")
 
 
+class DigitsField(forms.CharField):
+    """Numbers are pasted from documents with spaces ("310 000 001"); the model checks the length."""
+
+    def to_python(self, value):
+        return "".join(super().to_python(value).split())
+
+
+class TenantRequisitesForm(forms.ModelForm):
+    inn = DigitsField(label="ИНН (STIR)", required=False)
+    bank_mfo = DigitsField(label="МФО банка", required=False)
+    bank_account = DigitsField(label="Расчётный счёт", required=False)
+
+    class Meta:
+        model = TenantRequisites
+        exclude = ("tenant",)
+
+
+class TenantRequisitesInline(admin.StackedInline):
+    model = TenantRequisites
+    form = TenantRequisitesForm
+    can_delete = False
+    readonly_fields = ("updated_at",)
+    fieldsets = (
+        (None, {"fields": ("full_name", "short_name", "legal_form", "inn")}),
+        ("Адрес и телефон", {"fields": ("region", "district", "address", "phone")}),
+        ("Коды", {"fields": ("ifut_code", "okonx_code", "ktut_code")}),
+        ("Регистрация", {"fields": ("registration_date", "registration_number", "registration_authority")}),
+        ("Банк", {"fields": ("bank_name", "bank_mfo", "bank_account")}),
+        ("Руководитель", {"fields": ("director_name", "director_position", "updated_at")}),
+    )
+
+
 @admin.register(Tenant)
 class TenantAdmin(admin.ModelAdmin):
     form = TenantAdminForm
@@ -124,7 +157,7 @@ class TenantAdmin(admin.ModelAdmin):
     search_fields = ("subdomain", "name")
     ordering = ("subdomain",)
     # Roles: portal Settings ▸ Настройки пользователей (tenant admin).
-    inlines = [TenantMembershipInline]
+    inlines = [TenantRequisitesInline, TenantMembershipInline]
     fields = (
         "name",
         "subdomain",
@@ -136,6 +169,15 @@ class TenantAdmin(admin.ModelAdmin):
         "telegram_bot_username",
         "enabled_modules",
     )
+
+    def render_change_form(self, request, context, *args, **kwargs):
+        response = super().render_change_form(request, context, *args, **kwargs)
+        if request.method == "POST":
+            # The page is shown again because of errors, but TenantAdminForm.save(commit=False) has
+            # already written the tenant and its modules: undo that, nothing must be saved.
+            # Runs inside changeform_view's atomic block; the response renders after it.
+            transaction.set_rollback(True, using=router.db_for_write(self.model))
+        return response
 
 
 @admin.register(TenantUserRole)
@@ -160,6 +202,7 @@ class TenantIntegrationConfigAdmin(admin.ModelAdmin):
 
 
 set_portal_labels(Tenant, "Компания", "Компании")
+set_portal_labels(TenantRequisites, "Реквизиты компании", "Реквизиты компании")
 set_portal_labels(TenantMembership, "Участник компании", "Участники компании")
 set_portal_labels(TenantUserRole, "Роль пользователя", "Пользователи и роли")
 register_portal(TenantModuleConfig, "Модуль компании", "Модули компании", TenantModuleConfigAdmin)

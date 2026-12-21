@@ -64,8 +64,38 @@ def list_my_modules(tenant_id: int) -> list[dict[str, Any]]:
     ]
 
 
+_REQUISITES_FIELDS = (
+    "full_name",
+    "short_name",
+    "legal_form",
+    "inn",
+    "region",
+    "district",
+    "address",
+    "phone",
+    "ifut_code",
+    "okonx_code",
+    "ktut_code",
+    "registration_date",
+    "registration_number",
+    "registration_authority",
+    "bank_name",
+    "bank_mfo",
+    "bank_account",
+    "director_name",
+    "director_position",
+)
+
+
+def _tenant_requisites(tenant) -> dict[str, Any] | None:
+    from apps.tenants.models import TenantRequisites
+
+    row = TenantRequisites.objects.filter(tenant=tenant).values(*_REQUISITES_FIELDS).first()
+    return json_safe(row) if row and any(row.values()) else None
+
+
 def get_tenant_info(tenant_id: int) -> dict[str, Any]:
-    """Return public metadata for a tenant (admin or director only)."""
+    """Return tenant metadata and legal/bank requisites (admin or director only)."""
     _, tenant = require_admin_or_director(tenant_id)
 
     return {
@@ -76,6 +106,7 @@ def get_tenant_info(tenant_id: int) -> dict[str, Any]:
         "mcp_enabled": tenant.mcp_enabled,
         "telegram_otp_enabled": tenant.telegram_otp_enabled,
         "telegram_bot_username": tenant.telegram_bot_username,
+        "requisites": _tenant_requisites(tenant),
     }
 
 

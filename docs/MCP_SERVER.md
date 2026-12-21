@@ -210,8 +210,9 @@ Fields: `id`, `wallet_type` (`cash` / `bank` / `corporate_card`), `currency`, `o
 ### 7.8 Tenant configuration
 
 #### `get_tenant_info`
-Public tenant metadata.
-Fields: `id`, `name`, `subdomain`, `is_active`, `telegram_otp_enabled`, `telegram_bot_username`.
+Tenant metadata and the company's own requisites.
+Fields: `id`, `name`, `subdomain`, `is_active`, `mcp_enabled`, `telegram_otp_enabled`, `telegram_bot_username`, `requisites`.
+`requisites` is `null` until filled in Django admin (company card), otherwise: `full_name`, `short_name`, `legal_form`, `inn`, `region`, `district`, `address`, `phone`, `ifut_code`, `okonx_code`, `ktut_code`, `registration_date`, `registration_number`, `registration_authority`, `bank_name`, `bank_mfo`, `bank_account`, `director_name`, `director_position`.
 
 #### `list_module_configs`
 Every module's enable/disable flag for the company.

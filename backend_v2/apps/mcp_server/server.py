@@ -1609,7 +1609,10 @@ def list_my_notes(
 
 @tool(access=Access.admin_or_director(), read_only=True)
 def get_tenant_info(tenant_id: int) -> dict:
-    """Get public metadata for a tenant.
+    """Get tenant metadata and the company's own legal requisites.
+
+    `requisites` holds the legal name, INN, address, registration data, bank details
+    and director of the company itself (not of a vendor); null when not filled in.
     """
     try:
         return cfg_tools.get_tenant_info(tenant_id=tenant_id)
