@@ -459,7 +459,7 @@ class ResendRequestCardTests(_AssistantTestBase):
         result = self._resend(req, approval)
 
         self.assertEqual(result, {"ok": True, "approval_id": approval.id, "request_id": req.id, "resend_count": 1})
-        approval.telegram_message.refresh_from_db()
+        approval.refresh_from_db()  # the approval moves to the TelegramMessage of the new card
         self.assertEqual(approval.telegram_message.message_id, 6001)
         log = self._logs().get()
         self.assertEqual(log.result, AssistantActionLog.RESULT_OK)

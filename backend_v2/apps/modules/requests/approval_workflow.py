@@ -146,10 +146,13 @@ def route_request_approvals(*, request_obj: Request) -> None:
     """
     Status-driven orchestration:
     - work only on approvals for current request.status step,
-    - send only pending + unsent rows for that step,
+    - send only pending + unsent rows for that step (after commit, outside the transaction),
     - move status forward when the current step has no pending rows.
+
+    A notification step stays pending until its card is delivered: `bind_approval_card` approves
+    it and calls this function again after commit, which sends the next step.
     """
-    from apps.modules.telegram_approvals.services import dispatch_pending_approvals, refresh_request_messages
+    from apps.modules.telegram_approvals.services import refresh_request_messages, schedule_pending_approvals_dispatch
 
     with transaction.atomic():
         locked = Request.objects.select_for_update().get(pk=request_obj.pk)
@@ -161,7 +164,7 @@ def route_request_approvals(*, request_obj: Request) -> None:
                 return
 
             if locked.status == Request.STATUS_APPROVED:
-                dispatch_pending_approvals(
+                schedule_pending_approvals_dispatch(
                     request_obj=locked,
                     step_type=Approval.STEP_TYPE_PAYMENT,
                 )
@@ -177,21 +180,8 @@ def route_request_approvals(*, request_obj: Request) -> None:
                 decision=Approval.DECISION_PENDING,
             ).exists()
             if has_pending_on_step:
-                step_approvals = list(
-                    find_approvals(request_obj=locked, step=current_step, decision=Approval.DECISION_PENDING)
-                    .select_related("approver_user")
-                )
-                dispatch_pending_approvals(request_obj=locked, step=current_step)
-                still_pending = find_approvals(
-                    request_obj=locked,
-                    step=current_step,
-                    decision=Approval.DECISION_PENDING,
-                ).exists()
-                if still_pending:
-                    return
-                _recalculate_request_status(locked)
-                locked.refresh_from_db()
-                continue
+                schedule_pending_approvals_dispatch(request_obj=locked, step=current_step)
+                return
 
             next_status = _status_for_progress_step(current_step + 1) or Request.STATUS_APPROVED
             if locked.status == next_status:

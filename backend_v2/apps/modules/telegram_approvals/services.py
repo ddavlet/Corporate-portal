@@ -17,7 +17,14 @@ from urllib3.exceptions import NewConnectionError
 from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
 from apps.modules.requests.models import Approval, Request
 from apps.modules.requests.payment_step_guards import payment_step_suppression_reason
-from apps.modules.telegram_approvals.delivery_keys import key_base, make_delivery_key, new_event_nonce
+from apps.modules.telegram_approvals.delivery_keys import (
+    REQ_APPROVAL_KIND,
+    approval_card_key,
+    approval_resend_key,
+    key_base,
+    make_delivery_key,
+    new_event_nonce,
+)
 from apps.modules.telegram_approvals.models import (
     Notification,
     TelegramChatRegistry,
@@ -760,31 +767,13 @@ class TelegramDispatcher:
         Returns the updated ``message`` on success, or ``None`` if the new send fails
         (in which case the deactivation of the old card is still best-effort).
         """
-        old_message_id = message.message_id
-
         # Step 1: deactivate old card (best-effort; even if this fails we proceed).
-        deact_payload = build_gateway_payload(
+        self._deactivate_for_resend(
+            message,
             action=action_deactivate,
-            tenant_id=getattr(self.tenant, "id", None),
-            recipient_id=message.recipient_id,
-            bot_token=self.bot_token,
-            message_text=text,
+            text=text,
             approval_id=approval_id,
             request_id=request_id,
-            message_id=old_message_id,
-            buttons=[],
-        )
-        deact_response = self._post(deact_payload)
-        self._record(
-            message=message,
-            action=TelegramMessageHistory.ACTION_RESEND_OLD,
-            message_id=old_message_id,
-            text=text,
-            buttons=[],
-            request_payload=deact_payload,
-            response_payload=deact_response,
-            success=deact_response is not None,
-            error_message="" if deact_response is not None else "Deactivation request failed (best-effort).",
             actor_user=actor_user,
         )
 
@@ -830,6 +819,117 @@ class TelegramDispatcher:
         message.last_resend_at = now
         return message
 
+    def _deactivate_for_resend(
+        self,
+        message: TelegramMessage,
+        *,
+        action: str,
+        text: str,
+        approval_id: int | str | None,
+        request_id: int | str | None,
+        actor_user,
+    ) -> None:
+        """Drop the buttons of the card being re-sent and write its resend_old history row."""
+        deact_payload = build_gateway_payload(
+            action=action,
+            tenant_id=getattr(self.tenant, "id", None),
+            recipient_id=message.recipient_id,
+            bot_token=self.bot_token,
+            message_text=text,
+            approval_id=approval_id,
+            request_id=request_id,
+            message_id=message.message_id,
+            buttons=[],
+        )
+        deact_response = self._post(deact_payload)
+        self._record(
+            message=message,
+            action=TelegramMessageHistory.ACTION_RESEND_OLD,
+            message_id=message.message_id,
+            text=text,
+            buttons=[],
+            request_payload=deact_payload,
+            response_payload=deact_response,
+            success=deact_response is not None,
+            error_message="" if deact_response is not None else "Deactivation request failed (best-effort).",
+            actor_user=actor_user,
+        )
+
+    def deliver_resend(
+        self,
+        message: TelegramMessage,
+        *,
+        action_deactivate: str,
+        action_send: str,
+        text: str,
+        idempotency_key: str,
+        kind: str,
+        binder: str,
+        link=None,
+        buttons: list | None = None,
+        approval_id: int | str | None = None,
+        request_id: int | str | None = None,
+        actor_user=None,
+    ) -> DeliveryOutcome:
+        """Keyed variant of ``resend``: deactivate the card, ``deliver`` a new one with
+        ``idempotency_key`` and write the resend_new history row on ``message`` for every attempt.
+
+        ``message`` itself is not changed: the ``binder`` moves the domain object to the new
+        TelegramMessage. Blocks on the gateway: do not call it inside transaction.atomic().
+        """
+        self._deactivate_for_resend(
+            message,
+            action=action_deactivate,
+            text=text,
+            approval_id=approval_id,
+            request_id=request_id,
+            actor_user=actor_user,
+        )
+        outcome = self.deliver(
+            action=action_send,
+            recipient_id=message.recipient_id,
+            text=text,
+            idempotency_key=idempotency_key,
+            kind=kind,
+            buttons=buttons,
+            link=link,
+            binder=binder,
+            external_user_id=message.external_user_id,
+            approval_id=approval_id,
+            request_id=request_id,
+        )
+        new_message = outcome.telegram_message
+        send_ok = outcome.outcome == OUTCOME_SENT and new_message is not None
+        if send_ok:
+            error_message = ""
+        elif outcome.outcome == OUTCOME_QUEUED:
+            error_message = "Queued in the messaging gateway, the card is delivered later."
+        else:
+            error_message = outcome.result.error or "Gateway did not return a new message_id."
+        self._record(
+            message=message,
+            action=TelegramMessageHistory.ACTION_RESEND_NEW,
+            message_id=new_message.message_id if send_ok else None,
+            text=text,
+            buttons=normalize_gateway_buttons(buttons or []),
+            request_payload=build_gateway_payload(
+                action=action_send,
+                tenant_id=getattr(self.tenant, "id", None),
+                recipient_id=message.recipient_id,
+                bot_token=self.bot_token,
+                message_text=text,
+                approval_id=approval_id,
+                request_id=request_id,
+                buttons=buttons or [],
+            )
+            | {"idempotency_key": idempotency_key},
+            response_payload=outcome.result.data,
+            success=send_ok,
+            error_message=error_message,
+            actor_user=actor_user,
+        )
+        return outcome
+
     def deliver(
         self,
         *,
@@ -853,6 +953,8 @@ class TelegramDispatcher:
         nothing. Any other outcome creates no TelegramMessage. The request always carries
         ``idempotency_key`` (an ad-hoc nonce key when none is given) and outcomes other than
         sent/skipped are written to the TelegramDelivery journal. An explicit key must start with ``t{tenant.id}:``.
+        With a ``binder`` the message is NOT wired to ``link`` here: the caller runs the binder on
+        ``sent`` (and the reconcile job runs it for a journal row), so its checks (stale card) apply.
         Blocks on the gateway: do not call it inside transaction.atomic() or an HTTP request.
         """
         validate_delivery_binder(binder)
@@ -875,26 +977,16 @@ class TelegramDispatcher:
         sent_payload = dict(payload, idempotency_key=key)
         message = None
         if result.outcome == OUTCOME_SENT and result.message_id is not None:
-            message = self._persisted_message(key=key, result=result, recipient_id=recipient_id)
-            if message is None:
-                message = TelegramMessage.objects.create(
-                    tenant=self.tenant,
-                    recipient_id=str(recipient_id or ""),
-                    external_user_id=external_user_id,
-                    message_id=result.message_id,
-                    sent_at=timezone.now(),
-                )
-                self._link(link, message)
-                self._record(
-                    message=message,
-                    action=TelegramMessageHistory.ACTION_SEND,
-                    message_id=result.message_id,
-                    text=text,
-                    buttons=normalize_gateway_buttons(buttons or []),
-                    request_payload=sent_payload,
-                    response_payload=result.data,
-                    success=True,
-                )
+            message = self.persist_sent_message(
+                key=key,
+                result=result,
+                recipient_id=recipient_id,
+                external_user_id=external_user_id,
+                text=text,
+                buttons=buttons,
+                sent_payload=sent_payload,
+                link=None if binder else link,
+            )
         if result.outcome != OUTCOME_SKIPPED:
             self._journal_delivery(
                 key=key,
@@ -909,6 +1001,43 @@ class TelegramDispatcher:
                 binder=binder,
             )
         return DeliveryOutcome(outcome=result.outcome, telegram_message=message, result=result)
+
+    def persist_sent_message(
+        self,
+        *,
+        key: str,
+        result: GatewayResult,
+        recipient_id,
+        external_user_id: int | None,
+        text: str,
+        buttons: list | None,
+        sent_payload: dict,
+        link=None,
+    ) -> TelegramMessage:
+        """The TelegramMessage of a keyed send that returned message_id: the one already saved for
+        the key, or a new row with its send history (wired to ``link`` when given)."""
+        message = self._persisted_message(key=key, result=result, recipient_id=recipient_id)
+        if message is not None:
+            return message
+        message = TelegramMessage.objects.create(
+            tenant=self.tenant,
+            recipient_id=str(recipient_id or ""),
+            external_user_id=external_user_id,
+            message_id=result.message_id,
+            sent_at=timezone.now(),
+        )
+        self._link(link, message)
+        self._record(
+            message=message,
+            action=TelegramMessageHistory.ACTION_SEND,
+            message_id=result.message_id,
+            text=text,
+            buttons=normalize_gateway_buttons(buttons or []),
+            request_payload=sent_payload,
+            response_payload=result.data,
+            success=True,
+        )
+        return message
 
     def _persisted_message(self, *, key: str, result: GatewayResult, recipient_id) -> TelegramMessage | None:
         """The TelegramMessage already saved for ``key`` (a repeat answered 200 duplicate), or None."""
@@ -1050,64 +1179,177 @@ def current_pending_step_approvals_count(*, request_obj: Request) -> int:
     ).count()
 
 
-@transaction.atomic
-def dispatch_pending_approvals(*, request_obj: Request, step: int | None = None, step_type: str | None = None) -> int:
-    locked = Request.objects.select_for_update(of=("self",)).select_related("contract_ref", "vendor_ref").get(pk=request_obj.pk)
-    current_step = step or _current_pending_step(locked)
-    if current_step is None:
-        return 0
-    approvals_qs = Approval.objects.select_for_update().filter(
-        request_id=locked.pk,
-        step=current_step,
+APPROVAL_CARD_BINDER = "apps.modules.telegram_approvals.binders.bind_approval_card"
+RESEND_CARD_BINDER = "apps.modules.telegram_approvals.binders.bind_resend_card"
+_DELIVERY_WAITING_STATUSES = (TelegramDelivery.STATUS_QUEUED, TelegramDelivery.STATUS_FAILED_TEMPORARY)
+
+
+def approval_card_delivery_key(approval: Approval, *, tenant_id: int) -> str:
+    """Current idempotency key of the approval card (generation = resolved rows of its key base)."""
+    base = key_base(approval_card_key(tenant_id, approval.pk, approval.approver_recipient_id, 0))
+    generation = TelegramDelivery.objects.filter(
+        key_base=base, status=TelegramDelivery.STATUS_RESOLVED
+    ).count()
+    return approval_card_key(tenant_id, approval.pk, approval.approver_recipient_id, generation)
+
+
+def blocking_delivery(*, key: str, now=None) -> TelegramDelivery | None:
+    """The journal row that forbids a new send of ``key`` right now, or None.
+
+    failed_permanent waits for an admin (``--retry-failed``) or a new recipient; queued and
+    failed_temporary wait for their ``next_check_at`` (the reconcile job repeats them).
+    """
+    row = TelegramDelivery.objects.filter(idempotency_key=key).first()
+    if row is None:
+        return None
+    if row.status == TelegramDelivery.STATUS_FAILED_PERMANENT:
+        return row
+    now = now or timezone.now()
+    if row.status in _DELIVERY_WAITING_STATUSES and row.next_check_at is not None and row.next_check_at > now:
+        return row
+    return None
+
+
+def approval_card_dispatch_blocked(approval: Approval, *, tenant_id: int, now=None) -> bool:
+    key = approval_card_delivery_key(approval, tenant_id=tenant_id)
+    return blocking_delivery(key=key, now=now) is not None
+
+
+def unsent_card_approvals(*, request_obj: Request, step: int, step_type: str | None = None):
+    """Pending approvals of ``step`` that should get a card and have none yet (queryset).
+
+    The one selection for the dispatch (phase A) and the re-send jobs: a payment step that
+    another module took out of the flow (payroll portal payout) never gets a card.
+    """
+    approvals_qs = Approval.objects.filter(
+        request_id=request_obj.pk,
+        step=step,
         decision=Approval.DECISION_PENDING,
         telegram_message__isnull=True,
         approver_recipient_id__isnull=False,
     )
     if step_type is not None:
         approvals_qs = approvals_qs.filter(step_type=step_type)
-    if payment_step_suppression_reason(request_obj=locked):
+    if payment_step_suppression_reason(request_obj=request_obj):
         approvals_qs = approvals_qs.exclude(step_type=Approval.STEP_TYPE_PAYMENT)
-    approvals = list(approvals_qs.select_related("approver_user").order_by("id"))
-    if not approvals:
+    return approvals_qs
+
+
+@dataclass(frozen=True)
+class _ApprovalCardJob:
+    approval: Approval
+    key: str
+    text: str
+    buttons: list
+
+
+def _collect_approval_card_jobs(
+    *, request_obj: Request, step: int | None, step_type: str | None
+) -> tuple[Request | None, list[_ApprovalCardJob]]:
+    """Phase A: pick the unsent cards of the step under a short row lock and render them."""
+    with transaction.atomic():
+        locked = (
+            Request.objects.select_for_update(of=("self",))
+            .select_related("tenant", "contract_ref", "vendor_ref")
+            .get(pk=request_obj.pk)
+        )
+        if locked.status in {Request.STATUS_REJECTED, Request.STATUS_PAYED}:
+            return locked, []
+        current_step = step or _current_pending_step(locked)
+        if current_step is None:
+            return locked, []
+        approvals_qs = unsent_card_approvals(
+            request_obj=locked, step=current_step, step_type=step_type
+        ).select_for_update(of=("self",))
+        now = timezone.now()
+        jobs: list[_ApprovalCardJob] = []
+        for approval in approvals_qs.select_related("approver_user").order_by("id"):
+            key = approval_card_delivery_key(approval, tenant_id=locked.tenant_id)
+            blocker = blocking_delivery(key=key, now=now)
+            if blocker is not None:
+                logger.info(
+                    "dispatch_pending_approvals: card waits in the delivery journal approval_id=%s key=%s status=%s",
+                    approval.pk,
+                    key,
+                    blocker.status,
+                )
+                continue
+            include_buttons = approval.step_type != Approval.STEP_TYPE_NOTIFICATION
+            jobs.append(
+                _ApprovalCardJob(
+                    approval=approval,
+                    key=key,
+                    text=build_approval_message(request_obj=locked, approval=approval),
+                    buttons=_buttons(approval=approval) if include_buttons else [],
+                )
+            )
+        return locked, jobs
+
+
+def dispatch_pending_approvals(*, request_obj: Request, step: int | None = None, step_type: str | None = None) -> int:
+    """Send the unsent cards of the current (or given) step; returns how many went out at once.
+
+    A: short transaction with row locks picks the cards (no HTTP); B: ``deliver`` with the card key
+    outside any transaction; C: ``bind_approval_card`` links each card that came back with a
+    message_id. Queued and failed cards are left to the journal (reconcile job, auto-redispatch).
+    Called after commit (``schedule_pending_approvals_dispatch``): never inside transaction.atomic().
+    """
+    from apps.modules.telegram_approvals.binders import bind_approval_card
+
+    locked, jobs = _collect_approval_card_jobs(request_obj=request_obj, step=step, step_type=step_type)
+    if not jobs:
         return 0
     dispatcher = TelegramDispatcher(locked.tenant)
     send_action = get_requests_messaging_gateway_settings(tenant=locked.tenant).send_action
     sent_count = 0
-    for approval in approvals:
-        message_text = build_approval_message(request_obj=locked, approval=approval)
-        include_buttons = approval.step_type != Approval.STEP_TYPE_NOTIFICATION
-        try:
-            message = dispatcher.send(
-                action=send_action,
-                recipient_id=approval.approver_recipient_id,
-                text=message_text,
-                buttons=_buttons(approval=approval) if include_buttons else [],
-                link=approval,
-                external_user_id=approval.approver_external_user_id,
-                approval_id=approval.id,
-                request_id=approval.request_id,
-                require_message_id=True,
-            )
-        except TelegramDispatchMissingMessageId:
+    for job in jobs:
+        approval = job.approval
+        outcome = dispatcher.deliver(
+            action=send_action,
+            recipient_id=approval.approver_recipient_id,
+            text=job.text,
+            idempotency_key=job.key,
+            kind=REQ_APPROVAL_KIND,
+            buttons=job.buttons,
+            link=approval,
+            binder=APPROVAL_CARD_BINDER,
+            external_user_id=approval.approver_external_user_id,
+            approval_id=approval.id,
+            request_id=approval.request_id,
+        )
+        if outcome.outcome != OUTCOME_SENT:
+            # Queued / failed: deliver() wrote the journal row, reconcile and auto-redispatch finish it.
+            continue
+        if outcome.telegram_message is None:
             logger.error(
                 "dispatch_pending_approvals: gateway responded without message_id approval_id=%s request_id=%s",
                 approval.id,
                 approval.request_id,
             )
             continue
-        if message is None:
-            # Gateway unreachable — leave this approver for a later dispatch.
-            continue
         sent_count += 1
-        if approval.step_type == Approval.STEP_TYPE_NOTIFICATION:
-            Approval.objects.filter(
-                pk=approval.pk,
-                decision=Approval.DECISION_PENDING,
-            ).update(
-                decision=Approval.DECISION_APPROVED,
-                decided_at=timezone.now(),
+        try:
+            bind_approval_card(approval, outcome.telegram_message)
+        except Exception:
+            logger.exception(
+                "dispatch_pending_approvals: binding the card failed approval_id=%s key=%s", approval.id, job.key
             )
     return sent_count
+
+
+def schedule_pending_approvals_dispatch(
+    *, request_obj: Request, step: int | None = None, step_type: str | None = None
+) -> None:
+    """Run ``dispatch_pending_approvals`` after the current transaction commits (dropped on rollback)."""
+    request_pk = request_obj.pk
+
+    def _dispatch_after_commit() -> None:
+        current = Request.objects.filter(pk=request_pk).first()
+        if current is None:
+            return
+        dispatch_pending_approvals(request_obj=current, step=step, step_type=step_type)
+
+    transaction.on_commit(_dispatch_after_commit, robust=True)
 
 
 def edit_approval_message(*, approval: Approval, request_context: Request | None = None) -> bool:
@@ -1180,69 +1422,95 @@ RESEND_MAX = 3
 RESEND_COOLDOWN_SECONDS = 10
 
 
-@transaction.atomic
 def resend_approval_card(*, approval_pk: int, actor_user) -> TelegramMessage | None:
     """
     Re-send one approval card:
-    1. Guards: approval PENDING, has a card, resend_count < 3, cooldown >= 10s.
-    2. Deactivates old card + sends new one via TelegramDispatcher.resend().
-    3. The same TelegramMessage row is kept; only message_id mutates.
+    1. Under a short lock of the approval: guards (PENDING, has a card, resend_count plus the
+       attempts already made on this card < 3, cooldown >= 10s), the attempt number and the
+       cooldown is reserved on the card.
+    2. Outside the transaction: the old card is deactivated and the new one is delivered with
+       the key ``req-approval:{approval}:tm:{tm_pk}:resend:{n}`` (history on the old card).
+    3. ``bind_resend_card`` moves the approval to the new TelegramMessage (resend_count + 1).
 
-    Returns the updated TelegramMessage on success, or None on gateway failure.
-    On gateway failure we deliberately return (not raise) so the transaction commits
-    the resend_old/resend_new history rows — the failed attempt must stay visible for
-    debugging. The caller turns a None result into an HTTP error.
+    Returns the approval's new TelegramMessage on success, the current one when the gateway
+    queued the card (it is bound by the reconcile job later), or None on gateway failure.
+    History rows of a failed attempt stay; the caller turns None into an HTTP error.
     """
     from rest_framework.exceptions import Throttled
 
-    # Lock only the approval row (of=("self",)) to serialize concurrent resends on the
-    # same card without FOR-UPDATE-locking the joined request/vendor/contract/tenant/user rows.
-    # One Approval ⇆ one TelegramMessage (OneToOne), so the approval lock is sufficient.
-    approval = (
-        Approval.objects
-        .select_for_update(of=("self",))
-        .select_related(
-            "telegram_message",
-            "request", "request__tenant",
-            "request__vendor_ref", "request__contract_ref",
-            "approver_user",
+    from apps.modules.telegram_approvals.binders import BIND_STALE, bind_resend_card
+
+    with transaction.atomic():
+        # Lock only the approval row (of=("self",)) to serialize concurrent resends on the
+        # same card without FOR-UPDATE-locking the joined request/vendor/contract/tenant/user rows.
+        approval = (
+            Approval.objects
+            .select_for_update(of=("self",))
+            .select_related(
+                "telegram_message",
+                "request", "request__tenant",
+                "request__vendor_ref", "request__contract_ref",
+                "approver_user",
+            )
+            .get(pk=approval_pk)
         )
-        .get(pk=approval_pk)
-    )
 
-    if approval.decision != Approval.DECISION_PENDING:
-        raise ValidationError({"detail": "Согласование уже завершено."})
+        if approval.decision != Approval.DECISION_PENDING:
+            raise ValidationError({"detail": "Согласование уже завершено."})
 
-    tm = approval.telegram_message
-    if tm is None:
-        raise ValidationError({"detail": "Telegram-сообщение ещё не было отправлено для этого согласования."})
+        tm = approval.telegram_message
+        if tm is None:
+            raise ValidationError({"detail": "Telegram-сообщение ещё не было отправлено для этого согласования."})
 
-    if tm.resend_count >= RESEND_MAX:
-        raise ValidationError({"detail": f"Достигнут лимит переотправок ({RESEND_MAX})."})
+        # Every attempt on this card counts, not only the ones that moved the approval to a new card:
+        # a queued (202) or failed attempt is repeated by the reconcile job and may still arrive.
+        previous_attempts = TelegramMessageHistory.objects.filter(
+            telegram_message=tm, action=TelegramMessageHistory.ACTION_RESEND_NEW
+        ).count()
+        if tm.resend_count + previous_attempts >= RESEND_MAX:
+            raise ValidationError({"detail": f"Достигнут лимит переотправок ({RESEND_MAX})."})
 
-    now = timezone.now()
-    if tm.last_resend_at is not None:
-        elapsed = (now - tm.last_resend_at).total_seconds()
-        if elapsed < RESEND_COOLDOWN_SECONDS:
-            wait = int(RESEND_COOLDOWN_SECONDS - elapsed) + 1
-            raise Throttled(wait=wait)
+        now = timezone.now()
+        if tm.last_resend_at is not None:
+            elapsed = (now - tm.last_resend_at).total_seconds()
+            if elapsed < RESEND_COOLDOWN_SECONDS:
+                wait = int(RESEND_COOLDOWN_SECONDS - elapsed) + 1
+                raise Throttled(wait=wait)
 
-    req = approval.request
-    settings_obj = get_requests_messaging_gateway_settings(tenant=req.tenant)
-    dispatcher = TelegramDispatcher(req.tenant)
+        attempt = previous_attempts + 1
+        # The cooldown starts with the attempt: HTTP runs after this lock is released.
+        TelegramMessage.objects.filter(pk=tm.pk).update(last_resend_at=now)
+        req = approval.request
+        settings_obj = get_requests_messaging_gateway_settings(tenant=req.tenant)
+        text = build_approval_message(request_obj=req, approval=approval)
+        buttons = _buttons(approval=approval)
+        key = approval_resend_key(req.tenant_id, approval.pk, tm.pk, attempt)
 
-    # Returns None on gateway failure; we propagate None so the committed transaction
-    # keeps the history rows that dispatcher.resend() just wrote.
-    return dispatcher.resend(
+    outcome = TelegramDispatcher(req.tenant).deliver_resend(
         tm,
         action_deactivate=settings_obj.edit_action,
         action_send=settings_obj.send_action,
-        text=build_approval_message(request_obj=req, approval=approval),
-        buttons=_buttons(approval=approval),
+        text=text,
+        idempotency_key=key,
+        kind=REQ_APPROVAL_KIND,
+        binder=RESEND_CARD_BINDER,
+        link=approval,
+        buttons=buttons,
         approval_id=approval.id,
         request_id=approval.request_id,
         actor_user=actor_user,
     )
+    if outcome.outcome == OUTCOME_QUEUED:
+        logger.info("resend_approval_card: card queued in the gateway approval_id=%s key=%s", approval.pk, key)
+        tm.refresh_from_db()
+        return tm
+    if outcome.outcome != OUTCOME_SENT or outcome.telegram_message is None:
+        return None
+    if bind_resend_card(approval, outcome.telegram_message) == BIND_STALE:
+        return None
+    new_message = outcome.telegram_message
+    new_message.refresh_from_db()
+    return new_message
 
 
 # ── Event log helpers ─────────────────────────────────────────────────────────

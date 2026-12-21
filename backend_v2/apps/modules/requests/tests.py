@@ -613,14 +613,16 @@ class RequestApprovalsTests(APITestCase):
             res.data[0]["request"]["description"], "Оплата материалов для склада"
         )
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_notification_step_dispatches_without_buttons_and_auto_approves(self, gateway_mock):
-        # TelegramDispatcher.send creates a TelegramMessage and links it to the approval
+        # TelegramDispatcher.deliver answers "sent" with a new TelegramMessage; the card binder
+        # links it to the approval and auto-approves the notification step.
         from apps.modules.telegram_approvals.models import TelegramMessage
+        from apps.modules.telegram_approvals.services import OUTCOME_SENT, DeliveryOutcome, GatewayResult
         from django.utils import timezone
 
         call_count = [0]
-        def mock_send(**kwargs):
+        def mock_deliver(**kwargs):
             call_count[0] += 1
             tm = TelegramMessage.objects.create(
                 tenant=self.tenant,
@@ -629,13 +631,12 @@ class RequestApprovalsTests(APITestCase):
                 message_id=900 + call_count[0],
                 sent_at=timezone.now(),
             )
-            # Link to approval if provided
-            link = kwargs.get("link")
-            if link is not None:
-                link.telegram_message = tm
-                link.save(update_fields=["telegram_message"])
-            return tm
-        gateway_mock.side_effect = mock_send
+            return DeliveryOutcome(
+                outcome=OUTCOME_SENT,
+                telegram_message=tm,
+                result=GatewayResult(outcome=OUTCOME_SENT, message_id=tm.message_id),
+            )
+        gateway_mock.side_effect = mock_deliver
         pt_cfg = RequestApprovalPaymentTypeConfig.objects.get(
             config__tenant=self.tenant, payment_type="Наличные"
         )
@@ -658,7 +659,8 @@ class RequestApprovalsTests(APITestCase):
         self.other_approver.telegram_from_id = 444
         self.other_approver.save(update_fields=["telegram_chat_id", "telegram_from_id"])
 
-        req_data = self._create_request()
+        with self.captureOnCommitCallbacks(execute=True):
+            req_data = self._create_request()
         request_id = req_data["id"]
         notif = Approval.objects.get(request_id=request_id, step=1, approver_user=self.approver)
         serial = Approval.objects.get(request_id=request_id, step=2, approver_user=self.other_approver)
@@ -915,17 +917,18 @@ class RequestApprovalsTests(APITestCase):
                 "apps.modules.telegram_approvals.services.dispatch_pending_approvals",
                 return_value=0,
             ) as mock_dispatch:
-                res = self.client.post(
-                    f"/api/requests/{request_id}/approvals/",
-                    {
-                        "step": 2,
-                        "step_type": Approval.STEP_TYPE_SERIAL,
-                        "decision": Approval.DECISION_PENDING,
-                        "approver_user": self.other_approver.id,
-                    },
-                    format="json",
-                    HTTP_HOST=self.host,
-                )
+                with self.captureOnCommitCallbacks(execute=True):
+                    res = self.client.post(
+                        f"/api/requests/{request_id}/approvals/",
+                        {
+                            "step": 2,
+                            "step_type": Approval.STEP_TYPE_SERIAL,
+                            "decision": Approval.DECISION_PENDING,
+                            "approver_user": self.other_approver.id,
+                        },
+                        format="json",
+                        HTTP_HOST=self.host,
+                    )
         self.assertEqual(res.status_code, 201, res.content)
         mock_refresh.assert_called_once()
         mock_dispatch.assert_called_once()
@@ -970,9 +973,20 @@ class RequestApprovalsTests(APITestCase):
         approval.telegram_message = tm
         approval.save(update_fields=["telegram_message"])
 
+        new_tm = TelegramMessage.objects.create(
+            tenant=self.tenant,
+            recipient_id=tm.recipient_id,
+            message_id=8011,
+            sent_at=timezone.now(),
+        )
+
+        from apps.modules.telegram_approvals.services import OUTCOME_SENT, DeliveryOutcome, GatewayResult
+
         self.client.force_authenticate(self.director)
-        with patch("apps.modules.telegram_approvals.services.TelegramDispatcher.resend") as mock_resend:
-            mock_resend.return_value = tm
+        with patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver_resend") as mock_resend:
+            mock_resend.return_value = DeliveryOutcome(
+                outcome=OUTCOME_SENT, telegram_message=new_tm, result=GatewayResult(outcome=OUTCOME_SENT, message_id=8011)
+            )
             res = self.client.post(
                 f"/api/requests/{request_id}/approvals/{approval.id}/resend/",
                 {},
@@ -980,6 +994,8 @@ class RequestApprovalsTests(APITestCase):
                 HTTP_HOST=self.host,
             )
         self.assertEqual(res.status_code, 200, res.content)
+        approval.refresh_from_db()
+        self.assertEqual(approval.telegram_message_id, new_tm.pk)
 
     def test_resend_card_blocked_after_3(self):
         req_data = self._create_request()
@@ -1006,8 +1022,8 @@ class RequestApprovalsTests(APITestCase):
         self.assertIn("лимит", res.data.get("detail", "").lower())
 
     def test_resend_gateway_failure_preserves_history(self):
-        """Regression: a failed resend must NOT roll back its history rows (the @transaction.atomic
-        in resend_approval_card returns None instead of raising, so the failed attempt stays visible)."""
+        """Regression: a failed resend must NOT roll back its history rows (resend_approval_card
+        returns None instead of raising, so the failed attempt stays visible)."""
         from unittest.mock import patch as _patch
         from apps.modules.telegram_approvals.models import TelegramMessageHistory
         from apps.modules.telegram_approvals.services import TelegramDispatcher, resend_approval_card
@@ -1101,23 +1117,25 @@ class RequestApprovalsTests(APITestCase):
         from apps.modules.requests.approval_workflow import confirm_approval_by_id
 
         with patch(
-            "apps.modules.telegram_approvals.services.TelegramDispatcher.send",
+            "apps.modules.telegram_approvals.services.TelegramDispatcher.deliver",
             return_value=MagicMock(),
         ) as mock_dispatch:
-            req_data = self._create_request()
+            with self.captureOnCommitCallbacks(execute=True):
+                req_data = self._create_request()
             mock_dispatch.reset_mock()
             request_id = req_data["id"]
             step1_approval = Approval.objects.get(
                 request_id=request_id, approver_user=self.approver, step=1
             )
-            confirm_approval_by_id(
-                tenant=self.tenant,
-                approval_id=step1_approval.id,
-                request_id=request_id,
-                approver_user_id=self.approver.id,
-                decision=Approval.DECISION_REJECTED,
-                comment="no",
-            )
+            with self.captureOnCommitCallbacks(execute=True):
+                confirm_approval_by_id(
+                    tenant=self.tenant,
+                    approval_id=step1_approval.id,
+                    request_id=request_id,
+                    approver_user_id=self.approver.id,
+                    decision=Approval.DECISION_REJECTED,
+                    comment="no",
+                )
             step2_chat = self.other_approver.telegram_chat_id
             notified_step2 = any(
                 c.kwargs.get("recipient_id") == str(step2_chat)
