@@ -9,6 +9,8 @@ _SKIP_UNREGISTERED = {
     "investments.InvestCompany",
     "requests.UserRequestApproval",
     "tenants.TenantMembership",
+    # Edited inline on the company card, like memberships.
+    "tenants.TenantRequisites",
     "tenants.TenantUserPreference",
 }
 
