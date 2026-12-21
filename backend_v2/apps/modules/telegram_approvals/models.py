@@ -1,3 +1,5 @@
+import re
+
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
@@ -150,6 +152,97 @@ class Notification(models.Model):
 
     def __str__(self):
         return f"Notification(id={self.pk}, kind={self.kind}, source={self.content_type}:{self.object_id})"
+
+
+DELIVERY_BINDER_PREFIXES = ("apps.modules.", "apps.mcp_server.")
+_DOTTED_PATH = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$")
+
+
+def validate_delivery_binder(value: str) -> None:
+    """A binder is empty or a dotted path inside apps.modules / apps.mcp_server."""
+    if not value:
+        return
+    if not _DOTTED_PATH.match(value) or not value.startswith(DELIVERY_BINDER_PREFIXES):
+        raise ValueError(f"TelegramDelivery.binder is not an allowed dotted path: {value!r}")
+
+
+class TelegramDelivery(models.Model):
+    """
+    Journal of keyed sends (idempotency_key) that did not end with a delivered message right away.
+
+    One row per key: queued (gateway answered 202), failed_temporary, failed_permanent. A later
+    send with the same key that returns message_id moves the row to delivered. ``payload`` never
+    holds bot_token. ``binder`` is the dotted path of the function that links a delivered message
+    to its domain object (executed by the reconcile job, not here).
+    """
+
+    STATUS_QUEUED = "queued"
+    STATUS_FAILED_TEMPORARY = "failed_temporary"
+    STATUS_FAILED_PERMANENT = "failed_permanent"
+    STATUS_DELIVERED = "delivered"
+    STATUS_RESOLVED = "resolved"
+    STATUS_CHOICES = [
+        (STATUS_QUEUED, "Queued in gateway"),
+        (STATUS_FAILED_TEMPORARY, "Temporary failure"),
+        (STATUS_FAILED_PERMANENT, "Permanent failure"),
+        (STATUS_DELIVERED, "Delivered"),
+        (STATUS_RESOLVED, "Resolved"),
+    ]
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="telegram_deliveries", db_index=False)
+    idempotency_key = models.CharField(max_length=200, unique=True)
+    key_base = models.CharField(max_length=200)
+    kind = models.CharField(max_length=50, blank=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES)
+    action = models.CharField(max_length=50)
+    recipient_id = models.CharField(max_length=100)
+    external_user_id = models.BigIntegerField(null=True, blank=True)
+    payload = models.JSONField(default=dict, blank=True)
+
+    link_content_type = models.ForeignKey(
+        ContentType,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+        db_index=False,
+    )
+    link_object_id = models.CharField(max_length=64, blank=True)
+    link = GenericForeignKey("link_content_type", "link_object_id")
+    binder = models.CharField(max_length=200, blank=True)
+
+    telegram_message = models.ForeignKey(
+        TelegramMessage,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="deliveries",
+    )
+    error_code = models.IntegerField(null=True, blank=True)
+    last_error = models.TextField(blank=True)
+    attempts = models.PositiveIntegerField(default=0)
+    next_check_at = models.DateTimeField(null=True, blank=True)
+    alerted_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "telegram_deliveries"
+        indexes = [
+            models.Index(fields=["tenant", "created_at"], name="tgdelivery_tenant_created_idx"),
+            models.Index(fields=["status", "next_check_at"], name="tgdelivery_status_check_idx"),
+            models.Index(fields=["key_base"], name="tgdelivery_key_base_idx"),
+            models.Index(fields=["link_content_type", "link_object_id"], name="tgdelivery_link_idx"),
+        ]
+
+    def save(self, *args, **kwargs):
+        validate_delivery_binder(self.binder)
+        if isinstance(self.payload, dict) and "bot_token" in self.payload:
+            self.payload = {k: v for k, v in self.payload.items() if k != "bot_token"}
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"TelegramDelivery(id={self.pk}, key={self.idempotency_key}, status={self.status})"
 
 
 class TelegramChatRegistry(models.Model):

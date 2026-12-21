@@ -4,6 +4,7 @@ from apps.common.admin_labels import register_portal, set_portal_labels
 from apps.modules.telegram_approvals.models import (
     Notification,
     TelegramChatRegistry,
+    TelegramDelivery,
     TelegramEvent,
     TelegramMessage,
     TelegramMessageHistory,
@@ -66,6 +67,26 @@ class TelegramEventAdmin(admin.ModelAdmin):
     raw_id_fields = ("chat_registry",)
 
 
+@admin.register(TelegramDelivery)
+class TelegramDeliveryAdmin(admin.ModelAdmin):
+    """Read-only journal: rows are written by TelegramDispatcher.deliver and the reconcile job only."""
+
+    list_display = ("id", "tenant", "kind", "status", "action", "recipient_id", "attempts", "next_check_at", "created_at")
+    list_filter = ("status", "tenant")
+    search_fields = ("idempotency_key", "key_base", "recipient_id")
+    readonly_fields = tuple(f.name for f in TelegramDelivery._meta.concrete_fields)
+    date_hierarchy = "created_at"
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
 class NotificationAdmin(admin.ModelAdmin):
     list_display = ("id", "tenant", "kind", "created_at")
     list_filter = ("tenant", "kind")
@@ -79,3 +100,4 @@ set_portal_labels(TelegramMessageHistory, "История сообщения Tel
 set_portal_labels(TenantTelegramChat, "Telegram-группа", "Telegram-группы")
 set_portal_labels(TelegramChatRegistry, "Чат Telegram (реестр)", "Чаты Telegram (реестр)")
 set_portal_labels(TelegramEvent, "Событие Telegram", "События Telegram")
+set_portal_labels(TelegramDelivery, "Доставка Telegram (журнал)", "Доставки Telegram (журнал)")

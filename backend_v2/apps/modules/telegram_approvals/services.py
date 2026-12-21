@@ -1,23 +1,31 @@
 from __future__ import annotations
 import logging
+import time
+from dataclasses import dataclass
+from datetime import timedelta
 from html import escape
 
 import requests
 from django.contrib.contenttypes.models import ContentType
 from django.conf import settings
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
+from urllib3.exceptions import NewConnectionError
 
 from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
 from apps.modules.requests.models import Approval, Request
 from apps.modules.requests.payment_step_guards import payment_step_suppression_reason
+from apps.modules.telegram_approvals.delivery_keys import key_base, make_delivery_key, new_event_nonce
 from apps.modules.telegram_approvals.models import (
     Notification,
     TelegramChatRegistry,
+    TelegramDelivery,
     TelegramEvent,
     TelegramMessage,
     TelegramMessageHistory,
+    validate_delivery_binder,
 )
 from apps.modules.telegram_approvals.formatter import (
     build_approval_message,
@@ -291,6 +299,225 @@ def extract_message_id(response_data: dict | None) -> int | None:
         return int(raw)
     except (TypeError, ValueError):
         return None
+
+
+OUTCOME_SENT = "sent"
+OUTCOME_QUEUED = "queued"
+OUTCOME_FAILED_PERMANENT = "failed_permanent"
+OUTCOME_FAILED_TEMPORARY = "failed_temporary"
+OUTCOME_UNKNOWN = "unknown"
+OUTCOME_SKIPPED = "skipped"
+
+GATEWAY_LEGACY_TIMEOUT_SECONDS = 10
+GATEWAY_RETRY_PAUSE_SECONDS = 0.5
+_GATEWAY_ERROR_MAX_CHARS = 500
+
+
+@dataclass(frozen=True)
+class GatewayResult:
+    """Classified answer of tg-gateway. ``error`` never contains the bot token."""
+
+    outcome: str
+    data: dict | None = None
+    message_id: int | None = None
+    status_code: int | None = None
+    error_code: int | None = None
+    error: str = ""
+
+
+def messaging_gateway_idempotency_enabled() -> bool:
+    return bool(getattr(settings, "MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED", False))
+
+
+def _scrub_secret(text: str, secret: str) -> str:
+    text = str(text or "")
+    if secret:
+        text = text.replace(secret, "***")
+    return text[:_GATEWAY_ERROR_MAX_CHARS]
+
+
+def _connection_never_established(exc: BaseException) -> bool:
+    """True only when the request surely did not reach the gateway (safe to repeat).
+
+    ConnectTimeout, or a ConnectionError caused by NewConnectionError / refused connection.
+    "Connection aborted" (RemoteDisconnected, ProtocolError) is not: the request may have arrived.
+    """
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    if not isinstance(exc, requests.exceptions.ConnectionError):
+        return False
+    seen: set[int] = set()
+    stack: list = [exc]
+    while stack:
+        item = stack.pop()
+        if not isinstance(item, BaseException) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, (NewConnectionError, ConnectionRefusedError)):
+            return True
+        stack.extend(arg for arg in item.args if isinstance(arg, BaseException))
+        stack.extend((getattr(item, "reason", None), item.__cause__, item.__context__))
+    return False
+
+
+def _safe_gateway_data(resp: requests.Response) -> dict | None:
+    try:
+        return _parse_bridge_response(resp)
+    except Exception:
+        return None
+
+
+def _is_outbox_unavailable(resp: requests.Response) -> bool:
+    if resp.status_code != 503:
+        return False
+    data = _safe_gateway_data(resp)
+    return isinstance(data, dict) and data.get("status") == "outbox_unavailable"
+
+
+def _classify_gateway_response(
+    resp: requests.Response, *, payload: dict, idempotency_key: str | None, bot_token: str
+) -> GatewayResult:
+    status_code = resp.status_code
+    data = _safe_gateway_data(resp)
+    detail = ""
+    if isinstance(data, dict):
+        detail = str(data.get("detail") or "")
+    if not detail and status_code >= 400:
+        detail = resp.text or ""
+    error = _scrub_secret(detail, bot_token)
+    if 200 <= status_code < 300:
+        if status_code == 202:
+            return GatewayResult(outcome=OUTCOME_QUEUED, data=data, status_code=status_code)
+        return GatewayResult(
+            outcome=OUTCOME_SENT, data=data, message_id=extract_message_id(data), status_code=status_code
+        )
+    if status_code == 409:
+        logger.error(
+            "Messaging gateway: idempotency_key conflict key=%s action=%s",
+            idempotency_key,
+            payload.get("action"),
+        )
+        return GatewayResult(outcome=OUTCOME_FAILED_PERMANENT, data=data, status_code=status_code, error=error)
+    if status_code == 502 and isinstance(data, dict) and data.get("status") == OUTCOME_FAILED_PERMANENT:
+        error_code = data.get("error_code")
+        try:
+            error_code = int(error_code) if error_code is not None else None
+        except (TypeError, ValueError):
+            error_code = None
+        return GatewayResult(
+            outcome=OUTCOME_FAILED_PERMANENT, data=data, status_code=status_code, error_code=error_code, error=error
+        )
+    if status_code >= 500:
+        return GatewayResult(outcome=OUTCOME_FAILED_TEMPORARY, data=data, status_code=status_code, error=error)
+    if status_code >= 400:
+        return GatewayResult(outcome=OUTCOME_FAILED_PERMANENT, data=data, status_code=status_code, error=error)
+    return GatewayResult(outcome=OUTCOME_UNKNOWN, data=data, status_code=status_code, error=error)
+
+
+def post_messaging_gateway_result(*, tenant, payload: dict, idempotency_key: str | None = None) -> GatewayResult:
+    """POST to tg-gateway and classify the answer; never raises.
+
+    With MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED and a key: the key goes into the payload, the
+    timeout is (MESSAGING_GATEWAY_CONNECT_TIMEOUT_SECONDS, MESSAGING_GATEWAY_TIMEOUT_SECONDS) and
+    the request is repeated once with the same key, only when it surely did not reach the gateway
+    (connect failure) or the gateway answered 503 outbox_unavailable (Telegram not called).
+    Otherwise: no key, timeout 10 s, no repeat. A keyed call may block for up to read timeout plus
+    one connect timeout and pause: do not call it inside transaction.atomic() or an HTTP request.
+    """
+    url = _resolve_gateway_url_for_tenant(tenant)
+    if not url:
+        logger.warning("Messaging gateway: no URL configured for tenant=%s", getattr(tenant, "pk", None))
+        return GatewayResult(outcome=OUTCOME_SKIPPED, error="Messaging gateway URL is not configured.")
+    bot_token = str(payload.get("bot_token") or "")
+    body = {k: v for k, v in payload.items() if k != "idempotency_key"}
+    keyed = bool(idempotency_key) and messaging_gateway_idempotency_enabled()
+    if keyed:
+        body["idempotency_key"] = idempotency_key
+        timeout = (
+            float(getattr(settings, "MESSAGING_GATEWAY_CONNECT_TIMEOUT_SECONDS", 3)),
+            float(getattr(settings, "MESSAGING_GATEWAY_TIMEOUT_SECONDS", 12)),
+        )
+        max_attempts = 2
+    else:
+        timeout = GATEWAY_LEGACY_TIMEOUT_SECONDS
+        max_attempts = 1
+    log_key = idempotency_key if keyed else None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = requests.post(url, json=body, headers={"Content-Type": "application/json"}, timeout=timeout)
+        except requests.exceptions.RequestException as exc:
+            error = _scrub_secret(f"{type(exc).__name__}: {exc}", bot_token)
+            if _connection_never_established(exc):
+                if attempt < max_attempts:
+                    logger.warning(
+                        "Messaging gateway: connect failed, repeating with the same key action=%s key=%s",
+                        payload.get("action"),
+                        log_key,
+                    )
+                    time.sleep(GATEWAY_RETRY_PAUSE_SECONDS)
+                    continue
+                logger.warning(
+                    "Messaging gateway: connect failed action=%s key=%s error=%s",
+                    payload.get("action"),
+                    log_key,
+                    error,
+                )
+                return GatewayResult(outcome=OUTCOME_FAILED_TEMPORARY, error=error)
+            logger.warning(
+                "Messaging gateway: no answer after sending, outcome unknown action=%s key=%s error=%s",
+                payload.get("action"),
+                log_key,
+                error,
+            )
+            return GatewayResult(outcome=OUTCOME_UNKNOWN, error=error)
+        except Exception as exc:
+            error = _scrub_secret(f"{type(exc).__name__}: {exc}", bot_token)
+            logger.error(
+                "Messaging gateway: unexpected error action=%s key=%s error=%s",
+                payload.get("action"),
+                log_key,
+                error,
+            )
+            return GatewayResult(outcome=OUTCOME_UNKNOWN, error=error)
+        if keyed and attempt < max_attempts and _is_outbox_unavailable(resp):
+            logger.warning(
+                "Messaging gateway: outbox unavailable, repeating with the same key action=%s key=%s",
+                payload.get("action"),
+                log_key,
+            )
+            time.sleep(GATEWAY_RETRY_PAUSE_SECONDS)
+            continue
+        result = _classify_gateway_response(resp, payload=payload, idempotency_key=log_key, bot_token=bot_token)
+        if result.outcome not in (OUTCOME_SENT, OUTCOME_QUEUED):
+            logger.warning(
+                "Messaging gateway: HTTP %s outcome=%s action=%s key=%s error=%s",
+                result.status_code,
+                result.outcome,
+                payload.get("action"),
+                log_key,
+                result.error,
+            )
+        return result
+    return GatewayResult(outcome=OUTCOME_FAILED_TEMPORARY, error="Messaging gateway: attempts exhausted.")
+
+
+@dataclass(frozen=True)
+class DeliveryOutcome:
+    outcome: str
+    telegram_message: TelegramMessage | None
+    result: GatewayResult
+
+
+_DELIVERY_STATUS_BY_OUTCOME = {
+    OUTCOME_QUEUED: TelegramDelivery.STATUS_QUEUED,
+    OUTCOME_FAILED_TEMPORARY: TelegramDelivery.STATUS_FAILED_TEMPORARY,
+    OUTCOME_UNKNOWN: TelegramDelivery.STATUS_FAILED_TEMPORARY,
+    OUTCOME_FAILED_PERMANENT: TelegramDelivery.STATUS_FAILED_PERMANENT,
+}
+# A row in these statuses is never moved back by a later repeat of its key.
+_DELIVERY_FINAL_STATUSES = (TelegramDelivery.STATUS_DELIVERED, TelegramDelivery.STATUS_RESOLVED)
+DELIVERY_RECHECK_DELAY = timedelta(minutes=5)
+SENT_WITHOUT_MESSAGE_ID_ERROR = "Gateway answered sent without message_id."
 
 
 class TelegramDispatcher:
@@ -606,6 +833,194 @@ class TelegramDispatcher:
         message.resend_count += 1
         message.last_resend_at = now
         return message
+
+    def deliver(
+        self,
+        *,
+        action: str,
+        recipient_id,
+        text: str,
+        idempotency_key: str | None = None,
+        kind: str = "",
+        buttons: list | None = None,
+        link=None,
+        binder: str = "",
+        external_user_id: int | None = None,
+        approval_id: int | str | None = None,
+        request_id: int | str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> DeliveryOutcome:
+        """Send a new message with a classified outcome; never raises on gateway failures.
+
+        ``sent`` with message_id persists a TelegramMessage (history + ``link``) like ``send``; a
+        repeat of a key whose message is already persisted returns that message and creates
+        nothing. Any other outcome creates no TelegramMessage. With
+        MESSAGING_GATEWAY_IDEMPOTENCY_ENABLED the request carries ``idempotency_key`` (an ad-hoc
+        nonce key when none is given) and outcomes other than sent/skipped are written to the
+        TelegramDelivery journal. An explicit key must start with ``t{tenant.id}:``.
+        Blocks on the gateway: do not call it inside transaction.atomic() or an HTTP request.
+        """
+        validate_delivery_binder(binder)
+        tenant_id = getattr(self.tenant, "id", None)
+        if idempotency_key and not idempotency_key.startswith(f"t{tenant_id}:"):
+            raise ValueError(f"idempotency_key does not belong to tenant {tenant_id}: {idempotency_key!r}")
+        keyed = messaging_gateway_idempotency_enabled()
+        key = idempotency_key or None
+        if keyed and not key:
+            key = make_delivery_key(getattr(self.tenant, "id", None), "adhoc", kind or action, new_event_nonce())
+        payload = build_gateway_payload(
+            action=action,
+            tenant_id=getattr(self.tenant, "id", None),
+            recipient_id=recipient_id,
+            bot_token=self.bot_token,
+            message_text=text,
+            approval_id=approval_id,
+            request_id=request_id,
+            buttons=buttons or [],
+            reply_to_message_id=reply_to_message_id,
+        )
+        result = post_messaging_gateway_result(tenant=self.tenant, payload=payload, idempotency_key=key)
+        sent_payload = dict(payload, idempotency_key=key) if keyed and key else payload
+        message = None
+        if result.outcome == OUTCOME_SENT and result.message_id is not None:
+            if keyed and key:
+                message = self._persisted_message(key=key, result=result, recipient_id=recipient_id)
+            if message is None:
+                message = TelegramMessage.objects.create(
+                    tenant=self.tenant,
+                    recipient_id=str(recipient_id or ""),
+                    external_user_id=external_user_id,
+                    message_id=result.message_id,
+                    sent_at=timezone.now(),
+                )
+                self._link(link, message)
+                self._record(
+                    message=message,
+                    action=TelegramMessageHistory.ACTION_SEND,
+                    message_id=result.message_id,
+                    text=text,
+                    buttons=normalize_gateway_buttons(buttons or []),
+                    request_payload=sent_payload,
+                    response_payload=result.data,
+                    success=True,
+                )
+        if keyed and key and result.outcome != OUTCOME_SKIPPED:
+            self._journal_delivery(
+                key=key,
+                result=result,
+                message=message,
+                kind=kind,
+                action=action,
+                recipient_id=recipient_id,
+                external_user_id=external_user_id,
+                payload=sent_payload,
+                link=link,
+                binder=binder,
+            )
+        return DeliveryOutcome(outcome=result.outcome, telegram_message=message, result=result)
+
+    def _persisted_message(self, *, key: str, result: GatewayResult, recipient_id) -> TelegramMessage | None:
+        """The TelegramMessage already saved for ``key`` (a repeat answered 200 duplicate), or None."""
+        delivery = (
+            TelegramDelivery.objects.filter(tenant=self.tenant, idempotency_key=key, telegram_message__isnull=False)
+            .select_related("telegram_message")
+            .first()
+        )
+        if delivery is not None:
+            return delivery.telegram_message
+        if not (isinstance(result.data, dict) and result.data.get("duplicate")):
+            return None
+        # The first send of the key was sent at once, so the journal has no row: find it by chat.
+        return (
+            TelegramMessage.objects.filter(
+                tenant=self.tenant, recipient_id=str(recipient_id or ""), message_id=result.message_id
+            )
+            .order_by("-pk")
+            .first()
+        )
+
+    def _journal_delivery(
+        self,
+        *,
+        key: str,
+        result: GatewayResult,
+        message: TelegramMessage | None,
+        kind: str,
+        action: str,
+        recipient_id,
+        external_user_id: int | None,
+        payload: dict,
+        link,
+        binder: str,
+    ) -> None:
+        """Write the TelegramDelivery row for ``key``. Swallows errors so the journal never breaks dispatch."""
+        try:
+            with transaction.atomic():
+                now = timezone.now()
+                rows = TelegramDelivery.objects.filter(tenant=self.tenant, idempotency_key=key)
+                if result.outcome == OUTCOME_SENT:
+                    open_rows = rows.exclude(status__in=_DELIVERY_FINAL_STATUSES)
+                    if message is None:
+                        # Nothing to bind: keep the row open for the reconcile job.
+                        open_rows.update(last_error=SENT_WITHOUT_MESSAGE_ID_ERROR, updated_at=now)
+                        return
+                    # A repeat of a queued/failed key that got through: close its row. The text is
+                    # kept in TelegramMessageHistory, the journal does not need it any more.
+                    open_rows.update(
+                        status=TelegramDelivery.STATUS_DELIVERED,
+                        telegram_message=message,
+                        payload={},
+                        error_code=None,
+                        last_error="",
+                        next_check_at=None,
+                        updated_at=now,
+                    )
+                    return
+                existing = rows.select_for_update().first()
+                if existing is not None and existing.status in _DELIVERY_FINAL_STATUSES:
+                    # Already delivered/resolved: a failed repeat must not reopen it.
+                    rows.filter(pk=existing.pk).update(
+                        attempts=F("attempts") + 1, last_error=result.error, updated_at=now
+                    )
+                    return
+                status = _DELIVERY_STATUS_BY_OUTCOME.get(result.outcome, TelegramDelivery.STATUS_FAILED_TEMPORARY)
+                link_content_type = None
+                link_object_id = ""
+                if link is not None and getattr(link, "pk", None) is not None:
+                    link_content_type = ContentType.objects.get_for_model(link)
+                    link_object_id = str(link.pk)
+                row, _ = TelegramDelivery.objects.update_or_create(
+                    tenant=self.tenant,
+                    idempotency_key=key,
+                    defaults={
+                        "key_base": key_base(key),
+                        "kind": kind or "",
+                        "status": status,
+                        "action": action,
+                        "recipient_id": str(recipient_id or ""),
+                        "external_user_id": external_user_id,
+                        "payload": self._redact_for_journal(payload),
+                        "link_content_type": link_content_type,
+                        "link_object_id": link_object_id,
+                        "binder": binder or "",
+                        "error_code": result.error_code,
+                        "last_error": result.error,
+                        "next_check_at": (
+                            None if status == TelegramDelivery.STATUS_FAILED_PERMANENT else now + DELIVERY_RECHECK_DELAY
+                        ),
+                    },
+                )
+                TelegramDelivery.objects.filter(pk=row.pk).update(attempts=F("attempts") + 1)
+        except Exception:
+            logger.exception(
+                "TelegramDispatcher.deliver: failed to write TelegramDelivery key=%s outcome=%s",
+                key,
+                result.outcome,
+            )
+
+    @staticmethod
+    def _redact_for_journal(payload: dict) -> dict:
+        return {k: v for k, v in payload.items() if k != "bot_token"}
 
 
 def _current_pending_step(request_obj: Request) -> int | None:
