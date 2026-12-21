@@ -11,7 +11,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.modules.investments.approval_resend_services import resend_invest_return_approval_card
-from apps.modules.investments.models import InvestmentReturnApproval
+from apps.modules.investments.models import InvestmentReturnApproval, InvestReturn, ProjectInvestment
 from apps.modules.investments.tests_delivery_keys import InvestCardFixtureMixin
 from apps.modules.requests.models import Approval, Request
 from apps.modules.telegram_approvals import delivery_alerts
@@ -38,6 +38,9 @@ class AlertUndeliveredTests(InvestCardFixtureMixin, TestCase):
         super().setUp()
         self.approver.full_name = "Иван <Петров>"
         self.approver.save(update_fields=["full_name"])
+        token_patcher = patch.object(delivery_alerts, "get_tenant_bot_token", return_value="123456:test-token")
+        self.bot_token = token_patcher.start()
+        self.addCleanup(token_patcher.stop)
 
     def _run(self, *args, command=COMMAND) -> str:
         out = StringIO()
@@ -146,6 +149,47 @@ class AlertUndeliveredTests(InvestCardFixtureMixin, TestCase):
 
         self.gw.assert_not_called()
 
+    def test_records_confirmed_by_hand_are_marked_silently(self):
+        payout, project = self._aged_return(), self.add_project_approval(self.make_project())
+        rows = [
+            self._row(key="k-payout", kind="invret-approval", link=payout),
+            self._row(key="k-project", kind="projinv-approval", link=project),
+        ]
+        InvestReturn.objects.filter(pk=payout.invest_return_id).update(confirmed=True)
+        ProjectInvestment.objects.filter(pk=project.project_investment_id).update(confirmed=True)
+
+        self._run()
+
+        self.gw.assert_not_called()
+        self.assertEqual([self._is_alerted(row) for row in rows], [True, True])
+
+    def test_broken_bot_token_leaves_the_failure_unmarked(self):
+        row = self._row(key="k-token")
+        for token in ("", "not-a-token"):
+            with self.subTest(token=token), self.assertLogs(delivery_alerts.logger, level="ERROR"):
+                self.bot_token.return_value = token
+                self._run()
+
+        self.gw.assert_not_called()
+        self.assertFalse(self._is_alerted(row))
+
+    def test_inactive_company_is_skipped(self):
+        self._row(key="k-inactive")
+        Tenant.objects.filter(pk=self.tenant.pk).update(is_active=False)
+
+        self._run()
+
+        self.gw.assert_not_called()
+
+    def test_name_with_line_breaks_stays_on_one_line(self):
+        self.approver.full_name = "Иван\n• Заявка №1"
+        self.approver.save(update_fields=["full_name"])
+        self._card_row(self._request_approval())
+
+        self._run()
+
+        self.assertIn("— Иван • Заявка №1: ", self._alerts()[0]["text"])
+
     def test_each_company_gets_its_own_message(self):
         other = Tenant.objects.create(name="Second", subdomain="second-alert", is_active=True)
         self._row(key="k-first")
@@ -206,9 +250,11 @@ class AlertUndeliveredTests(InvestCardFixtureMixin, TestCase):
         alert_row = TelegramDelivery.objects.get(kind=ALERT_KIND)
         self.assertEqual(alert_row.status, PERMANENT)
 
-        later = timezone.now() + timedelta(hours=1)
-        with patch.object(delivery_alerts.timezone, "now", return_value=later):
-            self._run()
+        for hours, sent in ((1, 1), (25, 2)):
+            later = timezone.now() + timedelta(hours=hours)
+            with patch.object(delivery_alerts.timezone, "now", return_value=later):
+                self._run()
+            self.assertEqual(len(self._alerts()), sent)
 
         self.assertTrue(self._is_alerted(row))
         self.assertFalse(self._is_alerted(alert_row))
@@ -284,7 +330,7 @@ class AlertUndeliveredTests(InvestCardFixtureMixin, TestCase):
         self.gw.side_effect = answers(REFUSED)
         self._run()
 
-        later = timezone.now() + timedelta(hours=1)
+        later = timezone.now() + timedelta(hours=25)
         with patch.object(delivery_alerts.timezone, "now", return_value=later):
             self._run()
 
@@ -393,8 +439,9 @@ class AlertUndeliveredTests(InvestCardFixtureMixin, TestCase):
         self.assertIn("dry_run=1", output)
 
     def test_long_list_is_cut(self):
-        for _ in range(MAX_CARD_LINES + 3):
-            self._card_row(self._request_approval(days=0))
+        approvals = [self._request_approval(days=0) for _ in range(MAX_CARD_LINES + 3)]
+        for approval in approvals:
+            self._card_row(approval)
 
         self._run()
 
@@ -402,6 +449,9 @@ class AlertUndeliveredTests(InvestCardFixtureMixin, TestCase):
         self.assertEqual(text.count("• Заявка №"), MAX_CARD_LINES)
         self.assertIn(f"<b>Карточки согласования: {MAX_CARD_LINES + 3}</b>", text)
         self.assertIn("и ещё 3", text)
+        # The newest are shown, the oldest are cut.
+        self.assertIn(f"Заявка №{approvals[-1].request_id} ", text)
+        self.assertNotIn(f"Заявка №{approvals[0].request_id} ", text)
 
     def test_text_fits_the_telegram_limit(self):
         self.approver.full_name = "&" * 200

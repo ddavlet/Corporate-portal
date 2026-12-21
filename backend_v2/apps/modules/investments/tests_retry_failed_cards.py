@@ -69,10 +69,12 @@ class RetryFailedInvestCardsTests(InvestCardFixtureMixin, TestCase):
             last_error="ambiguous: binder: RuntimeError",
             attempts=12,
             next_check_at=None,
+            alerted_at=timezone.now(),
         )
 
         self._apply()
         self.assertEqual(len(sent_keys(self.gw)), 1)
+        self.assertIsNone(TelegramDelivery.objects.get().alerted_at)
         run_reconcile()
 
         self.assertEqual(sent_keys(self.gw), [self.return_key(approval)] * 2)

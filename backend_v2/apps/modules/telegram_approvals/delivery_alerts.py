@@ -14,7 +14,9 @@ What is reported, once per journal row (``TelegramDelivery.alerted_at``, no time
 A card whose approval is decided, or got a newer card, is marked without a message. Each tenant gets
 one message per run through its own bot; cards are listed, other messages are counted by kind.
 ``alerted_at`` is set when a recipient's message was accepted, or when there are no recipients (log
-only). When everybody refused, the rows stay unmarked and the next run repeats the alert.
+only). When everybody refused, the rows stay unmarked and the alert is repeated, but a recipient whose
+alert was refused is left alone for ``REFUSED_PAUSE``. A company whose bot token is missing or malformed
+cannot be alerted through its own bot: its failures stay unmarked and are written to the log.
 
 HTTP runs outside any transaction: do not call it inside transaction.atomic().
 """
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -50,6 +53,7 @@ from apps.modules.telegram_approvals.services import (
     TelegramDispatcher,
     _resolve_gateway_url_for_tenant,
     approval_card_delivery_key,
+    get_tenant_bot_token,
 )
 from apps.tenants.models import Tenant
 
@@ -60,10 +64,13 @@ INVEST_MODULE = "apps.modules.investments.approval_redispatch"
 # The gateway retries for 7 days (TG_GATEWAY_OUTBOX_MAX_AGE_SECONDS); one more day for the last reconcile.
 STUCK_AFTER = timedelta(days=8)
 TRACELESS_AFTER = timedelta(days=1)
+REFUSED_PAUSE = timedelta(hours=24)
 MAX_CARD_LINES = 20
 # Telegram allows 4096 characters; the reserve covers emoji counted as two.
 MAX_TEXT_LENGTH = 4000
 MAX_NAME_LENGTH = 60
+# The gateway takes other tokens past its outbox and answers with an error that looks temporary.
+_BOT_TOKEN_RE = re.compile(r"\d{1,32}:[A-Za-z0-9_-]{1,128}")
 
 ALERT_KIND = "delivery-alert"
 UNDELIVERED_CARD_KIND = "undelivered-card"
@@ -147,7 +154,8 @@ def _esc(value) -> str:
 
 
 def _clip(value) -> str:
-    text = str(value or "").strip()
+    # One line: a name with line breaks must not look like another line of the alert.
+    text = " ".join(str(value or "").split())
     return text if len(text) <= MAX_NAME_LENGTH else f"{text[:MAX_NAME_LENGTH - 1]}…"
 
 
@@ -181,7 +189,8 @@ def _journal_rows(*, tenant, now: datetime):
         )
         # An alert about an undelivered alert would never end.
         .exclude(kind=ALERT_KIND)
-        .order_by("pk")
+        # The newest first: a long list is cut at the end.
+        .order_by("-pk")
     )
 
 
@@ -281,7 +290,8 @@ def _traceless_entries(*, tenant, invest, now: datetime, dry_run: bool, stats: A
         except Exception:
             stats.errors += 1
             logger.exception("alert_undelivered: card search failed tenant_id=%s kind=%s", tenant.pk, kind)
-    return entries
+    # The newest first, as in the journal.
+    return entries[::-1]
 
 
 def _build_text(*, tenant, entries: list[_Entry]) -> str:
@@ -310,18 +320,34 @@ def _build_text(*, tenant, entries: list[_Entry]) -> str:
     return text
 
 
+def _refused_recently(*, tenant, recipient_id: str, now: datetime) -> bool:
+    return TelegramDelivery.objects.filter(
+        tenant=tenant,
+        kind=ALERT_KIND,
+        recipient_id=recipient_id,
+        status=TelegramDelivery.STATUS_FAILED_PERMANENT,
+        created_at__gt=now - REFUSED_PAUSE,
+    ).exists()
+
+
 def _send_alert(*, tenant, text: str, rows: list[TelegramDelivery], now: datetime) -> bool:
     """True when a recipient's message was accepted, or when there is nobody to write to."""
     recipients = settings.TELEGRAM_DELIVERY_ALERT_CHAT_IDS
     if not recipients:
         logger.warning("alert_undelivered: no alert recipients, log only tenant_id=%s", tenant.pk)
         return True
+    if not _BOT_TOKEN_RE.fullmatch(get_tenant_bot_token(tenant)):
+        logger.error("alert_undelivered: bot token is missing or malformed, alert not sent tenant_id=%s", tenant.pk)
+        return False
     hour = timezone.localtime(now).strftime("%Y%m%d%H")
     # The gateway answers a known key with its first message whatever the text is. The digest keeps
     # a second run of the same hour with other rows from being taken for that message.
     digest = hashlib.sha256(",".join(str(row.pk) for row in rows).encode()).hexdigest()[:12]
     accepted = False
     for recipient_id in recipients:
+        if _refused_recently(tenant=tenant, recipient_id=recipient_id, now=now):
+            logger.warning("alert_undelivered: recipient refused within a day, skipped tenant_id=%s", tenant.pk)
+            continue
         try:
             outcome = TelegramDispatcher(tenant).deliver(
                 action=get_requests_messaging_gateway_settings(tenant=tenant).send_action,
@@ -392,11 +418,11 @@ def _alert_tenant(*, tenant, invest, now: datetime, dry_run: bool, stats: AlertS
 
 
 def alert_undelivered(*, dry_run: bool = False) -> AlertStats:
-    """Report undelivered messages of every tenant. ``dry_run`` writes and sends nothing."""
+    """Report undelivered messages of every active tenant. ``dry_run`` writes and sends nothing."""
     now = timezone.now()
     stats = AlertStats()
     invest = _load_investments()
-    for tenant in Tenant.objects.order_by("pk"):
+    for tenant in Tenant.objects.filter(is_active=True).order_by("pk"):
         try:
             _alert_tenant(tenant=tenant, invest=invest, now=now, dry_run=dry_run, stats=stats)
         except Exception:

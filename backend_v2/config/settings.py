@@ -366,8 +366,9 @@ MESSAGING_GATEWAY_TIMEOUT_SECONDS = float(os.getenv("MESSAGING_GATEWAY_TIMEOUT_S
 # Connect timeout of a keyed request: a gateway that does not accept the connection fails fast.
 MESSAGING_GATEWAY_CONNECT_TIMEOUT_SECONDS = float(os.getenv("MESSAGING_GATEWAY_CONNECT_TIMEOUT_SECONDS", "3"))
 # Portal owners who get alerts about undelivered Telegram messages (alert_undelivered_telegram). Empty = log only.
+# User ids only: a group id (negative) is dropped, the alert names approvers.
 TELEGRAM_DELIVERY_ALERT_CHAT_IDS = [
-    chat_id.strip() for chat_id in os.getenv("TG_GATEWAY_OWNER_TELEGRAM_IDS", "").split(",") if chat_id.strip()
+    chat_id.strip() for chat_id in os.getenv("TG_GATEWAY_OWNER_TELEGRAM_IDS", "").split(",") if chat_id.strip().isdigit()
 ]
 
 # Test runs only: post-deploy tests and `make test` run in the prod container with the live

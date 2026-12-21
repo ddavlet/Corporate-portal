@@ -93,8 +93,9 @@ def flow_of(approval) -> CardFlow:
 
 
 def card_is_stale(*, flow: CardFlow, approval) -> bool:
-    """The approval is decided or its payout / investment is rejected: the card is not needed."""
-    return _is_stale(flow, parent=getattr(approval, flow.parent_attr), approval=approval)
+    """The approval is decided, its payout / investment is rejected or confirmed by hand: the card is not needed."""
+    parent = getattr(approval, flow.parent_attr)
+    return parent.confirmed or _is_stale(flow, parent=parent, approval=approval)
 
 
 def redispatch_record(*, flow: CardFlow, parent) -> int:
@@ -161,7 +162,12 @@ def retry_failed_card(card: FailedCard) -> bool:
     now = timezone.now()
     if card.only_binding_failed:
         failed.update(
-            status=TelegramDelivery.STATUS_FAILED_TEMPORARY, attempts=0, next_check_at=now, updated_at=now
+            status=TelegramDelivery.STATUS_FAILED_TEMPORARY,
+            attempts=0,
+            next_check_at=now,
+            # A second failure is news for the owners again (alert_undelivered_telegram).
+            alerted_at=None,
+            updated_at=now,
         )
         return False
     failed.update(status=TelegramDelivery.STATUS_RESOLVED, updated_at=now)
