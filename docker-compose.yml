@@ -877,10 +877,12 @@ services:
       TG_GATEWAY_SYNC_BUDGET_SECONDS: ${TG_GATEWAY_SYNC_BUDGET_SECONDS:-8}
       # Outbox worker that resends pending rows; 0 = rollback of the worker only.
       TG_GATEWAY_OUTBOX_WORKER_ENABLED: ${TG_GATEWAY_OUTBOX_WORKER_ENABLED:-1}
-      # Worker poll interval (seconds), rows per tick, attempts before failed_permanent.
+      # Worker poll interval (seconds), rows per tick, retry window before failed_permanent (seconds, 7 days).
       TG_GATEWAY_OUTBOX_POLL_SECONDS: ${TG_GATEWAY_OUTBOX_POLL_SECONDS:-5}
       TG_GATEWAY_OUTBOX_BATCH: ${TG_GATEWAY_OUTBOX_BATCH:-20}
-      TG_GATEWAY_OUTBOX_MAX_ATTEMPTS: ${TG_GATEWAY_OUTBOX_MAX_ATTEMPTS:-10}
+      TG_GATEWAY_OUTBOX_MAX_AGE_SECONDS: ${TG_GATEWAY_OUTBOX_MAX_AGE_SECONDS:-604800}
+      # Ambiguous failures (read timeout) per message, first attempt included: each may be a duplicate.
+      TG_GATEWAY_OUTBOX_MAX_AMBIGUOUS_ATTEMPTS: ${TG_GATEWAY_OUTBOX_MAX_AMBIGUOUS_ATTEMPTS:-5}
       # Postgres MCP reader, revoked from the fallback token table; same role as postgres-mcp.
       TG_GATEWAY_MCP_ROLE: ${POSTGRES_MCP_USER:-mcp_readonly}
     labels:

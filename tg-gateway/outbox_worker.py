@@ -49,8 +49,17 @@ WORKER_ENABLED: bool = db._env_flag("TG_GATEWAY_OUTBOX_WORKER_ENABLED")
 POLL_SECONDS: float = _positive_env("TG_GATEWAY_OUTBOX_POLL_SECONDS", 5.0, float)
 # Rows taken per tick at most.
 BATCH: int = _positive_env("TG_GATEWAY_OUTBOX_BATCH", 20, int)
-# After this many failed attempts a row becomes failed_permanent (OUTBOX_GAVE_UP).
-MAX_ATTEMPTS: int = _positive_env("TG_GATEWAY_OUTBOX_MAX_ATTEMPTS", 10, int)
+# A row older than this (since /send created it) that fails again becomes failed_permanent
+# (OUTBOX_GAVE_UP). Retries are bounded by time, not by count: an outage of the server's network
+# for minutes or hours must not exhaust them. Default 7 days.
+MAX_AGE_SECONDS: float = _positive_env("TG_GATEWAY_OUTBOX_MAX_AGE_SECONDS", 604800.0, float)
+# An ambiguous failure (read timeout, deadline) may have delivered the message: each repeat may be
+# a duplicate for the recipient, so they end the row after this many, whatever its age.
+MAX_AMBIGUOUS_ATTEMPTS: int = _positive_env("TG_GATEWAY_OUTBOX_MAX_AMBIGUOUS_ATTEMPTS", 5, int)
+# Failures without a Telegram call (no stored token, token mismatch) do not depend on the network:
+# a shorter window keeps such rows from cycling for a week.
+NO_TELEGRAM_OUTCOMES = frozenset({"no_token", "token_mismatch"})
+NO_TELEGRAM_MAX_AGE_SECONDS = 86400.0
 # Rows claimed and sent at the same time.
 CONCURRENCY = 5
 CLAIM_TIMEOUT_SECONDS = 10
@@ -59,7 +68,8 @@ STOP_TIMEOUT_SECONDS = 5
 BACKLOG_PAUSE_SECONDS = 1.0
 
 BACKOFF_BASE_SECONDS = 5
-BACKOFF_CAP_SECONDS = 900
+# Keeps the wait after the network is back short: at most 300 s · 1.5 = 7.5 min.
+BACKOFF_CAP_SECONDS = 300
 # The message may have reached Telegram: wait longer (same as main._OUTBOX_AMBIGUOUS_RETRY_SECONDS).
 AMBIGUOUS_MIN_SECONDS = 60
 _BACKOFF_MAX_EXPONENT = 16  # 5·2^16 is far above the cap; keeps the power small
@@ -72,7 +82,7 @@ def backoff_seconds(
     attempts: int, retry_after: int | None = None, rng: Any = None, *, ambiguous: bool = False,
 ) -> float:
     """Pause after the attempts-th failed attempt:
-    max(min(5·2^(attempts−1), 900) · U(0.5, 1.5), retry_after); ambiguous — at least 60 s."""
+    max(min(5·2^(attempts−1), 300) · U(0.5, 1.5), retry_after); ambiguous — at least 60 s."""
     rng = rng or random
     exponent = min(max(int(attempts), 1) - 1, _BACKOFF_MAX_EXPONENT)
     delay = min(BACKOFF_BASE_SECONDS * 2 ** exponent, BACKOFF_CAP_SECONDS) * rng.uniform(0.5, 1.5)
@@ -81,9 +91,26 @@ def backoff_seconds(
     return max(delay, float(retry_after or 0))
 
 
-def gives_up(attempts_done: int) -> bool:
-    """True when the attempt that has just failed was the last one allowed."""
-    return attempts_done >= MAX_ATTEMPTS
+def row_age_seconds(created_at: datetime | None, now: datetime | None = None) -> float:
+    if created_at is None:
+        return 0.0
+    now = now or datetime.now(timezone.utc)
+    return (now - created_at).total_seconds()
+
+
+def gives_up(
+    created_at: datetime | None, now: datetime | None = None, *, outcome: str = "",
+    ambiguous_attempts: int = 0,
+) -> bool:
+    """True when the row that has just failed again must become failed_permanent.
+
+    ambiguous_attempts counts the ambiguous failures including the one that has just happened.
+    The age limit is MAX_AGE_SECONDS, or NO_TELEGRAM_MAX_AGE_SECONDS for failures without a
+    Telegram call."""
+    if outcome == "ambiguous" and ambiguous_attempts >= MAX_AMBIGUOUS_ATTEMPTS:
+        return True
+    window = NO_TELEGRAM_MAX_AGE_SECONDS if outcome in NO_TELEGRAM_OUTCOMES else MAX_AGE_SECONDS
+    return row_age_seconds(created_at, now) >= window
 
 
 class WorkerState:
@@ -163,7 +190,7 @@ async def run_forever(
     if stopping is None:
         stopping = asyncio.Event()
     state.start()
-    logger.info("Outbox worker started: poll=%ss batch=%s max_attempts=%s", POLL_SECONDS, BATCH, MAX_ATTEMPTS)
+    logger.info("Outbox worker started: poll=%ss batch=%s max_age=%ss", POLL_SECONDS, BATCH, MAX_AGE_SECONDS)
     while not stopping.is_set():
         done = 0
         try:

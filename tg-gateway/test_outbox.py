@@ -498,7 +498,7 @@ def test_read_timeout_queues_without_resend(scratch_db):
         body = _body(resp)
         assert body["ok"] is True and body["queued"] is True and body["status"] == "pending"
         row = await _row(pool, key)
-        assert row["status"] == "pending" and row["attempts"] == 1
+        assert row["status"] == "pending" and row["attempts"] == 1 and row["ambiguous_attempts"] == 1
         assert row["next_attempt_at"] >= before + timedelta(seconds=60)
         assert row["last_error"].startswith("ambiguous")
         assert SECRET not in row["last_error"]
