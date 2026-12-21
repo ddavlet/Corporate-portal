@@ -161,9 +161,13 @@ Rules of the attempt:
   `public.telegram_bot_tokens` closed to the MCP role) for the worker: stored when the bot id is seen
   first, replaced only after Telegram accepted a call with the new token. Neither `telegram_outbox`
   nor `gateway_logs` holds the token.
-- The outbox and its worker have no off switch (removed in v2.10): going back means deploying the
-  previous code of the gateway. `telegram_outbox` stays, so the worker finishes its `pending` rows
-  after the next deploy unless they are older than the resend window. Deploy order: gateway before backend.
+- The outbox and its worker have no off switch (removed in v2.10). Rollback is a revert in `main` and
+  `make deploy`; `make rollback` does not touch the gateway. v2.7–v2.9 use the outbox too, so going
+  back to them does not turn it off. Code without the outbox ignores the key: a backend repeat of a
+  message whose row is still `pending` goes out the legacy way, and the worker sends the row once more
+  when the outbox returns. Check the `pending` rows before bringing it back. The age of a row is
+  checked only after a failure: a row older than the resend window still gets one attempt.
+  Deploy order: gateway before backend.
 - The outbox takes only a well-formed token (`<digits>:<A-Za-z0-9_->`); any other token goes the legacy
   path. The row keeps `bot_token_hash` (sha256 of the caller's token, hidden from the MCP role).
 
