@@ -421,7 +421,7 @@ class CardSyncTests(_SyncMixin, TestCase):
         self.assertEqual(send.call_count, 1)
 
     def test_outside_window_scheduled_sync_sends_nothing(self):
-        for mode, hour in (("hourly", 6), ("hourly", 19), ("nightly", 5), ("nightly", 22)):
+        for mode, hour in (("hourly", 6), ("hourly", 20), ("nightly", 5), ("nightly", 22)):
             with self.subTest(mode=mode, hour=hour):
                 report = self.run_sync(mode, now=NOW.replace(hour=hour - 5))  # NOW is UTC, Tashkent is UTC+5
                 self.assertTrue(report.skipped_window)

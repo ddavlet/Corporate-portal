@@ -935,8 +935,8 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         self.assertEqual(self.fake.days(ACCOUNT_1), [TODAY])
 
     def test_scheduled_runs_outside_window_send_nothing(self):
-        # Exchange window 07:00–19:00 Tashkent (UTC+5): 06:59, 19:00 and the old 05:45 / 22:00 runs.
-        for mode, utc in (("daytime", (1, 59)), ("daytime", (14, 0)), ("nightly", (0, 45)), ("daytime", (17, 0))):
+        # Exchange window 07:00–20:00 Tashkent (UTC+5): 06:59, 20:00 and the old 05:45 / 22:00 runs.
+        for mode, utc in (("daytime", (1, 59)), ("daytime", (15, 0)), ("nightly", (0, 45)), ("daytime", (17, 0))):
             with self.subTest(mode=mode, utc=utc):
                 report = self.run_import(mode, now=NOW.replace(hour=utc[0], minute=utc[1]))
                 self.assertTrue(report.skipped_window)

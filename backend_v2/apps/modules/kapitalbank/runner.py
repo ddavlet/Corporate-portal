@@ -71,7 +71,7 @@ _SERVICE = BankAccount.AccountType.SERVICE
 @dataclass
 class RunReport:
     skipped_locked: bool = False
-    skipped_window: bool = False  # a scheduled run outside 07:00–19:00: nothing sent to the bank
+    skipped_window: bool = False  # a scheduled run outside 07:00–20:00: nothing sent to the bank
     paused: int = 0  # connections paused by this run after the bank refused their login
     accounts_ok: int = 0
     accounts_failed: int = 0
