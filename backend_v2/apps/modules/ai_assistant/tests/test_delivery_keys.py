@@ -90,10 +90,13 @@ class AnswerDeliveryTests(_DeliveryTestBase):
         self.assertEqual([payload["text"] for payload in sent_payloads(self.gw)], ["Ответ", jobs.ERROR_TEXT])
 
     def test_typing_has_no_key(self):
-        send_typing(self.tenant, CHAT)
+        with patch("apps.modules.ai_assistant.telegram_out.post_messaging_gateway") as post:
+            send_typing(self.tenant, CHAT)
 
-        self.assertEqual(self.gw.call_count, 1)
-        self.assertEqual(sent_keys(self.gw), [])
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs["payload"]["action"], "typing")
+        self.assertNotIn("idempotency_key", post.call_args.kwargs["payload"])
+        self.gw.assert_not_called()
 
 
 class ConfirmationDeliveryTests(_DeliveryTestBase):

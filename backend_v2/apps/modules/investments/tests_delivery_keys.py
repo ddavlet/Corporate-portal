@@ -54,6 +54,9 @@ class InvestCardFixtureMixin:
         self.author = User.objects.create_user(username="inv-cards-author", password="x")
         self.approver = User.objects.create_user(username="inv-cards-approver", password="x")
         self.membership = TenantMembership.objects.create(tenant=self.tenant, user=self.approver, is_active=True)
+        # A step holds one approval per user: the second card of a step needs another approver.
+        self.second_approver = User.objects.create_user(username="inv-cards-approver-2", password="x")
+        TenantMembership.objects.create(tenant=self.tenant, user=self.second_approver, is_active=True)
         # The confirmed event would go to n8n.
         events_patcher = patch("apps.modules.investments.events.INVEST_RETURN_CONFIRMED_HANDLERS", ())
         events_patcher.start()
@@ -75,13 +78,13 @@ class InvestCardFixtureMixin:
             created_by=self.author,
         )
 
-    def add_return_approval(self, invest_return, *, step=1, step_type=SERIAL, recipient="455001"):
+    def add_return_approval(self, invest_return, *, step=1, step_type=SERIAL, recipient="455001", approver=None):
         return InvestmentReturnApproval.objects.create(
             tenant=self.tenant,
             invest_return=invest_return,
             step=step,
             step_type=step_type,
-            approver_user=self.approver,
+            approver_user=approver or self.approver,
             approver_recipient_id=recipient,
         )
 
@@ -236,7 +239,7 @@ class InvestCardDispatchTests(InvestCardFixtureMixin, TestCase):
         self.gw.side_effect = answers({"message_id": 1}, QUEUED)
         invest_return = self.make_return()
         self.add_return_approval(invest_return)
-        self.add_return_approval(invest_return, recipient="455002")
+        self.add_return_approval(invest_return, recipient="455002", approver=self.second_approver)
 
         self.assertEqual(dispatch_pending_cards(flow=INVEST_RETURN_FLOW, parent=invest_return), 1)
 
@@ -264,7 +267,7 @@ class InvestCardBinderTests(InvestCardFixtureMixin, TestCase):
     def test_card_of_a_rejected_payout_is_stale(self):
         invest_return = self.make_return()
         rejected = self.add_return_approval(invest_return)
-        approval = self.add_return_approval(invest_return, recipient="455002")
+        approval = self.add_return_approval(invest_return, recipient="455002", approver=self.second_approver)
         InvestmentReturnApproval.objects.filter(pk=rejected.pk).update(
             decision=InvestmentReturnApproval.DECISION_REJECTED, decided_at=timezone.now()
         )

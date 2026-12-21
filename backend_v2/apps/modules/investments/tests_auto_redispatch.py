@@ -108,7 +108,9 @@ class AutoRedispatchInvestCardsTests(InvestCardFixtureMixin, TestCase):
         self._stuck_return(minutes=0)
         self._stuck_return(minutes=31 * 24 * 60)
         rejected = self._stuck_return()
-        other = self._age(self.add_return_approval(rejected.invest_return, recipient="455002"))
+        other = self._age(
+            self.add_return_approval(rejected.invest_return, recipient="455002", approver=self.second_approver)
+        )
         InvestmentReturnApproval.objects.filter(pk=other.pk).update(
             decision=InvestmentReturnApproval.DECISION_REJECTED, decided_at=timezone.now() - timedelta(minutes=9)
         )
