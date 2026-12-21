@@ -3138,6 +3138,14 @@ class NotifyInvestReturnConfirmedTests(APITestCase):
 
         self.assertEqual(len(logs.records), 1)
 
+    @patch("apps.modules.n8n_integration.event_handlers.threading.Thread")
+    def test_short_command_waits_for_the_sender(self, mock_thread):
+        # Выплату может подтвердить cron-команда: daemon-поток погиб бы вместе с её процессом.
+        self._notify()
+
+        self.assertIs(mock_thread.call_args.kwargs["daemon"], False)
+        mock_thread.return_value.start.assert_called_once()
+
     @override_settings(N8N_INTEGRATION_TOKEN="")
     @patch("apps.modules.n8n_integration.views._n8n_session.post")
     def test_skips_without_token(self, mock_post):

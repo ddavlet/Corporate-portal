@@ -52,6 +52,8 @@ ERROR_RECHECK_DELAY = timedelta(minutes=5)
 BACKOFF_BASE = timedelta(minutes=5)
 BACKOFF_MAX = timedelta(hours=1)
 AMBIGUOUS_PREFIX = "ambiguous:"
+# The message was sent, but persisting or binding it kept failing.
+BINDER_ERROR_PREFIX = f"{AMBIGUOUS_PREFIX} binder:"
 # A row whose processing keeps raising (a broken binder) stops after this many attempts.
 MAX_ERROR_ATTEMPTS = 12
 
@@ -126,7 +128,7 @@ def _record_row_error(row: TelegramDelivery, exc: BaseException) -> None:
     the message may be in the chat: the row is marked ambiguous for an admin's ``--retry-failed``.
     """
     if row.attempts + 1 >= MAX_ERROR_ATTEMPTS:
-        last_error = f"{AMBIGUOUS_PREFIX} binder: {type(exc).__name__}"
+        last_error = f"{BINDER_ERROR_PREFIX} {type(exc).__name__}"
         _update(row, status=TelegramDelivery.STATUS_FAILED_PERMANENT, last_error=last_error, next_check_at=None)
         logger.error(
             "reconcile_deliveries: row given up after %s attempts key=%s error=%s",
