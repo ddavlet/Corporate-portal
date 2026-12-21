@@ -59,5 +59,9 @@ BASH_ENV=/etc/kolberg-cron.env
 # than 30 days; permanent failures wait for redispatch_unsent_approval_cards --retry-failed). 50 requests / 240 s.
 */5 * * * * root cd /app && flock -n /tmp/auto_redispatch_approval_cards.lock python manage.py auto_redispatch_approval_cards >> /proc/1/fd/1 2>&1
 
+# Telegram messages that were not delivered (refused, stuck for 8 days, approval cards never sent for a day):
+# one alert per company to TG_GATEWAY_OWNER_TELEGRAM_IDS, each message is reported once (alerted_at).
+7 * * * * root cd /app && flock -n /tmp/alert_undelivered_telegram.lock python manage.py alert_undelivered_telegram >> /proc/1/fd/1 2>&1
+
 # AI-assistant: hard-delete reply-chain branches older than CHAIN_TTL_DAYS (owner-approved exception).
 30 3 * * * root cd /app && python manage.py purge_ai_assistant_chains >> /proc/1/fd/1 2>&1
