@@ -123,21 +123,22 @@ class PaymentButtonDefaultLinkTests(APITestCase):
             mocked_post.return_value.status_code = 200
             mocked_post.return_value.content = b'{"result":{"message_id":6001}}'
             mocked_post.return_value.json.return_value = {"result": {"message_id": 6001}}
-            res = self.client.post(
-                "/api/requests/",
-                {
-                    "title": "Payment request",
-                    "description": "TEST",
-                    "amount": 100,
-                    "currency": "UZS",
-                    "payment_type": "Перечисление",
-                    "urgency": "Обычно",
-                    "requester": self.requester.id,
-                    "billing_date": "2026-03-31",
-                },
-                format="json",
-                HTTP_HOST=self.host,
-            )
+            with self.captureOnCommitCallbacks(execute=True):
+                res = self.client.post(
+                    "/api/requests/",
+                    {
+                        "title": "Payment request",
+                        "description": "TEST",
+                        "amount": 100,
+                        "currency": "UZS",
+                        "payment_type": "Перечисление",
+                        "urgency": "Обычно",
+                        "requester": self.requester.id,
+                        "billing_date": "2026-03-31",
+                    },
+                    format="json",
+                    HTTP_HOST=self.host,
+                )
             self.assertEqual(res.status_code, 201, res.content)
             payload = mocked_post.call_args.kwargs.get("json", {})
         return payload.get("buttons", [[{}, {}]])[0][0]

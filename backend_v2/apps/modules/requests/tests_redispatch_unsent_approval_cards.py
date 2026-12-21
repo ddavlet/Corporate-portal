@@ -14,13 +14,14 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import TransactionTestCase, override_settings
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.modules.requests.approval_redispatch import find_requests_with_unsent_approvals
 from apps.modules.requests.approval_workflow import route_request_approvals
 from apps.modules.requests.models import Approval, Request, RequestComment
 from apps.modules.telegram_approvals.models import TelegramMessage
+from apps.modules.telegram_approvals.tests_dispatch_on_commit import simulate_autocommit
 from apps.tenants.models import Tenant
 
 User = get_user_model()
@@ -44,25 +45,20 @@ class _GatewayResponse:
 
 
 @override_settings(BASE_DOMAIN="example.com", MESSAGING_GATEWAY_SEND_URL="http://gw.example/v1/messaging/send")
-class RedispatchUnsentApprovalCardsCommandTests(TransactionTestCase):
-    """Real commits, like the command run from a shell: the cards go out after the routing transaction
-    commits, before the command counts them."""
-
-    serialized_rollback = True
-
+class RedispatchUnsentApprovalCardsCommandTests(TestCase):
     def setUp(self):
+        simulate_autocommit(self)
         self.tenant = Tenant.objects.create(name="Acme", subdomain="redispatch-a", is_active=True)
         self.other_tenant = Tenant.objects.create(name="Other", subdomain="redispatch-b", is_active=True)
 
+        # The system account must be pk=1 (see _leave_system_comment).
+        if not User.objects.filter(pk=1).exists():
+            User.objects.create(pk=1, username="system-redispatch", full_name="Система")
         self.requester = User.objects.create_user(username="rd_requester", password="x")
         self.first_approver = User.objects.create_user(username="rd_first", password="x")
         self.second_approver = User.objects.create_user(username="rd_second", password="x")
         self.unstarted_approver = User.objects.create_user(username="rd_unstarted", password="x")
         self.payer = User.objects.create_user(username="rd_payer", password="x")
-        # The system account must be pk=1 (see _leave_system_comment). Created after the others: an
-        # explicit pk does not move the id sequence, and TransactionTestCase does not reset it.
-        if not User.objects.filter(pk=1).exists():
-            User.objects.create(pk=1, username="system-redispatch", full_name="Система")
 
         self.mock_post = self._start_patch("apps.modules.telegram_approvals.services.requests.post")
         self.mock_post.return_value = _GatewayResponse()

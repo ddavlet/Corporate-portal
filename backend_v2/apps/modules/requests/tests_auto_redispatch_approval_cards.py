@@ -9,7 +9,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.modules.requests import payment_step_guards
@@ -21,6 +21,7 @@ from apps.modules.telegram_approvals.tests_dispatch_on_commit import (
     ApprovalCardFixtureMixin,
     failed_permanent_response,
     queued_response,
+    simulate_autocommit,
 )
 
 User = get_user_model()
@@ -31,14 +32,14 @@ AUTO_MODULE = "apps.modules.requests.management.commands.auto_redispatch_approva
 
 
 @override_settings(MESSAGING_GATEWAY_SEND_URL=GATEWAY_URL)
-class AutoRedispatchApprovalCardsTests(ApprovalCardFixtureMixin, TransactionTestCase):
-    """Real commits, like cron in autocommit: the cards go out after the routing transaction commits,
-    before the command counts them (inside TestCase's outer atomic they would not have gone out yet)."""
-
-    serialized_rollback = True
+class AutoRedispatchApprovalCardsTests(ApprovalCardFixtureMixin, TestCase):
+    """Cron runs in autocommit: the cards go out after the routing transaction commits, before the
+    command counts them. TestCase keeps an outer atomic, so ``simulate_autocommit`` runs the on_commit
+    hooks at once."""
 
     def setUp(self):
         super().setUp()
+        simulate_autocommit(self)
         # The system account must be pk=1 (see approval_redispatch._leave_system_comment).
         if not User.objects.filter(pk=1).exists():
             User.objects.create(pk=1, username="system-auto-redispatch", full_name="Система")

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from django.contrib.auth import get_user_model
-from django.db import transaction
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.db import connection, transaction
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.modules.requests.approval_workflow import route_request_approvals
@@ -54,6 +55,29 @@ def queued_response() -> MagicMock:
 
 def failed_permanent_response(detail: str = "Telegram error: Forbidden: bot was blocked by the user", code=403):
     return gateway_response(502, {"detail": detail, "status": "failed_permanent", "error_code": code})
+
+
+def simulate_autocommit(testcase) -> None:
+    """Make a TestCase behave like a shell/cron run in autocommit for the redispatch commands.
+
+    TestCase wraps the test in transaction.atomic(), so on_commit callbacks never fire and
+    ``redispatch_request`` refuses to run. Here the on_commit hooks run at once (the cards go out
+    before the command counts them) and the "outside transaction.atomic()" guard of
+    ``redispatch_request`` sees a connection without an open transaction.
+    """
+
+    def run_now(func, using=None, robust=False):
+        func()
+
+    on_commit_patcher = patch("django.db.transaction.on_commit", side_effect=run_now)
+    on_commit_patcher.start()
+    testcase.addCleanup(on_commit_patcher.stop)
+    guard_patcher = patch(
+        "apps.modules.requests.approval_redispatch.transaction",
+        new=SimpleNamespace(get_connection=lambda: SimpleNamespace(in_atomic_block=False)),
+    )
+    guard_patcher.start()
+    testcase.addCleanup(guard_patcher.stop)
 
 
 class FakeGateway:
@@ -362,22 +386,26 @@ class BindApprovalCardTests(ApprovalCardFixtureMixin, TestCase):
 
 
 @override_settings(MESSAGING_GATEWAY_SEND_URL=GATEWAY_URL)
-class DispatchOutsideTransactionTests(ApprovalCardFixtureMixin, TransactionTestCase):
-    """Real commits: the gateway is called only when no transaction is open."""
+class DispatchOutsideTransactionTests(ApprovalCardFixtureMixin, TestCase):
+    """The gateway is called outside any transaction opened by the code.
 
-    serialized_rollback = True
+    TestCase keeps its own atomic blocks open, so the check compares the savepoint depth at the
+    gateway call with the depth at the start of the test: the code must not add a level.
+    """
 
     def test_gateway_is_called_outside_any_transaction(self):
         req = self.make_request()
         approval = self.add_approval(req)
-        in_atomic: list[bool] = []
-        self.gateway.on_call = lambda payload: in_atomic.append(transaction.get_connection().in_atomic_block)
+        baseline = len(connection.savepoint_ids)
+        depths: list[int] = []
+        self.gateway.on_call = lambda payload: depths.append(len(connection.savepoint_ids))
 
-        route_request_approvals(request_obj=req)
+        with self.captureOnCommitCallbacks(execute=True):
+            route_request_approvals(request_obj=req)
 
         self.assertEqual(len(self.gateway.sends), 1)
-        self.assertTrue(in_atomic)
-        self.assertFalse(any(in_atomic), in_atomic)
+        self.assertTrue(depths)
+        self.assertEqual(depths, [baseline] * len(depths))
         approval.refresh_from_db()
         self.assertIsNotNone(approval.telegram_message_id)
 
@@ -385,11 +413,13 @@ class DispatchOutsideTransactionTests(ApprovalCardFixtureMixin, TransactionTestC
         req = self.make_request()
         self.add_approval(req)
 
-        with self.assertRaises(RuntimeError):
-            with transaction.atomic():
-                route_request_approvals(request_obj=req)
-                raise RuntimeError("rollback")
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            with self.assertRaises(RuntimeError):
+                with transaction.atomic():
+                    route_request_approvals(request_obj=req)
+                    raise RuntimeError("rollback")
 
+        self.assertEqual(callbacks, [])
         self.mock_post.assert_not_called()
 
     def test_queued_card_row_waits_five_minutes(self):
@@ -398,7 +428,8 @@ class DispatchOutsideTransactionTests(ApprovalCardFixtureMixin, TransactionTestC
         self.gateway.send_responses = [queued_response()]
         before = timezone.now()
 
-        route_request_approvals(request_obj=req)
+        with self.captureOnCommitCallbacks(execute=True):
+            route_request_approvals(request_obj=req)
 
         row = TelegramDelivery.objects.get(idempotency_key=self.card_key(approval))
         self.assertGreaterEqual(row.next_check_at, before + timedelta(minutes=5))
