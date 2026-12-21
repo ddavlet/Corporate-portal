@@ -41,7 +41,7 @@ class _DeliveryTestBase(TestCase):
 
 
 class AnswerDeliveryTests(_DeliveryTestBase):
-    def _outcome(self, text=LONG_TEXT):
+    def _agent_outcome(self, text=LONG_TEXT):
         return SimpleNamespace(text=text, messages=[{"role": "user", "content": "q"}])
 
     def test_parts_share_one_nonce(self):
@@ -65,7 +65,7 @@ class AnswerDeliveryTests(_DeliveryTestBase):
                 ChainNode.objects.all().delete()
                 self.gw.side_effect = answers({"message_id": 201}, answer, {"message_id": 203})
 
-                self.assertTrue(jobs._deliver_answer(self.tenant, CHAT, 100, self._outcome()))
+                self.assertTrue(jobs._deliver_answer(self.tenant, CHAT, 100, self._agent_outcome()))
 
                 payloads = sent_payloads(self.gw)
                 self.assertEqual([payload["reply_to_message_id"] for payload in payloads], [100, 201, 201])
@@ -78,14 +78,14 @@ class AnswerDeliveryTests(_DeliveryTestBase):
     def test_queued_answer_sends_no_error_text(self):
         self.gw.side_effect = answers(QUEUED)
 
-        self.assertTrue(jobs._deliver_answer(self.tenant, CHAT, 100, self._outcome("Ответ")))
+        self.assertTrue(jobs._deliver_answer(self.tenant, CHAT, 100, self._agent_outcome("Ответ")))
 
         self.assertEqual(len(sent_payloads(self.gw)), 1)
 
     def test_refused_answer_is_followed_by_the_error_text(self):
         self.gw.side_effect = answers(REFUSED)
 
-        self.assertFalse(jobs._deliver_answer(self.tenant, CHAT, 100, self._outcome("Ответ")))
+        self.assertFalse(jobs._deliver_answer(self.tenant, CHAT, 100, self._agent_outcome("Ответ")))
 
         self.assertEqual([payload["text"] for payload in sent_payloads(self.gw)], ["Ответ", jobs.ERROR_TEXT])
 
