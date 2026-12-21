@@ -56,7 +56,7 @@ def _worker_state():
     """Every test starts and ends with a DB-less gateway and a worker that never ran."""
     saved = (db._pool, db._outbox_ready, db._token_store, db.OUTBOX_ENABLED, db.MCP_ROLE)
     with patch("main._CONNECT_RETRY_DELAY", 0), patch("main.BACKEND_EVENT_LOG_URL", ""), \
-         patch("outbox_worker.WORKER_ENABLED", True), patch("outbox_worker.MAX_ATTEMPTS", 10):
+         patch("outbox_worker.WORKER_ENABLED", True), patch("outbox_worker.MAX_AGE_SECONDS", 604800.0):
         db.OUTBOX_ENABLED = True
         outbox_worker.state.reset()
         yield
@@ -73,9 +73,14 @@ def fresh_db():
 
 async def _due_row(
     key: str, *, bot_id: str = BOT_ID, payload=None, attempts: int = 0, token: bool = True,
-    token_hash: str | None = BOT_HASH,
+    token_hash: str | None = BOT_HASH, expired: bool = False, age_seconds: float | None = None,
+    ambiguous_attempts: int = 0,
 ):
-    """A pending row whose next attempt is due (as left by a failed first attempt)."""
+    """A pending row whose next attempt is due (as left by a failed first attempt).
+    expired: the row was created longer ago than the retry window (MAX_AGE_SECONDS);
+    age_seconds: created that long ago."""
+    if expired:
+        age_seconds = outbox_worker.MAX_AGE_SECONDS + 1
     if token:
         await db.upsert_bot_token(bot_id, BOT)
     row, created = await db.outbox_insert_or_get(
@@ -88,11 +93,13 @@ async def _due_row(
         """
         UPDATE telegram_outbox
            SET status = 'pending', lease_until = NULL, attempts = $2,
-               next_attempt_at = NOW() - INTERVAL '1 second'
+               next_attempt_at = NOW() - INTERVAL '1 second',
+               created_at = COALESCE(NOW() - make_interval(secs => $3::float8), created_at),
+               ambiguous_attempts = $4
          WHERE id = $1
         RETURNING *
         """,
-        row["id"], attempts,
+        row["id"], attempts, None if age_seconds is None else float(age_seconds), ambiguous_attempts,
     )
 
 
@@ -259,6 +266,7 @@ def _claimed_row(**extra):
         "id": 7, "idempotency_key": "k1", "bot_id": BOT_ID, "action": "send", "tenant_id": TENANT,
         "recipient_id": RECIPIENT, "attempts": 1, "lease_until": datetime.now(timezone.utc),
         "payload": json.dumps(_send("k1").model_dump(exclude={"bot_token"})), "bot_token_hash": BOT_HASH,
+        "created_at": datetime.now(timezone.utc), "ambiguous_attempts": 0,
     }
     row.update(extra)
     return row
@@ -358,26 +366,77 @@ def test_worker_403_is_failed_permanent_and_not_resent(fresh_db):
 
 
 @needs_db
-def test_worker_gives_up_after_max_attempts(fresh_db, caplog):
-    key = _key()
-    m = _client(_tg_error(500, "Internal Server Error"))
+def test_worker_gives_up_when_the_row_is_older_than_the_retry_window(fresh_db, caplog):
+    key, young_key = _key(), _key()
+    m = _client(_tg_error(500, "Internal Server Error"), _tg_error(500, "Internal Server Error"))
 
     async def check(pool):
-        row = await _due_row(key, attempts=9)
+        # Many attempts alone do not end a row: only its age does.
+        await _due_row(young_key, attempts=500)
+        assert await main._outbox_worker_tick() == 1
+        young = await _row(pool, young_key)
+        assert young["status"] == "pending" and young["attempts"] == 501
+        row = await _due_row(key, attempts=9, expired=True)
         with caplog.at_level(logging.ERROR, logger=main.logger.name):
             await main._outbox_worker_tick()
         after = await _row(pool, key)
         assert after["status"] == "failed_permanent" and after["attempts"] == 10
         assert after["last_error_code"] == 500 and after["next_attempt_at"] is None
         marker = [r.getMessage() for r in caplog.records if "OUTBOX_GAVE_UP" in r.getMessage()]
-        assert marker == [
-            f"OUTBOX_GAVE_UP outbox_id={row['id']} idempotency_key={key} attempts=10 last_error_code=500"
-        ]
+        assert len(marker) == 1
+        assert marker[0].startswith(f"OUTBOX_GAVE_UP outbox_id={row['id']} idempotency_key={key} attempts=10 ambiguous_attempts=0 age_seconds=")
+        assert " outcome=temporary " in marker[0]
+        assert marker[0].endswith(" last_error_code=500")
+        assert int(marker[0].split("age_seconds=")[1].split()[0]) >= 604800
         assert await main._outbox_worker_tick() == 0
 
     with patch("httpx.AsyncClient", return_value=m):
         _run(fresh_db, check)
-    assert m.post.await_count == 1
+    assert m.post.await_count == 2
+
+
+@needs_db
+def test_ambiguous_failures_end_the_row_after_the_limit(fresh_db, caplog):
+    """A read timeout may have delivered the message: repeats are capped (each may be a duplicate),
+    while a young row with only temporary failures keeps going."""
+    key, last_key = _key(), _key()
+    limit = outbox_worker.MAX_AMBIGUOUS_ATTEMPTS
+    m = _client(httpx.ReadTimeout("read timed out"), httpx.ReadTimeout("read timed out"))
+
+    async def check(pool):
+        await _due_row(key, attempts=40, ambiguous_attempts=limit - 2)
+        await _due_row(last_key, attempts=40, ambiguous_attempts=limit - 1)
+        with caplog.at_level(logging.ERROR, logger=main.logger.name):
+            assert await main._outbox_worker_tick() == 2
+        row = await _row(pool, key)
+        assert row["status"] == "pending" and row["ambiguous_attempts"] == limit - 1
+        assert row["last_error"].startswith("ambiguous")
+        last = await _row(pool, last_key)
+        assert last["status"] == "failed_permanent" and last["ambiguous_attempts"] == limit - 1
+        assert last["last_error"].startswith("ambiguous")
+        gave_up = [r.getMessage() for r in caplog.records if "OUTBOX_GAVE_UP" in r.getMessage()]
+        assert len(gave_up) == 1 and f"idempotency_key={last_key}" in gave_up[0]
+        assert f"ambiguous_attempts={limit}" in gave_up[0] and "outcome=ambiguous" in gave_up[0]
+
+    with patch("httpx.AsyncClient", return_value=m), patch("outbox_worker.MAX_AMBIGUOUS_ATTEMPTS", 5):
+        _run(fresh_db, check)
+    assert m.post.await_count == 2
+
+
+def test_gives_up_rules():
+    now = datetime.now(timezone.utc)
+    week, day = outbox_worker.MAX_AGE_SECONDS, outbox_worker.NO_TELEGRAM_MAX_AGE_SECONDS
+    young = now - timedelta(hours=1)
+    assert not outbox_worker.gives_up(young, now, outcome="temporary")
+    assert not outbox_worker.gives_up(now - timedelta(seconds=week - 60), now, outcome="temporary")
+    assert outbox_worker.gives_up(now - timedelta(seconds=week + 1), now, outcome="temporary")
+    assert not outbox_worker.gives_up(now - timedelta(seconds=day - 60), now, outcome="no_token")
+    assert outbox_worker.gives_up(now - timedelta(seconds=day + 1), now, outcome="token_mismatch")
+    limit = outbox_worker.MAX_AMBIGUOUS_ATTEMPTS
+    assert not outbox_worker.gives_up(young, now, outcome="ambiguous", ambiguous_attempts=limit - 1)
+    assert outbox_worker.gives_up(young, now, outcome="ambiguous", ambiguous_attempts=limit)
+    # Ambiguous failures in the past do not end a row that now fails for another reason.
+    assert not outbox_worker.gives_up(young, now, outcome="temporary", ambiguous_attempts=limit)
 
 
 @needs_db
@@ -386,13 +445,14 @@ def test_worker_without_token_retries_in_a_minute(fresh_db):
 
     async def check(pool):
         await _due_row(key, bot_id="123450001", attempts=1, token=False)
-        await _due_row(last_key, bot_id="123450001", attempts=9, token=False)
+        # Without a Telegram call the window is a day, not MAX_AGE_SECONDS.
+        await _due_row(last_key, bot_id="123450001", attempts=9, token=False, age_seconds=86401)
         before = datetime.now(timezone.utc)
         assert await main._outbox_worker_tick() == 2
         row = await _row(pool, key)
         assert row["status"] == "pending" and row["attempts"] == 2 and row["last_error"] == "no_token"
         assert row["next_attempt_at"] >= before + timedelta(seconds=60)
-        # The attempt limit counts these attempts too.
+        # The retry window covers these attempts too.
         last = await _row(pool, last_key)
         assert last["status"] == "failed_permanent" and last["last_error"] == "no_token"
         assert [r["status_code"] for r in await _worker_logs(pool, key)] == [0]
@@ -432,7 +492,7 @@ def test_worker_never_sends_a_row_with_the_stored_token_of_another_caller(fresh_
 
     async def check(pool):
         await _due_row(key, attempts=1, token_hash=token_hash)
-        await _due_row(last_key, attempts=9, token_hash=token_hash)
+        await _due_row(last_key, attempts=9, token_hash=token_hash, age_seconds=86401)
         before = datetime.now(timezone.utc)
         assert await main._outbox_worker_tick() == 2
         row = await _row(pool, key)
@@ -553,19 +613,19 @@ def test_backoff_first_attempt_bounds():
 
 def test_backoff_grows_and_is_capped():
     assert outbox_worker.backoff_seconds(3, None, _Rng("low")) == 10
-    assert outbox_worker.backoff_seconds(30, None, _Rng("high")) == 1350
-    assert outbox_worker.backoff_seconds(10_000, None, _Rng("low")) == 450
+    assert outbox_worker.backoff_seconds(30, None, _Rng("high")) == 450
+    assert outbox_worker.backoff_seconds(10_000, None, _Rng("low")) == 150
     assert outbox_worker.backoff_seconds(0, None, _Rng("low")) == 2.5
 
 
 def test_backoff_retry_after_wins():
     assert outbox_worker.backoff_seconds(1, 100, _Rng("high")) == 100
-    assert outbox_worker.backoff_seconds(30, 100, _Rng("high")) == 1350
+    assert outbox_worker.backoff_seconds(30, 1000, _Rng("high")) == 1000
 
 
 def test_backoff_ambiguous_is_at_least_a_minute():
     assert outbox_worker.backoff_seconds(1, None, _Rng("high"), ambiguous=True) == 60
-    assert outbox_worker.backoff_seconds(30, None, _Rng("high"), ambiguous=True) == 1350
+    assert outbox_worker.backoff_seconds(30, None, _Rng("high"), ambiguous=True) == 450
 
 
 # ── Loop: errors do not kill it, cancellation stops it ────────────────────────
@@ -798,9 +858,9 @@ class _FlakyTelegram:
 
 
 @needs_db
-@pytest.mark.parametrize("outage_seconds", [300, 600])
+@pytest.mark.parametrize("outage_seconds", [300, 600, 3600])
 def test_outage_of_minutes_ends_with_exactly_one_message(fresh_db, outage_seconds):
-    """The server loses the network for 5–10 minutes: /send answers 202, the worker keeps failing
+    """The server loses the network for 5 minutes, 10 minutes or an hour: /send answers 202, the worker keeps failing
     with ConnectError, and after the network is back the message goes out exactly once.
 
     Time is virtual: after every failed attempt the pause the row got (next_attempt_at − NOW())
@@ -826,12 +886,13 @@ def test_outage_of_minutes_ends_with_exactly_one_message(fresh_db, outage_second
             )
             assert await main._outbox_worker_tick() == 1
             ticks += 1
-            assert ticks < outbox_worker.MAX_ATTEMPTS + 1
+            assert ticks < 200
 
         assert row["status"] == "sent", (row["status"], row["attempts"], elapsed)
         assert row["message_id"] == 3101
-        assert row["attempts"] <= outbox_worker.MAX_ATTEMPTS
         assert elapsed >= outage_seconds
+        # Back on air, the message waits at most one capped pause (300 s × 0.5 here).
+        assert elapsed < outage_seconds + outbox_worker.BACKOFF_CAP_SECONDS
         # Nothing is left for the worker, and a repeat of /send by the backend sends nothing.
         assert await main._outbox_worker_tick() == 0
         dup = await main.dispatch(_send(key))

@@ -110,7 +110,7 @@ TG_REVIEWED_OPEN_COLUMNS = {
     "telegram_outbox": {
         "id", "idempotency_key", "tenant_id", "bot_id", "action", "recipient_id", "payload",
         "status", "attempts", "next_attempt_at", "lease_until", "last_error_code", "message_id",
-        "created_at", "updated_at", "sent_at",
+        "ambiguous_attempts", "created_at", "updated_at", "sent_at",
     },
     # Fallback bot token store (public schema): only the public bot id and the timestamp are open.
     "telegram_bot_tokens": {"bot_id", "updated_at"},

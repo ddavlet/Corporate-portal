@@ -706,19 +706,23 @@ async def _log_outbox_worker(
 
 async def _outbox_worker_fail(row, code: int | None, error: str | None, outcome: str, retry_in: float) -> None:
     """Failed attempt that may be repeated: back to pending after retry_in, or failed_permanent
-    when it was the last attempt allowed. Only the lease holder moves the row. Never raises."""
+    when outbox_worker.gives_up says so (age of the row, or too many ambiguous failures). Only the
+    lease holder moves the row. Never raises."""
     outbox_id = row["id"]
     attempts_done = row["attempts"] + 1
     try:
-        if outbox_worker.gives_up(attempts_done):
+        ambiguous_done = row["ambiguous_attempts"] + (1 if outcome == "ambiguous" else 0)
+        if outbox_worker.gives_up(row["created_at"], outcome=outcome, ambiguous_attempts=ambiguous_done):
             last_error = f"{outcome}: {error}" if error else outcome
             updated = await db.outbox_mark_failed_permanent(
                 outbox_id, code, last_error, lease_until=row["lease_until"],
             )
             if updated is not None:
                 logger.error(
-                    "OUTBOX_GAVE_UP outbox_id=%s idempotency_key=%s attempts=%s last_error_code=%s",
-                    outbox_id, row["idempotency_key"], attempts_done, code,
+                    "OUTBOX_GAVE_UP outbox_id=%s idempotency_key=%s attempts=%s ambiguous_attempts=%s "
+                    "age_seconds=%d outcome=%s last_error_code=%s",
+                    outbox_id, row["idempotency_key"], attempts_done, ambiguous_done,
+                    outbox_worker.row_age_seconds(row["created_at"]), outcome, code,
                 )
         else:
             next_at = datetime.now(timezone.utc) + timedelta(seconds=retry_in)
@@ -753,7 +757,8 @@ async def _outbox_worker_attempt(row, start_by: float) -> None:
     if not hmac.compare_digest(row_hash, _bot_token_hash(token)):
         # The caller of /send did not know the stored token: either a garbage secret with a real
         # bot id, or a rotated token the store has not taken yet (it does after Telegram accepts
-        # it). Telegram is not called; the row waits for the store within the attempt limit.
+        # it). Telegram is not called; the row waits for the store for up to
+        # outbox_worker.NO_TELEGRAM_MAX_AGE_SECONDS.
         delay = outbox_worker.backoff_seconds(row["attempts"] + 1)
         await _outbox_worker_fail(row, None, None, "token_mismatch", delay)
         await _log_outbox_worker(row, stored, status_code=0, error_text="token_mismatch")

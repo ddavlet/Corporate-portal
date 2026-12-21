@@ -1,6 +1,6 @@
 # Service Contract — Messaging Gateway
 
-Version: 2.8
+Version: 2.9
 Base URL:
 - Internal (backend -> gateway): `http://tg-gateway:8080`
 - Public (Telegram -> gateway webhook only): `https://<TG_GATEWAY_PUBLIC_HOST>`
@@ -147,8 +147,15 @@ Rules of the attempt:
   expired lease), polling every `TG_GATEWAY_OUTBOX_POLL_SECONDS` (default 5), `TG_GATEWAY_OUTBOX_BATCH`
   rows per tick (default 20, claimed atomically in groups of 5 with `FOR UPDATE SKIP LOCKED`). Backoff
   after a failed attempt n is the same as above (5 s ± jitter, 60 s for ambiguous, at least `retry_after`);
-  a permanent Telegram error ends the row at once, and after `TG_GATEWAY_OUTBOX_MAX_ATTEMPTS` (default 10)
-  attempts the row becomes `failed_permanent` (log `OUTBOX_GAVE_UP`). A repeat of the same key still
+  the pause is capped at 300 s ± jitter. A permanent Telegram error ends the row at once; a row that fails
+  again when older than `TG_GATEWAY_OUTBOX_MAX_AGE_SECONDS` (default 604800, 7 days since `/send` created it)
+  becomes `failed_permanent` (log `OUTBOX_GAVE_UP`). Retries are bounded by time, not by count, so an
+  outage of the network for minutes, hours or days with `temporary` failures (connection refused or
+  timed out, 429, 5xx) does not exhaust them. Two exceptions: `ambiguous` failures (read timeout,
+  broken response, the 25 s deadline — the message may have arrived, a repeat may be a duplicate) end
+  the row at the `TG_GATEWAY_OUTBOX_MAX_AMBIGUOUS_ATTEMPTS`-th one (default 5, the first attempt in
+  `/send` included, counted in the column `ambiguous_attempts`), so a recipient gets at most that many
+  copies; failures without a Telegram call (`no_token`, `token_mismatch`) end after 24 h. A repeat of the same key still
   works as before. `TG_GATEWAY_OUTBOX_WORKER_ENABLED=0` and a restart switch off the worker only.
 - The bot token is kept in a separate store (`gateway_private.bot_tokens`, fallback
   `public.telegram_bot_tokens` closed to the MCP role) for the worker: stored when the bot id is seen
@@ -164,7 +171,7 @@ Rules of the attempt:
 - The worker resends rows left `pending` (or `sending` with an expired lease) with the **stored** token
   of the bot, and only if its sha256 equals the row's `bot_token_hash`. Otherwise Telegram is not
   called: the row goes back to `pending` with `last_error = token_mismatch` and the usual backoff, and
-  becomes `failed_permanent` at the attempt limit. So a `/send` with a real bot id and a wrong secret
+  becomes `failed_permanent` once it is older than 24 h. So a `/send` with a real bot id and a wrong secret
   never gets the stored token used for it; rows created before v2.8 (no hash) are never resent.
 - Token rotation: the store takes a new token only after Telegram accepted a call with it. A row whose
   first attempt with the new token was not confirmed waits (`token_mismatch`) until any later send

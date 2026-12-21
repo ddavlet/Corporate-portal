@@ -221,6 +221,7 @@ async def init_outbox(pool) -> bool:
                     last_error_code INT,
                     message_id      BIGINT,
                     bot_token_hash  VARCHAR(64),
+                    ambiguous_attempts INT       NOT NULL DEFAULT 0,
                     created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
                     updated_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
                     sent_at         TIMESTAMPTZ
@@ -231,6 +232,12 @@ async def init_outbox(pool) -> bool:
             await conn.execute("""
                 ALTER TABLE telegram_outbox
                     ADD COLUMN IF NOT EXISTS bot_token_hash VARCHAR(64)
+            """)
+            # Failed attempts whose message may have reached Telegram (read timeout, deadline):
+            # they are capped apart from the age of the row (constant default — metadata-only).
+            await conn.execute("""
+                ALTER TABLE telegram_outbox
+                    ADD COLUMN IF NOT EXISTS ambiguous_attempts INT NOT NULL DEFAULT 0
             """)
             await conn.execute("""
                 CREATE INDEX IF NOT EXISTS telegram_outbox_due_idx
@@ -463,7 +470,8 @@ async def outbox_mark_retry(
     *,
     lease_until: datetime,
 ):
-    """Back to "pending" until next_attempt_at; last_error is prefixed with the outcome.
+    """Back to "pending" until next_attempt_at; last_error is prefixed with the outcome, and an
+    "ambiguous" outcome is counted in ambiguous_attempts.
     Only the attempt that holds the lease (lease_until it was given) may move the row."""
     pool = get_pool()
     if pool is None:
@@ -473,11 +481,12 @@ async def outbox_mark_retry(
         """
         UPDATE telegram_outbox
            SET status = 'pending', next_attempt_at = $2, last_error_code = $3, last_error = $4,
-               updated_at = NOW(), attempts = attempts + 1, lease_until = NULL
+               updated_at = NOW(), attempts = attempts + 1, lease_until = NULL,
+               ambiguous_attempts = ambiguous_attempts + CASE WHEN $6::text = 'ambiguous' THEN 1 ELSE 0 END
          WHERE id = $1 AND status = 'sending' AND lease_until = $5
         RETURNING *
         """,
-        outbox_id, next_attempt_at, code, last_error, lease_until,
+        outbox_id, next_attempt_at, code, last_error, lease_until, outcome,
     )
 
 
