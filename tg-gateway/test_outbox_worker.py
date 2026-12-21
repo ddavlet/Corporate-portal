@@ -30,7 +30,6 @@ from test_outbox import (  # noqa: E402
     BOT_ID,
     RECIPIENT,
     SECRET,
-    SEND,
     TENANT,
     TEST_DATABASE_URL,
     _body,
@@ -54,14 +53,13 @@ ROTATED = f"{BOT_ID}:{'R' * 35}"
 @pytest.fixture(autouse=True)
 def _worker_state():
     """Every test starts and ends with a DB-less gateway and a worker that never ran."""
-    saved = (db._pool, db._outbox_ready, db._token_store, db.OUTBOX_ENABLED, db.MCP_ROLE)
+    saved = (db._pool, db._outbox_ready, db._token_store, db.MCP_ROLE)
     with patch("main._CONNECT_RETRY_DELAY", 0), patch("main.BACKEND_EVENT_LOG_URL", ""), \
-         patch("outbox_worker.WORKER_ENABLED", True), patch("outbox_worker.MAX_AGE_SECONDS", 604800.0):
-        db.OUTBOX_ENABLED = True
+         patch("outbox_worker.MAX_AGE_SECONDS", 604800.0):
         outbox_worker.state.reset()
         yield
     outbox_worker.state.reset()
-    db._pool, db._outbox_ready, db._token_store, db.OUTBOX_ENABLED, db.MCP_ROLE = saved
+    db._pool, db._outbox_ready, db._token_store, db.MCP_ROLE = saved
 
 
 @pytest.fixture
@@ -801,21 +799,6 @@ def test_health_reports_worker_state():
 
 
 @needs_db
-def test_worker_flag_off_does_not_start_worker_and_sync_path_works(fresh_db):
-    with patch("db.DATABASE_URL", fresh_db), patch("outbox_worker.WORKER_ENABLED", False), \
-         patch("outbox_worker.start") as start, \
-         patch("httpx.AsyncClient", return_value=_client(_tg_ok(2601))):
-        with TestClient(main.app) as c:
-            health = c.get("/health").json()
-            assert health["outbox"] == "enabled"
-            assert health["outbox_worker"] == "disabled" and health["outbox_worker_last_tick"] is None
-            resp = c.post(SEND, json={**_send().model_dump(), "idempotency_key": _key()})
-            assert resp.status_code == 200
-            assert resp.json()["message_id"] == 2601 and "outbox_id" in resp.json()
-    start.assert_not_called()
-
-
-@needs_db
 def test_worker_starts_with_outbox_and_stops_on_shutdown(fresh_db):
     with patch("db.DATABASE_URL", fresh_db):
         with TestClient(main.app) as c:
@@ -826,8 +809,8 @@ def test_worker_starts_with_outbox_and_stops_on_shutdown(fresh_db):
     assert outbox_worker.state.status == "not_started"
 
 
-def test_worker_not_started_when_outbox_is_disabled():
-    db.OUTBOX_ENABLED = False
+def test_worker_not_started_when_outbox_is_not_available():
+    assert db.outbox_enabled() is False  # no pool, e.g. the outbox init failed
     with patch("outbox_worker.start") as start:
         assert main._start_outbox_worker() is None
     start.assert_not_called()

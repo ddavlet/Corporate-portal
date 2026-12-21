@@ -84,11 +84,10 @@ def _body(resp) -> dict:
 @pytest.fixture(autouse=True)
 def _gateway_state():
     """Every test starts and ends with the module state of a DB-less gateway."""
-    saved = (db._pool, db._outbox_ready, db._token_store, db.OUTBOX_ENABLED, db.MCP_ROLE)
+    saved = (db._pool, db._outbox_ready, db._token_store, db.MCP_ROLE)
     with patch("main._CONNECT_RETRY_DELAY", 0), patch("main.BACKEND_EVENT_LOG_URL", ""):
-        db.OUTBOX_ENABLED = True
         yield
-    db._pool, db._outbox_ready, db._token_store, db.OUTBOX_ENABLED, db.MCP_ROLE = saved
+    db._pool, db._outbox_ready, db._token_store, db.MCP_ROLE = saved
 
 
 # ── Scratch databases (superuser connection from TEST_DATABASE_URL) ───────────
@@ -374,15 +373,6 @@ def test_outbox_init_failure_does_not_break_startup(failing):
     mocks[failing].assert_awaited_once()
 
 
-def test_outbox_flag_off_skips_init():
-    db.OUTBOX_ENABLED = False
-    with patch("db.init_outbox", AsyncMock()) as init_outbox, \
-         patch("db.init_token_store", AsyncMock()) as init_store:
-        asyncio.run(main._init_outbox_safely(_fake_pool()))
-    init_outbox.assert_not_awaited()
-    init_store.assert_not_awaited()
-
-
 # ── idempotency_key validation ────────────────────────────────────────────────
 
 @pytest.mark.parametrize("key", ["", "bad key", "a/b", "ключ", "x" * 201, "a\n"])
@@ -407,22 +397,6 @@ def test_key_without_db_goes_legacy_path():
     assert resp.status_code == 200
     assert resp.json() == {"ok": True, "tenant": TENANT, "recipient_id": RECIPIENT, "message_id": 101}
     assert m.post.await_count == 1
-
-
-@needs_db
-def test_flag_off_ignores_key(scratch_db):
-    key = _key()
-    m = _client(_tg_ok(201))
-
-    async def check(pool):
-        db.OUTBOX_ENABLED = False
-        resp = await main.dispatch(_send(key))
-        assert resp.status_code == 200
-        assert _body(resp) == {"ok": True, "tenant": TENANT, "recipient_id": RECIPIENT, "message_id": 201}
-        assert await _row(pool, key) is None
-
-    with patch("httpx.AsyncClient", return_value=m):
-        _run(_dsn(scratch_db), check)
 
 
 @needs_db
