@@ -3,6 +3,10 @@
 Each tenant's report goes to its own Telegram group via the tenant's bot (TelegramDispatcher),
 so the message lands in TelegramMessage/TelegramMessageHistory; InvestReportDispatch is the
 journal and the dedup key for scheduled sends.
+
+A report the gateway accepted but has not sent yet is SENT too, with DELIVERY_QUEUED_NOTE in
+``error``: ``_already_sent`` must see it, or the next run sends a second report. The binder adds
+the Telegram message and clears the note.
 """
 
 from __future__ import annotations
@@ -18,7 +22,9 @@ from apps.modules.investments.investor_report import build_investor_report
 from apps.modules.investments.investor_report_formatter import format_investor_report
 from apps.modules.investments.models import InvestReportConfig, InvestReportDispatch
 from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
-from apps.modules.telegram_approvals.services import TelegramDispatcher
+from apps.modules.telegram_approvals.binders import BIND_ALREADY, BIND_BOUND
+from apps.modules.telegram_approvals.delivery_keys import make_delivery_key, new_event_nonce
+from apps.modules.telegram_approvals.services import DELIVERY_QUEUED_NOTE, TelegramDispatcher
 from apps.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
@@ -26,6 +32,9 @@ logger = logging.getLogger(__name__)
 MODULE_KEY = "investments"
 NOT_DELIVERED_ERROR = "Сообщение не доставлено: gateway не принял отправку (бот не в группе или gateway недоступен)."
 NO_CHAT_ERROR = "Telegram-группа не выбрана или отключена."
+INTERRUPTED_ERROR = "Отправка прервана."
+DELIVERY_KIND = "invest-report"
+BINDER = "apps.modules.investments.investor_report_jobs.bind_report_dispatch"
 
 
 def render_report(*, tenant, config, today: dt.date) -> str:
@@ -40,40 +49,85 @@ def group_recipient_id(config) -> str | None:
     return str(chat.chat_id)
 
 
+def bind_report_dispatch(dispatch: InvestReportDispatch, telegram_message) -> str:
+    """Link a report the gateway delivered later and clear the note (``TelegramDelivery.binder``)."""
+    bound = InvestReportDispatch.objects.filter(pk=dispatch.pk, telegram_message__isnull=True).update(
+        status=InvestReportDispatch.Status.SENT, telegram_message=telegram_message, error=""
+    )
+    return BIND_BOUND if bound else BIND_ALREADY
+
+
+def report_delivery_key(*, tenant, today: dt.date, kind: str) -> str:
+    """Scheduled: ``invest-report:{tenant}:{date}``, one per day; ``:g{n}`` after n failures of the day,
+    because the gateway never repeats a failed key. Manual and test sends: a nonce.
+
+    The scheduled key is deterministic on purpose: the send runs inside the transaction that locks
+    the config, so a rollback loses the journal rows, but the next run repeats the same key and the
+    gateway answers with the first message.
+    """
+    if kind != InvestReportDispatch.Kind.SCHEDULED:
+        return make_delivery_key(tenant.pk, DELIVERY_KIND, tenant.pk, kind, new_event_nonce())
+    failures = InvestReportDispatch.objects.filter(
+        tenant=tenant, report_date=today, kind=kind, status=InvestReportDispatch.Status.FAILED
+    ).count()
+    generation = (f"g{failures}",) if failures else ()
+    return make_delivery_key(tenant.pk, DELIVERY_KIND, tenant.pk, today.isoformat(), *generation)
+
+
+def _deliver_report(dispatch: InvestReportDispatch, *, key: str) -> None:
+    """Send the text of ``dispatch`` and set its status (not saved)."""
+    tenant = dispatch.tenant
+    outcome = TelegramDispatcher(tenant).deliver(
+        action=get_requests_messaging_gateway_settings(tenant=tenant).send_action,
+        recipient_id=dispatch.chat_id,
+        text=dispatch.text,
+        idempotency_key=key,
+        kind=DELIVERY_KIND,
+        link=dispatch,
+        binder=BINDER,
+    )
+    if not outcome.accepted:
+        dispatch.error = NOT_DELIVERED_ERROR
+        logger.error(
+            "investor_report: not delivered tenant_id=%s recipient=%s kind=%s",
+            tenant.pk,
+            dispatch.chat_id,
+            dispatch.kind,
+        )
+        return
+    dispatch.status = InvestReportDispatch.Status.SENT
+    dispatch.telegram_message = outcome.telegram_message
+    dispatch.error = "" if outcome.delivered or outcome.sent_unbound else DELIVERY_QUEUED_NOTE
+
+
 def send_report(
     *, tenant, config, today: dt.date, kind: str, recipient_id: str | None, user=None
 ) -> InvestReportDispatch:
     """Build, send and journal one report. Never raises on build/send errors: they become ``failed``."""
-    text = ""
-    message = None
-    error = ""
-    if not recipient_id:
-        error = NO_CHAT_ERROR
-        logger.error("investor_report: no recipient tenant_id=%s kind=%s", tenant.pk, kind)
-    else:
-        try:
-            text = render_report(tenant=tenant, config=config, today=today)
-            action = get_requests_messaging_gateway_settings(tenant=tenant).send_action
-            message = TelegramDispatcher(tenant).send(action=action, recipient_id=recipient_id, text=text)
-            if message is None:
-                error = NOT_DELIVERED_ERROR
-                logger.error(
-                    "investor_report: not delivered tenant_id=%s recipient=%s kind=%s", tenant.pk, recipient_id, kind
-                )
-        except Exception as exc:
-            logger.exception("investor_report: send failed tenant_id=%s recipient=%s kind=%s", tenant.pk, recipient_id, kind)
-            error = f"{type(exc).__name__}: {exc}"
-    return InvestReportDispatch.objects.create(
+    dispatch = InvestReportDispatch(
         tenant=tenant,
         report_date=today,
         kind=kind,
-        status=InvestReportDispatch.Status.SENT if message is not None else InvestReportDispatch.Status.FAILED,
+        status=InvestReportDispatch.Status.FAILED,
         chat_id=recipient_id or "",
-        text=text,
-        telegram_message=message,
-        error=error,
         created_by=user,
     )
+    if not recipient_id:
+        dispatch.error = NO_CHAT_ERROR
+        logger.error("investor_report: no recipient tenant_id=%s kind=%s", tenant.pk, kind)
+    else:
+        try:
+            dispatch.text = render_report(tenant=tenant, config=config, today=today)
+            key = report_delivery_key(tenant=tenant, today=today, kind=kind)
+            # Saved before the send: the delivery journal links to this row.
+            dispatch.error = INTERRUPTED_ERROR
+            dispatch.save()
+            _deliver_report(dispatch, key=key)
+        except Exception as exc:
+            logger.exception("investor_report: send failed tenant_id=%s recipient=%s kind=%s", tenant.pk, recipient_id, kind)
+            dispatch.error = f"{type(exc).__name__}: {exc}"
+    dispatch.save()
+    return dispatch
 
 
 def _enabled_tenant_ids() -> set[int]:

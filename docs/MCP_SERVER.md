@@ -273,11 +273,13 @@ Write tools for an AI assistant (`tools/assistant.py`, `assistant_actions.py`). 
 
 - `get_request_holders(request_id)` — read-only: pending approvers of the current step (`approval_id`, `user_id`, `has_card`, `card_in_private_chat`, `resend_count`, `resend_available_at`, `can_resend`, `can_message`). Module `requests`.
 - `resend_request_approval_card(request_id, approval_id)` — re-sends the Telegram card (old buttons removed). Module `requests`.
-- `resend_invest_return_approval_card(approval_id)`, `resend_project_investment_approval_card(approval_id)` — same for investment payouts and project investments; an undelivered first card is sent for the first time (`first_send=true`). Module `investments`.
+- `resend_invest_return_approval_card(approval_id)`, `resend_project_investment_approval_card(approval_id)` — same for investment payouts and project investments; an undelivered first card is sent for the first time (`first_send=true`; after a permanent delivery failure it can be retried at most 3 times, 10 s apart). Module `investments`.
 - `send_message_to_approver(request_id, user_id, text)` — reply to the approver's card in their private chat (needs `can_message=true`); text up to 1000 characters, HTML escaped, starts with the mark `Ассистент Kolberg по поручению <name>:`.
 - `add_request_comment(request_id, body)` — comment on a request with the prefix `Ассистент: `, written under the current user. Module `requests`.
 - `notify_me(text)` — message to the caller's own private Telegram chat only; HTML as in bot notifications (`<b>`, `<i>`), up to 4000 characters.
 - `list_assistant_actions(request_id, days, action, limit)` — read-only journal, newest first (`days` 1–90, `limit` 1–200); `result` is `ok | error | limited`, `phase` is `preview | execute` for confirmed actions. Any admin of the company sees all rows, including full message texts.
+
+Queued delivery: when the gateway accepts a message but delivers it later, the card re-send tools, `send_message_to_approver`, `send_message_to_user` and `notify_me` answer `status: "queued"` with a note. The call counts toward the limits (for cards, toward the 3 re-sends too); do not repeat it.
 
 Confirmed actions (`tools/assistant_writes.py`). Callable only by a live tenant admin: a technical account (pk=1, user `app`, `mcp-service-*`), an inactive user, a user without an active membership in the company or without a linked Telegram chat is refused. Each changing tool has `dry_run` (default `true`): the preview changes nothing and shows what will happen; `dry_run=false` executes. The owner's "yes" to the preview is required by the tool descriptions and the server prompt, not enforced by a code or token.
 

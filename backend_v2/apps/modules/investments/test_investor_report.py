@@ -6,7 +6,7 @@ reproduce them character for character.
 """
 
 import datetime as dt
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
@@ -16,10 +16,11 @@ from zoneinfo import ZoneInfo
 from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
+from django.db import transaction
 from django.test import SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APITestCase
 
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import gateway_ok
 from apps.modules.investments.investor_report import (
     InvestorReportError,
     ReportRow,
@@ -37,7 +38,17 @@ from apps.modules.investments.models import (
     ProjectInvestment,
 )
 from apps.modules.investments.services import usd_uzs_rate_on_or_before
+from apps.modules.telegram_approvals.fixtures import (
+    CONNECTION_LOST,
+    QUEUED,
+    REFUSED,
+    answers,
+    patch_gateway,
+    run_reconcile,
+    sent_keys,
+)
 from apps.modules.telegram_approvals.models import TelegramMessage, TenantTelegramChat
+from apps.modules.telegram_approvals.services import DELIVERY_QUEUED_NOTE
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
 User = get_user_model()
@@ -563,7 +574,7 @@ class RunInvestReportsTests(InvestorReportFixtures, TestCase):
         # Only AQUA is due at Monday 10:00 unless a test says otherwise.
         InvestReportConfig.objects.exclude(tenant=self.aqua).update(weekday=2)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_monday_10_sends_once_to_group(self, gw):
         gw.side_effect = gateway_ok()
         self.assertEqual(process_due_reports(now_dt=self.MONDAY_10), 1)
@@ -580,7 +591,7 @@ class RunInvestReportsTests(InvestorReportFixtures, TestCase):
         self.assertEqual(dispatch.telegram_message, TelegramMessage.objects.get())
         self.assertTrue(dispatch.telegram_message.history.filter(action="send", text=A2).exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_other_hour_or_day_is_silent(self, gw):
         gw.side_effect = gateway_ok()
         self.assertEqual(process_due_reports(now_dt=tashkent(2026, 10, 26, 9)), 0)
@@ -588,7 +599,7 @@ class RunInvestReportsTests(InvestorReportFixtures, TestCase):
         gw.assert_not_called()
         self.assertFalse(InvestReportDispatch.objects.exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_second_run_same_day_does_not_duplicate(self, gw):
         gw.side_effect = gateway_ok()
         process_due_reports(now_dt=self.MONDAY_10)
@@ -596,7 +607,7 @@ class RunInvestReportsTests(InvestorReportFixtures, TestCase):
         self.assertEqual(gw.call_count, 1)
         self.assertEqual(InvestReportDispatch.objects.count(), 1)
 
-    @patch(GATEWAY_PATH, return_value=None)
+    @patch_gateway(return_value=None)
     def test_gateway_error_is_failed(self, gw):
         self.assertEqual(process_due_reports(now_dt=self.MONDAY_10), 0)
         dispatch = InvestReportDispatch.objects.get()
@@ -605,7 +616,54 @@ class RunInvestReportsTests(InvestorReportFixtures, TestCase):
         self.assertTrue(dispatch.error)
         self.assertEqual(dispatch.text, A2)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
+    def test_accepted_report_is_sent_with_a_note_and_second_run_is_silent(self, gw):
+        for days, answer in ((0, QUEUED), (7, CONNECTION_LOST)):
+            with self.subTest(outcome=answer.outcome):
+                gw.reset_mock()
+                gw.side_effect = answers(answer)
+                now = self.MONDAY_10 + timedelta(days=days)
+                self.assertEqual(process_due_reports(now_dt=now), 1)
+                self.assertEqual(process_due_reports(now_dt=now + timedelta(minutes=30)), 0)
+                dispatch = InvestReportDispatch.objects.get(report_date=now.date())
+                self.assertEqual((dispatch.status, dispatch.error), ("sent", DELIVERY_QUEUED_NOTE))
+                self.assertIsNone(dispatch.telegram_message)
+
+                run_reconcile()
+
+                dispatch.refresh_from_db()
+                self.assertEqual((dispatch.status, dispatch.error), ("sent", ""))
+                self.assertIsNotNone(dispatch.telegram_message)
+                key = f"t{self.aqua.pk}:invest-report:{self.aqua.pk}:{now.date().isoformat()}"
+                self.assertEqual(sent_keys(gw), [key, key])
+
+    @patch_gateway()
+    def test_report_refused_for_good_goes_out_with_the_next_generation(self, gw):
+        gw.side_effect = answers(REFUSED)
+        self.assertEqual(process_due_reports(now_dt=self.MONDAY_10), 0)
+
+        self.assertEqual(process_due_reports(now_dt=self.MONDAY_10 + timedelta(minutes=30)), 1)
+
+        key = f"t{self.aqua.pk}:invest-report:{self.aqua.pk}:2026-10-26"
+        self.assertEqual(sent_keys(gw), [key, f"{key}:g1"])
+        self.assertEqual(
+            list(InvestReportDispatch.objects.order_by("pk").values_list("status", flat=True)), ["failed", "sent"]
+        )
+
+    @patch_gateway()
+    def test_rolled_back_run_repeats_the_same_key(self, gw):
+        gw.side_effect = answers()
+        with self.assertRaises(RuntimeError):
+            with transaction.atomic():
+                process_due_reports(now_dt=self.MONDAY_10)
+                raise RuntimeError("rollback")
+
+        process_due_reports(now_dt=self.MONDAY_10)
+
+        self.assertEqual(len(sent_keys(gw)), 2)
+        self.assertEqual(len(set(sent_keys(gw))), 1)
+
+    @patch_gateway()
     def test_inactive_chat_is_failed(self, gw):
         gw.side_effect = gateway_ok()
         TenantTelegramChat.objects.filter(tenant=self.aqua).update(is_active=False)
@@ -613,7 +671,7 @@ class RunInvestReportsTests(InvestorReportFixtures, TestCase):
         gw.assert_not_called()
         self.assertEqual(InvestReportDispatch.objects.get().status, "failed")
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_disabled_module_tenant_or_config_is_silent(self, gw):
         gw.side_effect = gateway_ok()
         TenantModuleConfig.objects.filter(tenant=self.aqua).update(is_enabled=False)
@@ -627,7 +685,7 @@ class RunInvestReportsTests(InvestorReportFixtures, TestCase):
         gw.assert_not_called()
         self.assertFalse(InvestReportDispatch.objects.exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_one_tenant_failure_does_not_stop_others(self, gw):
         gw.side_effect = gateway_ok()
         InvestReportConfig.objects.update(weekday=0)
@@ -643,14 +701,14 @@ class RunInvestReportsTests(InvestorReportFixtures, TestCase):
         statuses = dict(InvestReportDispatch.objects.values_list("tenant__subdomain", "status"))
         self.assertEqual(statuses, {"lemonaqua": "failed", "lemonfit": "sent", "lemonhavo": "sent"})
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_command_sends(self, gw):
         gw.side_effect = gateway_ok()
         out = StringIO()
         call_command("run_invest_reports", "--now=2026-10-26T10:00:00+05:00", stdout=out)
         self.assertIn("Investor reports dispatched: 1", out.getvalue())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_dry_run_prints_all_tenants_and_writes_nothing(self, gw):
         InvestReportConfig.objects.update(is_active=False)
         out = StringIO()
@@ -663,7 +721,7 @@ class RunInvestReportsTests(InvestorReportFixtures, TestCase):
             self.assertIn(text, output)
         self.assertIn("===== lemonaqua chat=-1001 due=no =====", output)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_dry_run_single_tenant(self, gw):
         out = StringIO()
         call_command("run_invest_reports", "--dry-run", "--tenant=lemonfit", "--now=2026-10-23T10:00:00+05:00", stdout=out)
@@ -810,7 +868,7 @@ class InvestReportApiTests(InvestorReportFixtures, APITestCase):
         self.assertEqual(self.get("preview/", date="2999-01-01").status_code, 400)
         self.assertEqual(self.get("preview/", start_month=13).status_code, 400)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_send_test_without_telegram(self, gw):
         self.client.force_authenticate(self.investor)
         res = self.post("send-test/")
@@ -818,7 +876,7 @@ class InvestReportApiTests(InvestorReportFixtures, APITestCase):
         self.assertEqual(res.data["detail"], "Привяжите Telegram в профиле")
         gw.assert_not_called()
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_send_test_goes_to_own_chat(self, gw):
         gw.side_effect = gateway_ok()
         res = self.post("send-test/", {"date": "2026-10-23"})
@@ -829,7 +887,7 @@ class InvestReportApiTests(InvestorReportFixtures, APITestCase):
         dispatch = InvestReportDispatch.objects.get()
         self.assertEqual((dispatch.kind, dispatch.created_by), ("test", self.admin))
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_send_now_to_group_and_journal(self, gw):
         gw.side_effect = gateway_ok()
         res = self.post("send-now/")
@@ -840,13 +898,26 @@ class InvestReportApiTests(InvestorReportFixtures, APITestCase):
         self.assertEqual(listing.status_code, 200)
         self.assertEqual([row["kind"] for row in listing.data], ["manual"])
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
+    def test_every_manual_send_has_its_own_key(self, gw):
+        gw.side_effect = answers()
+
+        for _ in range(2):
+            res = self.post("send-now/")
+            self.assertEqual(res.status_code, 200, res.content)
+
+        keys = sent_keys(gw)
+        self.assertEqual(len(set(keys)), 2)
+        prefix = f"t{self.aqua.pk}:invest-report:{self.aqua.pk}:manual:"
+        self.assertTrue(all(key.startswith(prefix) for key in keys), keys)
+
+    @patch_gateway()
     def test_send_now_without_active_chat(self, gw):
         InvestReportConfig.objects.filter(tenant=self.aqua).update(telegram_chat=None)
         self.assertEqual(self.post("send-now/").status_code, 400)
         gw.assert_not_called()
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_manual_send_does_not_block_scheduled(self, gw):
         gw.side_effect = gateway_ok()
         InvestReportConfig.objects.update(is_active=True, weekday=2)

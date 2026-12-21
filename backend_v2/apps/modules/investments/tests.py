@@ -1,6 +1,7 @@
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from io import StringIO
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from django.core.management import call_command
@@ -56,32 +57,21 @@ from apps.modules.investments.services import (
 )
 from apps.modules.investments.views import PublicInvestPayoutScheduleByTokenView
 from apps.tenants.models import Tenant
-from apps.modules.telegram_approvals.models import TelegramMessage, TenantTelegramChat
+from apps.modules.telegram_approvals.fixtures import (
+    CONNECTION_LOST,
+    QUEUED,
+    REFUSED,
+    OnCommitAPIClient,
+    answers,
+    fake_deliver,
+    patch_gateway,
+    sent_keys,
+)
+from apps.modules.telegram_approvals.models import TenantTelegramChat
 
 
 User = get_user_model()
 factory = APIRequestFactory()
-
-
-def _send_linking_message(tenant):
-    """Mock TelegramDispatcher.send как в проде: создаёт TelegramMessage и привязывает его к approval."""
-    counter = {"n": 0}
-
-    def _send(*, recipient_id, link=None, external_user_id=None, **_kwargs):
-        counter["n"] += 1
-        message = TelegramMessage.objects.create(
-            tenant=tenant,
-            recipient_id=str(recipient_id or ""),
-            external_user_id=external_user_id,
-            message_id=9000 + counter["n"],
-            sent_at=timezone.now(),
-        )
-        if link is not None:
-            link.telegram_message = message
-            link.save(update_fields=["telegram_message"])
-        return message
-
-    return _send
 
 
 class InvestmentTextsWithoutCompanyTests(SimpleTestCase):
@@ -1339,6 +1329,8 @@ class InvestCompanyRemovalApiTests(APITestCase):
 
 @override_settings(BASE_DOMAIN="example.com", N8N_INTEGRATION_TOKEN="", ALLOWED_HOSTS=["*"])
 class InvestmentApprovalFlowTests(APITestCase):
+    client_class = OnCommitAPIClient
+
     def setUp(self):
         self.tenant = Tenant.objects.create(name="InvestFlow", subdomain="investflow", is_active=True)
         self.host = "investflow.example.com"
@@ -1427,9 +1419,9 @@ class InvestmentApprovalFlowTests(APITestCase):
         )
         self.assertEqual(res.status_code, 404)
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_create_return_creates_approvals_and_dispatches_first_step(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         response = self.client.post(
             "/api/investments/returns/",
             {
@@ -1464,9 +1456,9 @@ class InvestmentApprovalFlowTests(APITestCase):
         self.assertTrue(text.strip().startswith("<b>"))
         self.assertEqual(call_kw["buttons"][0][0]["label"], "✅ Проверено")
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_callback_enforces_authorization_and_final_confirmation(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         response = self.client.post(
             "/api/investments/returns/",
             {
@@ -1550,7 +1542,7 @@ class InvestmentApprovalFlowTests(APITestCase):
         self.assertTrue(inv_return.confirmed)
 
     @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.edit")
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_serial_step_with_several_approvers_sends_card_once_each(self, bridge_mock, edit_mock):
         """Решение одного согласующего на шаге не должно заново слать карточку остальным."""
         cfg_payload = {
@@ -1575,7 +1567,7 @@ class InvestmentApprovalFlowTests(APITestCase):
         }
         response = self.client.put("/api/investments/approval-config/", cfg_payload, format="json", HTTP_HOST=self.host)
         self.assertEqual(response.status_code, 200)
-        bridge_mock.side_effect = _send_linking_message(self.tenant)
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         edit_mock.return_value = MagicMock()
 
         response = self.client.post(
@@ -1618,9 +1610,9 @@ class InvestmentApprovalFlowTests(APITestCase):
         self.assertEqual(len(sent_approval_ids), len(set(sent_approval_ids)))
         self.assertEqual(bridge_mock.call_args_list[-1].kwargs["recipient_id"], "666000")
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_reject_keeps_return_unconfirmed(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         response = self.client.post(
             "/api/investments/returns/",
             {
@@ -1658,9 +1650,9 @@ class InvestmentApprovalFlowTests(APITestCase):
         self.assertEqual(second_step.decision, InvestmentReturnApproval.DECISION_REJECTED)
         self.assertEqual(second_step.decision_comment, INVESTMENT_APPROVAL_CASCADE_REJECTION_COMMENT)
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_payment_step_uses_payment_buttons_and_chat_id(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         create_res = self.client.post(
             "/api/investments/returns/",
             {
@@ -1699,9 +1691,9 @@ class InvestmentApprovalFlowTests(APITestCase):
         self.assertIn("Ожидается подтверждение от", call_kw["text"])
         self.assertIn("Второй Подтверждающий", call_kw["text"])
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_duplicate_webhook_callback_strips_inline_buttons(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         response = self.client.post(
             "/api/investments/returns/",
             {
@@ -1746,9 +1738,9 @@ class InvestmentApprovalFlowTests(APITestCase):
         res = self.client.get("/api/investments/approval-config/?recipient=invalid", HTTP_HOST=self.host)
         self.assertEqual(res.status_code, 400)
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_uses_return_type_specific_config_when_present(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         self.client.put(
             "/api/investments/approval-config/",
             {
@@ -1802,7 +1794,7 @@ class InvestmentApprovalFlowTests(APITestCase):
         div_call_kw = bridge_mock.call_args.kwargs
         self.assertEqual(div_call_kw["recipient_id"], str(self.approver1.telegram_chat_id))
         bridge_mock.reset_mock()
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         pct_res = self.client.post(
             "/api/investments/returns/",
             {
@@ -1820,9 +1812,9 @@ class InvestmentApprovalFlowTests(APITestCase):
         pct_call_kw = bridge_mock.call_args.kwargs
         self.assertEqual(pct_call_kw["recipient_id"], str(self.approver2.telegram_chat_id))
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_notification_step_dispatches_without_buttons_and_auto_approves(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         tg_chat_888 = TenantTelegramChat.objects.create(tenant=self.tenant, name="Chat 888001", chat_id="888001")
         put_res = self.client.put(
             "/api/investments/approval-config/",
@@ -1883,9 +1875,9 @@ class InvestmentApprovalFlowTests(APITestCase):
         serial_idx = next(i for i, c in enumerate(bridge_mock.call_args_list) if c.kwargs.get("recipient_id") == str(self.approver1.telegram_chat_id) and c.kwargs.get("buttons"))
         self.assertLess(notify_idx, serial_idx)
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_zz_recipient_specific_confirmation_chat_overrides_type_default(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
 
         tg_chat_111 = TenantTelegramChat.objects.create(tenant=self.tenant, name="Chat 111111", chat_id="111111")
         tg_chat_222 = TenantTelegramChat.objects.create(tenant=self.tenant, name="Chat 222222", chat_id="222222")
@@ -1968,7 +1960,7 @@ class InvestmentApprovalFlowTests(APITestCase):
         self.assertEqual(call_kw_partner["recipient_id"], "222222")
 
         bridge_mock.reset_mock()
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         create_i = self.client.post(
             "/api/investments/returns/",
             {
@@ -2007,6 +1999,8 @@ class InvestmentApprovalFlowTests(APITestCase):
 
 @override_settings(BASE_DOMAIN="example.com", N8N_INTEGRATION_TOKEN="", ALLOWED_HOSTS=["*"])
 class InvestmentProjectApprovalFlowTests(APITestCase):
+    client_class = OnCommitAPIClient
+
     def setUp(self):
         self.tenant = Tenant.objects.create(name="ProjInvFlow", subdomain="projinvflow", is_active=True)
         self.host = "projinvflow.example.com"
@@ -2056,9 +2050,9 @@ class InvestmentProjectApprovalFlowTests(APITestCase):
         )
         self.assertEqual(response.status_code, 200)
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_create_placement_creates_approvals_and_telegram_card(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         response = self.client.post(
             "/api/investments/project-investments/",
             {
@@ -2085,9 +2079,9 @@ class InvestmentProjectApprovalFlowTests(APITestCase):
         self.assertTrue(call_kw["text"].strip().startswith("<b>"))
         self.assertEqual(call_kw["buttons"][0][0]["label"], "✅ Проверено")
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_project_investment_approvals_list_filtered_by_record(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         create_response = self.client.post(
             "/api/investments/project-investments/",
             {
@@ -2127,10 +2121,10 @@ class InvestmentProjectApprovalFlowTests(APITestCase):
         self.assertTrue(all(row["project_investment"] == project_investment_id for row in rows))
         self.assertEqual(rows[0]["approver_username"], self.approver1.username)
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_project_investment_confirmation_step_uses_investment_wording(self, bridge_mock):
         """Текст шага confirmation — про вложение; кнопка подтверждения остаётся «Выплачено»."""
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         response = self.client.post(
             "/api/investments/project-investments/",
             {
@@ -2146,7 +2140,7 @@ class InvestmentProjectApprovalFlowTests(APITestCase):
         self.assertEqual(response.status_code, 201)
         pi = ProjectInvestment.objects.get(id=response.data["id"])
         first_step = pi.approvals.get(step=1)
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         self.assertEqual(
             self.client.post(
                 "/api/messaging-gateway/webhook/",
@@ -2175,9 +2169,9 @@ class InvestmentProjectApprovalFlowTests(APITestCase):
         self.assertNotIn("✅ Вложено", labels)
 
     @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.edit")
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_webhook_invp_prefix_sets_confirmed(self, bridge_mock, edit_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         edit_mock.return_value = MagicMock()
         response = self.client.post(
             "/api/investments/project-investments/",
@@ -2237,9 +2231,9 @@ class InvestmentProjectApprovalFlowTests(APITestCase):
         ]
         self.assertTrue(any("Заявка на вложение подтверждена" in t for t in texts))
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_reject_on_first_step_cascades_all_pending(self, bridge_mock):
-        bridge_mock.return_value = MagicMock()
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         response = self.client.post(
             "/api/investments/project-investments/",
             {
@@ -2283,7 +2277,7 @@ class InvestmentProjectApprovalFlowTests(APITestCase):
         )
 
     @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.edit")
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_serial_step_with_several_approvers_sends_card_once_each(self, bridge_mock, edit_mock):
         """Решение одного согласующего на шаге не должно заново слать карточку остальным."""
         approver3 = User.objects.create_user(
@@ -2317,7 +2311,7 @@ class InvestmentProjectApprovalFlowTests(APITestCase):
             "/api/investments/project-approval-config/", cfg_payload, format="json", HTTP_HOST=self.host
         )
         self.assertEqual(response.status_code, 200)
-        bridge_mock.side_effect = _send_linking_message(self.tenant)
+        bridge_mock.side_effect = fake_deliver(self.tenant)
         edit_mock.return_value = MagicMock()
 
         response = self.client.post(
@@ -2670,11 +2664,9 @@ class InvestNotificationPayloadContractTests(TestCase):
 
         with patch(
             "apps.modules.telegram_approvals.services.get_tenant_bot_token", return_value="BOT_TOKEN_X",
-        ), patch(
-            "apps.modules.telegram_approvals.services.post_messaging_gateway", side_effect=fake_post,
-        ):
+        ), patch_gateway(side_effect=fake_post):
             ok = _dispatch_payout_notification(
-                schedule=self.schedule, config=self.cfg, text="<b>hello</b>",
+                schedule=self.schedule, config=self.cfg, text="<b>hello</b>", log=SimpleNamespace(pk=1),
             )
 
         self.assertTrue(ok)
@@ -2696,11 +2688,9 @@ class InvestNotificationPayloadContractTests(TestCase):
         self.user.save(update_fields=["telegram_chat_id"])
         self.cfg.refresh_from_db()
 
-        with patch(
-            "apps.modules.telegram_approvals.services.post_messaging_gateway",
-        ) as mock_post:
+        with patch_gateway() as mock_post:
             ok = _dispatch_payout_notification(
-                schedule=self.schedule, config=self.cfg, text="x",
+                schedule=self.schedule, config=self.cfg, text="x", log=SimpleNamespace(pk=1),
             )
 
         self.assertFalse(ok)
@@ -3272,10 +3262,10 @@ class InvestNotificationTelegramDispatcherTests(TestCase):
 
         with patch(
             "apps.modules.telegram_approvals.services.get_tenant_bot_token", return_value="BOT_TOKEN_X",
-        ), patch(
-            "apps.modules.telegram_approvals.services.post_messaging_gateway", return_value=gateway_response,
-        ):
-            return _dispatch_payout_notification(schedule=self.schedule, config=self.cfg, text="<b>hello</b>")
+        ), patch_gateway(return_value=gateway_response):
+            return _dispatch_payout_notification(
+                schedule=self.schedule, config=self.cfg, text="<b>hello</b>", log=SimpleNamespace(pk=1)
+            )
 
     def test_sent_card_is_persisted_with_history(self):
         from apps.modules.telegram_approvals.models import TelegramMessage, TelegramMessageHistory
@@ -3334,6 +3324,31 @@ class InvestNotificationHourlyCronTests(TestCase):
             currency="USD",
             created_by=self.user,
         )
+
+    @patch_gateway()
+    def test_accepted_reminder_is_not_repeated_and_refused_is(self, gw):
+        import datetime as dt
+        from apps.modules.investments.notification_services import (
+            TASHKENT_TZ,
+            process_due_invest_payout_notifications,
+        )
+
+        self.tenant.set_telegram_bot_token("123:HOURTOKEN")
+        self.tenant.save(update_fields=["telegram_bot_token_enc"])
+        for day, answer, expected_sends in ((20, QUEUED, 1), (21, CONNECTION_LOST, 1), (22, REFUSED, 2)):
+            with self.subTest(outcome=answer.outcome):
+                gw.reset_mock()
+                gw.side_effect = answers(answer)
+                for minute in (0, 30):
+                    process_due_invest_payout_notifications(
+                        now_dt=dt.datetime(2026, 5, day, 14, minute, tzinfo=TASHKENT_TZ)
+                    )
+
+                log = InvestPayoutNotificationLog.objects.get(sent_date=date(2026, 5, day))
+                keys = sent_keys(gw)
+                self.assertEqual(len(keys), expected_sends)
+                self.assertEqual(len(set(keys)), expected_sends)
+                self.assertEqual(keys[-1], f"t{self.tenant.pk}:invest-payout-log:{log.pk}")
 
     def test_crontab_runs_invest_notifications_hourly(self):
         from pathlib import Path

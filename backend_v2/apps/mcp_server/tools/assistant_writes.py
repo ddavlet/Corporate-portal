@@ -30,6 +30,7 @@ from apps.mcp_server.assistant_actions import (
     check_reject_tenant_limit,
     check_under_lock,
     check_user_message_limits,
+    deliver_reserved,
     display_name,
     ensure_admin,
     ensure_live_admin,
@@ -191,9 +192,6 @@ def send_message_to_user(tenant_id: int, user_id: int, text: str, dry_run: bool 
         entry.phase = _phase(dry_run)
         ensure_live_admin(user, tenant, None)
 
-        from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
-        from apps.modules.telegram_approvals.services import TelegramDispatcher
-
         body = (text or "").strip()
         max_chars = settings.MCP_ASSISTANT_MESSAGE_MAX_CHARS
         if not body:
@@ -228,26 +226,10 @@ def send_message_to_user(tenant_id: int, user_id: int, text: str, dry_run: bool 
             lock_key=tenant_lock_key(tenant),
             check=lambda: check_user_message_limits(tenant=tenant, recipient_user_id=recipient.pk),
         )
-        log_args = (tenant.id, recipient.pk)
-        try:
-            sent = TelegramDispatcher(tenant).send(
-                action=get_requests_messaging_gateway_settings(tenant=tenant).send_action,
-                recipient_id=str(recipient.telegram_chat_id),
-                text=final_text,
-            )
-        except Exception as exc:
-            logger.exception(
-                "mcp assistant: gateway error send_message_to_user tenant_id=%s recipient_user_id=%s", *log_args
-            )
-            raise ValueError("Messaging gateway failed") from exc
-        if sent is None:
-            logger.warning(
-                "mcp assistant: gateway failed send_message_to_user tenant_id=%s recipient_user_id=%s", *log_args
-            )
-            raise ValueError("Messaging gateway failed")
-
-        entry.telegram_message_id = sent.message_id
-        return {"ok": True, "mode": "execute", "recipient_user_id": recipient.pk, "message_id": sent.message_id}
+        sent = deliver_reserved(
+            entry, recipient_id=str(recipient.telegram_chat_id), text=final_text, log=logger
+        )
+        return {"ok": True, "mode": "execute", "recipient_user_id": recipient.pk, **sent}
 
 
 # ---------------------------------------------------------------------------

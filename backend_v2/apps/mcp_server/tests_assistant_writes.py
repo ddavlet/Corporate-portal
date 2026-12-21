@@ -18,6 +18,7 @@ from apps.modules.bank_expenses.models import BankExpense
 from apps.modules.cashier.models import CashExpense
 from apps.modules.corporate_card.models import CardExpense
 from apps.modules.requests.models import Approval, Request, RequestComment
+from apps.modules.telegram_approvals.tests_dispatch_on_commit import failed_permanent_response
 from apps.modules.vendors.models import Vendor
 from apps.modules.wallets.models import BankAccount, Wallet
 from apps.modules.wallets.resolution import get_or_create_cash_wallet, get_or_create_corporate_wallet
@@ -395,7 +396,7 @@ class SendMessageToUserTests(_WritesTestBase):
     @override_settings(MCP_ASSISTANT_MSG_RECIPIENT_COOLDOWN_SECONDS=0)
     @patch(GATEWAY_POST)
     def test_gateway_failure_is_logged(self, mocked_post):
-        mocked_post.return_value = _gateway_response(None)
+        mocked_post.return_value = failed_permanent_response()
 
         with self.assertLogs("apps.mcp_server.tools.assistant_writes", level="WARNING"):
             result = self._send()

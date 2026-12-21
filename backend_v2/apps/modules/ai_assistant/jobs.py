@@ -16,6 +16,7 @@ from .chain import add_node, build_messages, path_to_root
 from .config import AGENT_MODEL, CONFIRMATION_TTL_HOURS, EXECUTOR_MAX_WORKERS
 from .mcp_client import mint_mcp_access_token, open_mcp
 from .models import ChainNode, PendingConfirmation, UsageRecord
+from .telegram_binders import bind_confirmation
 from .telegram_out import (
     render_answer_html,
     render_confirmation,
@@ -86,6 +87,9 @@ def _send_text_node(tenant, chat_id, reply_to_message_id, text) -> bool:
     if not sent:
         logger.warning("ai_assistant: service reply was not delivered chat_id=%s", chat_id)
         return False
+    if sent[0] is None:
+        # Принято шлюзом, придёт позже: номера сообщения ещё нет, узел создавать не из чего.
+        return True
     add_node(
         tenant=tenant,
         chat_id=chat_id,
@@ -106,11 +110,13 @@ def _send_error(tenant, chat_id, reply_to_message_id) -> None:
 
 
 def _deliver_answer(tenant, chat_id, reply_to_message_id, outcome) -> bool:
-    """True, если доставлены все части ответа."""
+    """True, если шлюз принял все части ответа (часть без сообщения придёт позже, без узла цепочки)."""
     sent = send_answer(tenant, chat_id, reply_to_message_id, outcome.text)
     parts = split_message(render_answer_html(outcome.text))
     parent = reply_to_message_id
     for message, part in zip(sent, parts):
+        if message is None:
+            continue
         add_node(
             tenant=tenant,
             chat_id=chat_id,
@@ -123,7 +129,7 @@ def _deliver_answer(tenant, chat_id, reply_to_message_id, outcome) -> bool:
         parent = message.message_id
     if len(sent) < len(parts):
         logger.warning(
-            "ai_assistant: answer delivered %s of %s parts chat_id=%s", len(sent), len(parts), chat_id
+            "ai_assistant: answer accepted %s of %s parts chat_id=%s", len(sent), len(parts), chat_id
         )
         if not sent:
             _send_error(tenant, chat_id, reply_to_message_id)
@@ -144,24 +150,16 @@ def _deliver_confirmation(tenant, chat_id, reply_to_message_id, *, user, tg_id, 
     )
     text = render_confirmation(outcome.pending_tool_calls, descriptions)
     try:
-        message = send_confirmation(tenant, chat_id, reply_to_message_id, pending.pk, text)
+        delivery = send_confirmation(tenant, chat_id, reply_to_message_id, pending.pk, text)
     except Exception:
         _close_pending(pending)
         raise
-    if message is None:
+    if not delivery.accepted or delivery.sent_unbound:
+        # Без message_id нажатие не с чем сопоставить: такие кнопки не сработают никогда.
         _close_pending(pending)
         raise RuntimeError("confirmation message was not sent")
-    pending.confirmation_message = message
-    pending.save(update_fields=["confirmation_message"])
-    add_node(
-        tenant=tenant,
-        chat_id=chat_id,
-        message_id=message.message_id,
-        parent_message_id=reply_to_message_id,
-        kind=ChainNode.KIND_BOT_AGENT,
-        text=text,
-        agent_messages=None,
-    )
+    if delivery.delivered:
+        bind_confirmation(pending, delivery.telegram_message)
 
 
 def _close_pending(pending) -> None:

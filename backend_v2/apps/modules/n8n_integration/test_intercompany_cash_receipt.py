@@ -1,15 +1,15 @@
 """POST cash-withdrawals/intercompany-receipts/: n8n creates an expected cash receipt in the УК."""
 
 from decimal import Decimal
-from unittest.mock import patch
 
 from django.conf import settings
 from django.test import override_settings
 from rest_framework.test import APITestCase
 
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, CashWithdrawalFixtures, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import CashWithdrawalFixtures, gateway_ok
 from apps.modules.cash_withdrawals.models import CashWithdrawalReceipt
 from apps.modules.requests.models import Request
+from apps.modules.telegram_approvals.fixtures import patch_gateway
 from apps.modules.wallets.models import CashRegister, Wallet
 from apps.modules.wallets.resolution import get_or_create_cash_wallet
 from apps.tenants.models import Tenant
@@ -23,7 +23,7 @@ class N8nIntercompanyCashReceiptTests(CashWithdrawalFixtures, APITestCase):
         self.make_fixtures()
         self.sender = Tenant.objects.create(name="Lemonfit ONE", subdomain="lemonone", is_active=True)
         self.url = f"{settings.N8N_INTEGRATION_URL_PREFIX.rstrip('/')}/cash-withdrawals/intercompany-receipts/"
-        gw_patcher = patch(GATEWAY_PATH, side_effect=gateway_ok())
+        gw_patcher = patch_gateway(side_effect=gateway_ok())
         self.gw = gw_patcher.start()
         self.addCleanup(gw_patcher.stop)
 

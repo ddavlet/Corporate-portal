@@ -6,12 +6,11 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from django.contrib.contenttypes.models import ContentType
-
 from apps.modules.notes.models import Note
 from apps.modules.notes.serializers import NoteCreateSerializer, NoteSerializer, RecipientOptionSerializer
-from apps.modules.telegram_approvals.models import Notification
-from apps.modules.telegram_approvals.services import TelegramDispatcher
+from apps.modules.notes.telegram_binders import bind_note
+from apps.modules.telegram_approvals.delivery_keys import make_delivery_key
+from apps.modules.telegram_approvals.services import DeliveryOutcome, TelegramDispatcher
 from apps.tenants.integration_settings import get_notes_integration_settings
 from apps.tenants.permissions import HasEffectiveModuleAccess
 from apps.tenants.shared_host import is_shared_host
@@ -48,14 +47,16 @@ def _tenant_absolute_url(*, request, tenant, path: str) -> str:
     return request.build_absolute_uri(path)
 
 
-def _send_note_via_gateway(*, bot_token: str, chat_id: int, text: str, tenant):
-    dispatcher = TelegramDispatcher(tenant)
-    return dispatcher.send(
+def _send_note_via_gateway(*, note: Note, chat_id: int, text: str) -> DeliveryOutcome:
+    return TelegramDispatcher(note.tenant).deliver(
         action="send",
         recipient_id=chat_id,
         text=text,
+        idempotency_key=make_delivery_key(note.tenant_id, "note", note.pk, "to", chat_id),
+        kind="note",
         buttons=[],
-        link=None,
+        link=note,
+        binder="apps.modules.notes.telegram_binders.bind_note",
     )
 
 
@@ -113,40 +114,31 @@ class NotesCreateView(APIView):
 
         bot_token = tenant.get_telegram_bot_token()
         delivery_error = ""
-        tg_message = None
+        outcome = None
         if not bot_token:
             delivery_error = "Токен бота для messaging gateway не настроен для компании."
         elif not recipient.telegram_chat_id:
             delivery_error = "У получателя не настроен recipient_id (telegram_chat_id)."
         else:
             try:
-                tg_message = _send_note_via_gateway(
-                    bot_token=bot_token,
-                    chat_id=recipient.telegram_chat_id,
-                    text=text,
-                    tenant=tenant,
-                )
-                if tg_message is None:
+                outcome = _send_note_via_gateway(note=note, chat_id=recipient.telegram_chat_id, text=text)
+                if not outcome.accepted:
                     delivery_error = "Messaging gateway вернул ошибку при отправке."
             except Exception as exc:  # noqa: BLE001
                 delivery_error = str(exc)
 
-        if tg_message is not None:
-            Notification.objects.create(
-                tenant=tenant,
-                kind=Notification.KIND_NOTE,
-                telegram_message=tg_message,
-                content_type=ContentType.objects.get_for_model(Note),
-                object_id=note.pk,
-            )
+        if outcome is not None and outcome.delivered:
+            bind_note(note, outcome.telegram_message)
+            note.refresh_from_db()
+        elif outcome is not None and outcome.sent_unbound:
             note.delivery_status = Note.DELIVERY_SENT
             note.sent_at = timezone.now()
-            note.delivery_error = ""
-            note.save(update_fields=["delivery_status", "sent_at", "delivery_error"])
-        else:
+            note.save(update_fields=["delivery_status", "sent_at"])
+        elif outcome is None or not outcome.accepted:
             note.delivery_status = Note.DELIVERY_FAILED
             note.delivery_error = delivery_error[:1000]
             note.save(update_fields=["delivery_status", "delivery_error"])
+        # Otherwise the gateway delivers the note later: it stays pending until bind_note.
 
         return Response(
             {

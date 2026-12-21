@@ -9,6 +9,7 @@ from django.test import override_settings
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.modules.telegram_approvals.fixtures import fake_deliver
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 from apps.modules.bank_expenses.models import BankExpense, BankRevenue
 from apps.modules.cashier.models import CashExpense
@@ -1889,9 +1890,9 @@ class N8nInvestReturnPortalCreateTests(APITestCase):
     def _headers(self):
         return {"HTTP_HOST": "acme.example.com", "HTTP_X_N8N_INTEGRATION_TOKEN": "integ-test-secret"}
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_portal_create_returns_201_and_creates_approval(self, tg_mock):
-        tg_mock.return_value = None
+        tg_mock.side_effect = fake_deliver(self.tenant)
         payload = {
             "date": "2026-06-08",
             "billing_date": "2026-06-01",

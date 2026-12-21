@@ -231,6 +231,66 @@ def reserve_delivery(entry: ActionEntry, *, lock_key: tuple[int, int], check: Ca
     entry.row_id = row.pk
 
 
+DELIVERY_KIND = "mcp-action"
+ACTION_LOG_BINDER = "apps.mcp_server.assistant_actions.bind_action_log"
+QUEUED_NOTE = "Accepted by the Telegram gateway, it will be delivered later. Do not retry."
+
+
+def bind_action_log(row: AssistantActionLog, telegram_message) -> str:
+    """Write the message_id of a message delivered later into its journal row (``TelegramDelivery.binder``)."""
+    from apps.modules.telegram_approvals.binders import BIND_ALREADY, BIND_BOUND
+
+    bound = AssistantActionLog.objects.filter(pk=row.pk, telegram_message_id__isnull=True).update(
+        telegram_message_id=telegram_message.message_id
+    )
+    return BIND_BOUND if bound else BIND_ALREADY
+
+
+def deliver_reserved(
+    entry: ActionEntry, *, recipient_id: str, text: str, log: logging.Logger, **send_kwargs
+) -> dict[str, Any]:
+    """Send the message of a call after ``reserve_delivery``; the key is its journal row.
+
+    Returns the delivery part of the tool answer: ``message_id``, and for a message the gateway
+    delivers later also ``status="queued"`` with a note not to retry (it counts toward the limits).
+    A refusal raises ValueError, as every failure of a tool does.
+    """
+    from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
+    from apps.modules.telegram_approvals.delivery_keys import make_delivery_key
+    from apps.modules.telegram_approvals.services import TelegramDispatcher
+
+    tenant = entry.tenant
+    log_args = (
+        entry.action, tenant.pk, send_kwargs.get("request_id"), getattr(entry.recipient_user, "pk", None)
+    )
+    try:
+        outcome = TelegramDispatcher(tenant).deliver(
+            action=get_requests_messaging_gateway_settings(tenant=tenant).send_action,
+            recipient_id=recipient_id,
+            text=text,
+            idempotency_key=make_delivery_key(tenant.pk, DELIVERY_KIND, entry.row_id),
+            kind=DELIVERY_KIND,
+            link=AssistantActionLog.objects.get(pk=entry.row_id),
+            binder=ACTION_LOG_BINDER,
+            **send_kwargs,
+        )
+    except Exception as exc:
+        log.exception(
+            "mcp assistant: gateway error action=%s tenant_id=%s request_id=%s recipient_user_id=%s", *log_args
+        )
+        raise ValueError("Messaging gateway failed") from exc
+    if not outcome.accepted:
+        log.warning(
+            "mcp assistant: gateway failed action=%s tenant_id=%s request_id=%s recipient_user_id=%s", *log_args
+        )
+        raise ValueError("Messaging gateway failed")
+    if not outcome.delivered:
+        return {"status": "queued", "message_id": None, "note": QUEUED_NOTE}
+    # action_log writes it into the journal row when the call ends.
+    entry.telegram_message_id = outcome.telegram_message.message_id
+    return {"message_id": entry.telegram_message_id}
+
+
 def _int_or_none(value) -> int | None:
     try:
         return int(value) if value is not None else None

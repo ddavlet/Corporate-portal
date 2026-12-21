@@ -20,6 +20,7 @@ from apps.modules.requests.card_expense_auto_requests import (
 )
 from apps.modules.requests.models import CardAutoRequestNotification, Request
 from apps.modules.requests.tests_card_expense_auto_requests import CardExpenseAutoRequestTestMixin
+from apps.modules.telegram_approvals.fixtures import delivered, refused
 from apps.modules.telegram_approvals.models import TelegramMessage
 from apps.modules.telegram_approvals.services import TelegramDispatcher
 from apps.tenants.models import TenantMembership
@@ -36,18 +37,20 @@ class CardAutoRequestNotifyTestMixin(CardExpenseAutoRequestTestMixin):
         self.sent = []
         # A plain function on the class binds as a method, so it receives the dispatcher instance.
         send_patcher = patch.object(
-            TelegramDispatcher, "send", new=lambda dispatcher, **kwargs: self._fake_send(dispatcher, **kwargs)
+            TelegramDispatcher, "deliver", new=lambda dispatcher, **kwargs: self._fake_send(dispatcher, **kwargs)
         )
         send_patcher.start()
         self.addCleanup(send_patcher.stop)
 
     def _fake_send(self, dispatcher, **kwargs):
         self.sent.append(kwargs)
-        return TelegramMessage.objects.create(
-            tenant=dispatcher.tenant,
-            recipient_id=str(kwargs["recipient_id"]),
-            message_id=next(_message_ids),
-            sent_at=timezone.now(),
+        return delivered(
+            TelegramMessage.objects.create(
+                tenant=dispatcher.tenant,
+                recipient_id=str(kwargs["recipient_id"]),
+                message_id=next(_message_ids),
+                sent_at=timezone.now(),
+            )
         )
 
     def _member(self, username, *, chat_id=None, active=True):
@@ -123,7 +126,7 @@ class CardAutoRequestNotifyTests(CardAutoRequestNotifyTestMixin, TestCase):
         self.config.notify_users.set([user])
         expense = self._expense()
 
-        with patch.object(TelegramDispatcher, "send", return_value=None):
+        with patch.object(TelegramDispatcher, "deliver", return_value=refused()):
             with self.captureOnCommitCallbacks(execute=True):
                 run_card_expense_auto_requests_hook(tenant=self.tenant, expense_ids=[expense.pk])
 

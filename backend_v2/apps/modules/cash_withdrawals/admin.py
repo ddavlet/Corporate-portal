@@ -12,6 +12,7 @@ from apps.modules.cash_withdrawals.models import (
     CashWithdrawalRule,
 )
 from apps.modules.cash_withdrawals.services import close_receipt
+from apps.modules.telegram_approvals.delivery_keys import new_event_nonce
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,8 @@ class CashWithdrawalReceiptAdmin(admin.ModelAdmin):
     @admin.action(description="Переотправить карточку")
     def resend_card(self, request, queryset):
         sent, skipped = 0, 0
+        # One round per click: every click really sends, a repeat inside it does not.
+        round_key = f"admin-{new_event_nonce()}"
         for receipt in queryset:
             if receipt.status != CashWithdrawalReceipt.Status.PENDING:
                 skipped += 1
@@ -94,7 +97,7 @@ class CashWithdrawalReceiptAdmin(admin.ModelAdmin):
                 "tenant", "request", "wallet", "wallet__cash_register"
             ).get(pk=receipt.pk)
             try:
-                messaging.send_receipt_cards(full_receipt)
+                messaging.send_receipt_cards(full_receipt, round_key=round_key)
             except Exception:
                 logger.exception("cash_withdrawals: resend card failed receipt_id=%s", full_receipt.pk)
                 continue

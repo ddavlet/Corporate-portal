@@ -1,6 +1,5 @@
 from datetime import datetime, timezone as dt_timezone
 from decimal import Decimal
-from unittest.mock import patch
 
 from django.test import TestCase, override_settings
 
@@ -9,10 +8,11 @@ from apps.modules.cash_desk.fixtures import CashDeskFixtures
 from apps.modules.cash_desk.models import CashDeskMessage, CashRegisterTransferTarget
 from apps.modules.cash_desk.services import SAME_WALLET_ERROR, on_request_payed
 from apps.modules.cash_desk.transfer_revenue import STALE_TARGET_ERROR
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import gateway_ok
 from apps.modules.cashier.models import CashExpense, CashRevenue
 from apps.modules.requests.models import Request
 from apps.modules.requests.status_events import dispatch_request_payed_event_handlers
+from apps.modules.telegram_approvals.fixtures import patch_gateway
 
 
 @override_settings(BASE_DOMAIN="example.com", N8N_INTEGRATION_TOKEN="")  # n8n PAYED handler must not hit network
@@ -48,7 +48,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         data.update(kw)
         return self.make_request(**data)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_cash_expense_sends_one_message(self, gw):
         gw.side_effect = gateway_ok()
         req = self.make_request()
@@ -66,7 +66,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertIsNotNone(msg.telegram_message_id)
         self.assertFalse(CashRevenue.objects.filter(tenant=self.tenant).exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_invest_cash_uses_expense_wallet(self, gw):
         gw.side_effect = gateway_ok()
         req = self.make_request(payment_type="Инвест. наличные")
@@ -77,7 +77,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertIn("🏦 <b>Касса:</b> Сейф", gw.call_args.kwargs["payload"]["text"])
         self.assertEqual(CashDeskMessage.objects.get(request=req).status, CashDeskMessage.Status.SENT)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_without_cash_expense_falls_back_to_default_register(self, gw):
         gw.side_effect = gateway_ok()
         req = self.make_request(wallet_ref=None)
@@ -85,7 +85,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
 
         self.assertIn("🏦 <b>Касса:</b> Основная касса", gw.call_args.kwargs["payload"]["text"])
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_transfer_creates_revenue_and_message(self, gw):
         gw.side_effect = gateway_ok()
         req = self._transfer_request()
@@ -108,7 +108,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertEqual(msg.status, CashDeskMessage.Status.SENT)
         self.assertEqual(msg.revenue_error, "")
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_transfer_unresolved_still_sends_and_logs(self, gw):
         gw.side_effect = gateway_ok()
         req = self._transfer_request(description="Без строки назначения")
@@ -128,7 +128,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
             text,
         )
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_transfer_same_currency_amount_edited_after_target_uses_new_amount(self, gw):
         gw.side_effect = gateway_ok()
         req = self._transfer_request()
@@ -149,7 +149,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertEqual(revenue.total_sum, Decimal("1750000.00"))
         self.assertEqual(CashDeskMessage.objects.get(request=req).revenue_error, "")
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_transfer_cross_currency_unchanged_uses_to_amount(self, gw):
         gw.side_effect = gateway_ok()
         req = self._transfer_request()
@@ -169,7 +169,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertEqual(revenue.currency, "USD")
         self.assertEqual(CashDeskMessage.objects.get(request=req).revenue_error, "")
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_transfer_cross_currency_amount_changed_no_revenue(self, gw):
         gw.side_effect = gateway_ok()
         req = self._transfer_request()
@@ -195,7 +195,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertIn("🏦 <b>Касса:</b> Основная касса\n⚠️ <b>Приход в кассу-получатель не создан:</b> ", text)
         self.assertNotIn("Зачислено", text)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_transfer_destination_equals_source_no_revenue(self, gw):
         gw.side_effect = gateway_ok()
         req = self._transfer_request(wallet_ref=self.safe)
@@ -220,7 +220,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertIn(f"⚠️ <b>Приход в кассу-получатель не создан:</b> {SAME_WALLET_ERROR}", text)
         self.assertNotIn("→", text)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_repeat_payed_sends_once(self, gw):
         gw.side_effect = gateway_ok()
         req = self._transfer_request()
@@ -234,7 +234,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertEqual(CashDeskMessage.objects.filter(request=req).count(), 1)
         self.assertEqual(CashRevenue.objects.filter(tenant=self.tenant, external_id=f"cash-{req.id}").count(), 1)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_inactive_config_does_nothing(self, gw):
         self.config.is_active = False
         self.config.save(update_fields=["is_active"])
@@ -248,7 +248,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertFalse(CashDeskMessage.objects.exists())
         self.assertFalse(CashRevenue.objects.filter(tenant=self.tenant).exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_active_without_chat_creates_revenue_only(self, gw):
         self.config.telegram_chat = None
         self.config.save(update_fields=["telegram_chat"])
@@ -264,7 +264,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertEqual(msg.status, CashDeskMessage.Status.SKIPPED)
         self.assertEqual(msg.error, "Кассовая группа не выбрана")
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_gateway_failure_marks_failed(self, gw):
         gw.side_effect = Exception("gateway down")
         req = self.make_request()
@@ -275,7 +275,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertIn("gateway down", msg.error)
         self.assertIsNone(msg.telegram_message_id)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_gateway_without_message_id_marks_failed(self, gw):
         gw.return_value = None
         req = self.make_request()
@@ -285,7 +285,7 @@ class CashDeskPayedHandlerTests(CashDeskFixtures, TestCase):
         self.assertEqual(msg.status, CashDeskMessage.Status.FAILED)
         self.assertEqual(msg.error, "Шлюз не вернул message_id")
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_non_cash_ignored(self, gw):
         req = self.make_request(payment_type="Перечисление")
         self._pay(req)

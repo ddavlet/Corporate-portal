@@ -1,7 +1,7 @@
 """Инвестиционный режим: дополнительные инвест-кассы в других валютах (одна касса на валюту)."""
 from datetime import date
 from decimal import Decimal
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from django.test import override_settings
 
@@ -14,6 +14,7 @@ from apps.modules.investments.models import (
 )
 from apps.modules.investments.services import CbuRateFetchError
 from apps.modules.requests.models import Request
+from apps.modules.telegram_approvals.fixtures import fake_deliver
 from apps.modules.wallets.models import CashRegister, Wallet
 
 # Модуль импортируется целиком (не классы), чтобы раннер не прогонял чужие тесты повторно.
@@ -167,8 +168,11 @@ class InvestmentFundingExtraCashWalletCollectTests(_MultiCurrencyMixin, base._Fu
 
     def setUp(self):
         super().setUp()
-        send_patcher = patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
-        send_patcher.start().return_value = MagicMock()
+        send_patcher = patch(
+            "apps.modules.telegram_approvals.services.TelegramDispatcher.deliver",
+            side_effect=fake_deliver(self.tenant),
+        )
+        send_patcher.start()
         self.addCleanup(send_patcher.stop)
         CbuExchangeRate.objects.get_or_create(date=date(2026, 1, 1), defaults={"usd_uzs_rate": Decimal("12600")})
         rate_patcher = patch(

@@ -9,11 +9,19 @@ from django.contrib.auth import get_user_model
 from apps.modules.cash_withdrawals import formatter
 from apps.modules.cash_withdrawals.models import CashWithdrawalMessage
 from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
-from apps.modules.telegram_approvals.services import TelegramDispatcher
+from apps.modules.telegram_approvals.delivery_keys import make_delivery_key, new_event_nonce
+from apps.modules.telegram_approvals.services import DeliveryOutcome, TelegramDispatcher
 from apps.tenants.models import TenantMembership
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
+
+CARD_KIND = "cash-wd-card"
+ALERT_KIND = "cash-wd-alert"
+REPLY_KIND = "cash-wd-reply"
+CARD_BINDER = "apps.modules.cash_withdrawals.telegram_binders.bind_receipt_card"
+ALERT_BINDER = "apps.modules.cash_withdrawals.telegram_binders.bind_receipt_alert"
+ROUND_INITIAL = "initial"
 
 
 def _active_member_ids(tenant_id: int) -> set[int]:
@@ -41,14 +49,31 @@ def _targets(*, chat, users) -> list[tuple[str, int | None]]:
     return [(str(u.telegram_chat_id), u.telegram_from_id) for u in users if u.telegram_chat_id]
 
 
-def _send(*, tenant, recipient_id: str, external_user_id, text: str, buttons, request_id):
+def _send(
+    *,
+    tenant,
+    recipient_id: str,
+    external_user_id,
+    text: str,
+    buttons,
+    request_id,
+    kind: str,
+    key_parts: tuple,
+    link=None,
+    binder: str = "",
+) -> DeliveryOutcome | None:
+    """Outcome of one keyed send; None when it failed before reaching the gateway (logged)."""
     settings_obj = get_requests_messaging_gateway_settings(tenant=tenant)
     try:
-        return TelegramDispatcher(tenant).send(
+        return TelegramDispatcher(tenant).deliver(
             action=settings_obj.send_action,
             recipient_id=recipient_id,
             text=text,
+            idempotency_key=make_delivery_key(tenant.pk, kind, *key_parts),
+            kind=kind,
             buttons=buttons,
+            link=link,
+            binder=binder,
             external_user_id=external_user_id,
             request_id=request_id,
         )
@@ -60,32 +85,50 @@ def _send(*, tenant, recipient_id: str, external_user_id, text: str, buttons, re
         return None
 
 
-def send_receipt_cards(receipt) -> int:
+def _bind(binder, *, receipt, telegram_message) -> None:
+    try:
+        binder(receipt, telegram_message)
+    except Exception:
+        # The message is in the chat: it still counts as accepted.
+        logger.exception("cash_withdrawals: binding failed receipt_id=%s", receipt.pk)
+
+
+def send_receipt_cards(receipt, *, round_key: str = ROUND_INITIAL) -> int:
+    """Send the card to every recipient; returns how many the gateway accepted (sent or queued).
+
+    ``round_key`` is a part of the idempotency key: the first cards go once per receipt, every
+    admin re-send passes its own round.
+    """
+    from apps.modules.cash_withdrawals.telegram_binders import bind_receipt_card
+
     config = receipt.tenant.cash_withdrawal_config
     confirmers = confirmer_users(config)
     text = formatter.build_card_text(receipt=receipt, confirmers=confirmers)
     buttons = formatter.card_buttons(receipt)
-    sent = 0
+    accepted = 0
     targets = _targets(chat=config.card_telegram_chat, users=confirmers)
     if not targets:
         logger.error("cash_withdrawals: no card recipients receipt_id=%s tenant_id=%s", receipt.pk, receipt.tenant_id)
     for recipient_id, external_user_id in targets:
-        message = _send(
+        outcome = _send(
             tenant=receipt.tenant,
             recipient_id=recipient_id,
             external_user_id=external_user_id,
             text=text,
             buttons=buttons,
             request_id=receipt.request_id,
+            kind=CARD_KIND,
+            key_parts=(receipt.pk, "to", recipient_id, round_key),
+            link=receipt,
+            binder=CARD_BINDER,
         )
-        if message is None:
+        if outcome is None or not outcome.accepted:
             logger.error("cash_withdrawals: card not delivered receipt_id=%s recipient=%s", receipt.pk, recipient_id)
             continue
-        CashWithdrawalMessage.objects.create(
-            receipt=receipt, telegram_message=message, kind=CashWithdrawalMessage.Kind.CARD
-        )
-        sent += 1
-    return sent
+        accepted += 1
+        if outcome.delivered:
+            _bind(bind_receipt_card, receipt=receipt, telegram_message=outcome.telegram_message)
+    return accepted
 
 
 def refresh_receipt_cards(receipt) -> int:
@@ -117,39 +160,51 @@ def refresh_receipt_cards(receipt) -> int:
 
 
 def send_to_alert_recipients(*, config, text: str, request_id=None) -> int:
-    sent = 0
+    """Returns how many recipients the gateway accepted the message for."""
+    accepted = 0
+    nonce = new_event_nonce()
     for recipient_id, external_user_id in _targets(chat=config.alert_telegram_chat, users=alert_users(config)):
-        if _send(
+        outcome = _send(
             tenant=config.tenant,
             recipient_id=recipient_id,
             external_user_id=external_user_id,
             text=text,
             buttons=[],
             request_id=request_id,
-        ) is not None:
-            sent += 1
-    return sent
+            kind=ALERT_KIND,
+            key_parts=("to", recipient_id, nonce),
+        )
+        if outcome is not None and outcome.accepted:
+            accepted += 1
+    return accepted
 
 
 def send_alert(*, receipt, config, days: int) -> int:
+    """Returns how many recipients the gateway accepted the alert for (a queued one will arrive too)."""
+    from apps.modules.cash_withdrawals.telegram_binders import bind_receipt_alert
+
     text = formatter.build_alert_text(receipt=receipt, days=days, responsible=confirmer_users(config))
-    sent = 0
+    accepted = 0
+    nonce = new_event_nonce()
     for recipient_id, external_user_id in _targets(chat=config.alert_telegram_chat, users=alert_users(config)):
-        message = _send(
+        outcome = _send(
             tenant=receipt.tenant,
             recipient_id=recipient_id,
             external_user_id=external_user_id,
             text=text,
             buttons=[],
             request_id=receipt.request_id,
+            kind=ALERT_KIND,
+            key_parts=(receipt.pk, "to", recipient_id, nonce),
+            link=receipt,
+            binder=ALERT_BINDER,
         )
-        if message is None:
+        if outcome is None or not outcome.accepted:
             continue
-        CashWithdrawalMessage.objects.create(
-            receipt=receipt, telegram_message=message, kind=CashWithdrawalMessage.Kind.ALERT
-        )
-        sent += 1
-    return sent
+        accepted += 1
+        if outcome.delivered:
+            _bind(bind_receipt_alert, receipt=receipt, telegram_message=outcome.telegram_message)
+    return accepted
 
 
 def _reply(*, tenant, recipient_id, text: str) -> None:
@@ -162,6 +217,8 @@ def _reply(*, tenant, recipient_id, text: str) -> None:
         text=text,
         buttons=[],
         request_id=None,
+        kind=REPLY_KIND,
+        key_parts=(new_event_nonce(),),
     )
 
 

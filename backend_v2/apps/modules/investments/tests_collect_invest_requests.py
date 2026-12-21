@@ -3,7 +3,7 @@
 from datetime import date, timedelta
 from decimal import Decimal
 from io import StringIO
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -21,6 +21,7 @@ from apps.modules.investments.models import (
 from apps.modules.investments.services import CbuRateFetchError
 from apps.modules.investments.tests_funding import INV_CASH, INV_TRANSFER, POOL_URL, _FundingModeTestBase
 from apps.modules.requests.models import Request, RequestComment
+from apps.modules.telegram_approvals.fixtures import fake_deliver
 
 
 @override_settings(BASE_DOMAIN="example.com", N8N_INTEGRATION_TOKEN="", ALLOWED_HOSTS=["*"])
@@ -30,8 +31,11 @@ class CollectInvestRequestsCommandTests(_FundingModeTestBase):
 
     def setUp(self):
         super().setUp()
-        send_patcher = patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
-        send_patcher.start().return_value = MagicMock()
+        send_patcher = patch(
+            "apps.modules.telegram_approvals.services.TelegramDispatcher.deliver",
+            side_effect=fake_deliver(self.tenant),
+        )
+        send_patcher.start()
         self.addCleanup(send_patcher.stop)
         CbuExchangeRate.objects.get_or_create(date=date(2026, 1, 1), defaults={"usd_uzs_rate": Decimal("12600")})
         rate_patcher = patch(

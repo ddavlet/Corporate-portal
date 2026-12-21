@@ -56,7 +56,12 @@ def send_task_notification(
     bot_token: str,
     is_reminder: bool = False,
 ) -> None:
-    """Send a Telegram notification for a task (new assignment or reminder)."""
+    """Send a Telegram notification for a task (new assignment or reminder).
+
+    The assignment goes out once per task, every reminder is a message of its own. A message the
+    gateway queued is linked to the task by the reconcile job.
+    """
+    from apps.modules.telegram_approvals.delivery_keys import make_delivery_key, new_event_nonce
     from apps.modules.telegram_approvals.services import TelegramDispatcher
 
     recipient_id = getattr(task.assignee, "telegram_from_id", None)
@@ -65,11 +70,13 @@ def send_task_notification(
         return
 
     prefix = "⏰ <b>Напоминание о задаче</b>\n\n" if is_reminder else "📋 <b>Вам назначена новая задача</b>\n\n"
-    dispatcher = TelegramDispatcher(tenant)
-    dispatcher.send(
+    key_parts = ("remind", new_event_nonce()) if is_reminder else ("new",)
+    TelegramDispatcher(tenant).deliver(
         action="send",
         recipient_id=recipient_id,
         text=_format_message(task, prefix),
+        idempotency_key=make_delivery_key(tenant.pk, "task", task.pk, *key_parts),
+        kind="task",
         buttons=_task_buttons(task.id, task.status) + _webapp_button(tenant),
         link=task,
         external_user_id=recipient_id,

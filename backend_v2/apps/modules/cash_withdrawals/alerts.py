@@ -39,11 +39,12 @@ def process_due_alerts(*, now_dt: dt.datetime | None = None) -> int:
             if receipt.last_alert_at and (today - _local_date(receipt.last_alert_at)).days < config.alert_repeat_every_days:
                 continue
             try:
-                delivered = messaging.send_alert(receipt=receipt, config=config, days=days)
+                accepted = messaging.send_alert(receipt=receipt, config=config, days=days)
             except Exception:
                 logger.exception("cash_withdrawals: alert crashed receipt_id=%s", receipt.pk)
                 continue
-            if delivered == 0:
+            # Accepted includes queued: without last_alert_at tomorrow's alert would come on top of it.
+            if accepted == 0:
                 logger.error("cash_withdrawals: alert not delivered receipt_id=%s tenant_id=%s", receipt.pk, config.tenant_id)
                 continue
             CashWithdrawalReceipt.objects.filter(pk=receipt.pk).update(

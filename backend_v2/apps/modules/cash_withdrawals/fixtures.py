@@ -22,7 +22,6 @@ from apps.tenants.models import Tenant, TenantMembership, TenantUserRole
 
 User = get_user_model()
 
-GATEWAY_PATH = "apps.modules.telegram_approvals.services.post_messaging_gateway"
 PURPOSE = "Снятие наличных с банка"
 
 

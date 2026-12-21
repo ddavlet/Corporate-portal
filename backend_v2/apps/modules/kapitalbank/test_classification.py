@@ -1,7 +1,6 @@
 import datetime as dt
 from decimal import Decimal
 from io import StringIO
-from unittest.mock import patch
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -9,7 +8,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from apps.modules.bank_expenses.models import BankExpense
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import gateway_ok
 from apps.modules.kapitalbank import classification
 from apps.modules.kapitalbank.classification import (
     ClassificationError,
@@ -21,6 +20,7 @@ from apps.modules.kapitalbank.classification import (
 )
 from apps.modules.kapitalbank.fixtures import ACCOUNT_1, MFO, KapitalbankFixtures
 from apps.modules.kapitalbank.models import BankAccountLink, KapitalbankAlertSettings, SyncEvent
+from apps.modules.telegram_approvals.fixtures import patch_gateway
 from apps.modules.wallets.models import BankAccount, CorporateCardAccount, Wallet
 
 NOW = dt.datetime(2026, 10, 30, 10, 0, tzinfo=dt.timezone.utc)
@@ -68,7 +68,7 @@ class ClassificationTests(KapitalbankFixtures, TestCase):
         settings_obj = KapitalbankAlertSettings.load()
         settings_obj.recipient = self.owner
         settings_obj.save()
-        patcher = patch(GATEWAY_PATH)
+        patcher = patch_gateway()
         self.gw = patcher.start()
         self.gw.side_effect = gateway_ok()
         self.addCleanup(patcher.stop)

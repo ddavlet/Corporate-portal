@@ -24,7 +24,6 @@ from apps.modules.telegram_approvals.services import (
     TelegramDispatcher,
     _display_user_name,
     _format_amount_for_telegram,
-    get_tenant_bot_token,
 )
 
 INVESTMENT_APPROVAL_CASCADE_REJECTION_COMMENT = (
@@ -258,31 +257,6 @@ def _build_buttons(*, approval: InvestmentReturnApproval) -> list[list[dict]]:
     ]
 
 
-def _dispatch_approval_message(*, approval: InvestmentReturnApproval, include_buttons: bool = True) -> bool:
-    if approval.approver_recipient_id is None:
-        return False
-    dispatcher = TelegramDispatcher(approval.tenant)
-    settings_obj = get_requests_messaging_gateway_settings(tenant=approval.tenant)
-    blocked, current_step = _investment_flow_flags(invest_return=approval.invest_return)
-    message_text = build_investment_return_approval_telegram_message(
-        invest_return=approval.invest_return,
-        approval=approval,
-        blocked_by_rejection=blocked,
-        current_pending_step=current_step,
-    )
-    message = dispatcher.send(
-        action=settings_obj.send_action,
-        recipient_id=approval.approver_recipient_id,
-        text=message_text,
-        buttons=_build_buttons(approval=approval) if include_buttons else [],
-        link=approval,
-        external_user_id=approval.approver_external_user_id,
-        approval_id=approval.id,
-        request_id=approval.invest_return_id,
-    )
-    return message is not None
-
-
 def refresh_invest_return_approval_messages(*, invest_return: InvestReturn) -> int:
     """
     Sync Telegram cards after decisions (same idea as refresh_request_messages for requests):
@@ -397,49 +371,25 @@ def create_approvals_for_invest_return(*, invest_return: InvestReturn) -> int:
 
 
 def dispatch_pending_invest_return_approvals(*, invest_return: InvestReturn) -> int:
-    pending_step = (
-        InvestmentReturnApproval.objects.filter(
-            tenant=invest_return.tenant,
-            invest_return=invest_return,
-            decision=InvestmentReturnApproval.DECISION_PENDING,
-        ).aggregate(value=Min("step"))["value"]
-    )
-    if pending_step is None:
-        return 0
-    rows = list(
-        InvestmentReturnApproval.objects.filter(
-            tenant=invest_return.tenant,
-            invest_return=invest_return,
-            step=pending_step,
-            decision=InvestmentReturnApproval.DECISION_PENDING,
-            # Уже отправленные карточки обновляет refresh_*; повторная отправка = дубль у согласующего.
-            telegram_message__isnull=True,
-        ).select_related("invest_return", "tenant", "approver_user")
-    )
-    any_notification_finalized = False
-    for row in rows:
-        if row.step_type == InvestmentApprovalConfigStep.STEP_TYPE_NOTIFICATION:
-            ok = _dispatch_approval_message(approval=row, include_buttons=False)
-            if ok:
-                now = timezone.now()
-                updated = InvestmentReturnApproval.objects.filter(
-                    pk=row.pk,
-                    decision=InvestmentReturnApproval.DECISION_PENDING,
-                ).update(
-                    decision=InvestmentReturnApproval.DECISION_APPROVED,
-                    decided_at=now,
-                )
-                if updated:
-                    any_notification_finalized = True
-        else:
-            _dispatch_approval_message(approval=row, include_buttons=True)
-    if any_notification_finalized:
-        return route_invest_return_approvals(invest_return=invest_return)
-    return len(rows)
+    """Send the unsent cards of the current step; returns how many went out at once.
+
+    Blocks on the gateway: never call it inside transaction.atomic(). The routing sends the cards
+    after commit (``route_invest_return_approvals``).
+    """
+    from apps.modules.investments.approval_card_flow import INVEST_RETURN_FLOW, dispatch_pending_cards
+
+    return dispatch_pending_cards(flow=INVEST_RETURN_FLOW, parent=invest_return)
 
 
 @notifies_approvals_changed(invest_return_ref)
 def route_invest_return_approvals(*, invest_return: InvestReturn) -> int:
+    """Refresh the sent cards and move the chain on: finish it, or send the cards of the current step.
+
+    The cards go out after commit, so a rolled-back decision sends nothing. Returns the number of
+    cards of the current step that wait to be sent.
+    """
+    from apps.modules.investments.approval_card_flow import INVEST_RETURN_FLOW, schedule_cards_dispatch
+
     refresh_invest_return_approval_messages(invest_return=invest_return)
     pending = InvestmentReturnApproval.objects.filter(
         tenant=invest_return.tenant,
@@ -484,7 +434,7 @@ def route_invest_return_approvals(*, invest_return: InvestReturn) -> int:
             invest_return.confirmed = True
             invest_return.save(update_fields=["confirmed"])
         return 0
-    return dispatch_pending_invest_return_approvals(invest_return=invest_return)
+    return schedule_cards_dispatch(flow=INVEST_RETURN_FLOW, parent=invest_return)
 
 
 def reject_remaining_pending_invest_return_approvals(*, invest_return: InvestReturn) -> int:
@@ -511,6 +461,10 @@ def confirm_invest_return_approval_by_id(
     comment: str = "",
 ) -> InvestmentApprovalDecisionResult:
     with transaction.atomic():
+        # Parent first, then the approval: the lock order of the dispatch and the card binders.
+        InvestReturn.objects.select_for_update(of=("self",)).filter(
+            approvals__id=approval_id, tenant=tenant
+        ).first()
         approval = (
             InvestmentReturnApproval.objects.select_for_update()
             .select_related("invest_return", "approver_user", "tenant")
@@ -554,5 +508,7 @@ def confirm_invest_return_approval_by_id(
             reject_remaining_pending_invest_return_approvals(invest_return=approval.invest_return)
 
         route_invest_return_approvals(invest_return=approval.invest_return)
-        approval.invest_return.refresh_from_db()
-        return InvestmentApprovalDecisionResult(approval=approval, invest_return=approval.invest_return)
+
+    # After commit: a delivered notification step may have finished the chain in the on_commit hooks.
+    approval.invest_return.refresh_from_db()
+    return InvestmentApprovalDecisionResult(approval=approval, invest_return=approval.invest_return)

@@ -9,6 +9,8 @@ from apps.modules.cash_desk.models import CashDeskMessage
 from apps.modules.cash_desk.services_config import get_active_config
 from apps.modules.cash_desk.transfer_revenue import TransferDestinationError, resolve_transfer_destination
 from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
+from apps.modules.telegram_approvals.binders import bind_status_record, settle_status_record
+from apps.modules.telegram_approvals.delivery_keys import make_delivery_key
 from apps.modules.telegram_approvals.services import TelegramDispatcher
 from apps.modules.wallets.models import Wallet
 from apps.modules.wallets.services import balances_for_tenant_channel
@@ -16,16 +18,18 @@ from apps.modules.wallets.services import balances_for_tenant_channel
 logger = logging.getLogger(__name__)
 
 NO_MESSAGE_ID_ERROR = "Шлюз не вернул message_id"
+DELIVERY_KIND = "cashdesk-msg"
+BINDER = "apps.modules.cash_desk.messaging.bind_movement_message"
 
 
-def _mark(msg: CashDeskMessage, *, status: str, error: str = "", telegram_message=None) -> None:
+def bind_movement_message(msg: CashDeskMessage, telegram_message) -> str:
+    return bind_status_record(msg, telegram_message)
+
+
+def _mark(msg: CashDeskMessage, *, status: str, error: str = "") -> None:
     msg.status = status
     msg.error = error
-    fields = ["status", "error", "updated_at"]
-    if telegram_message is not None:
-        msg.telegram_message = telegram_message
-        fields.append("telegram_message")
-    msg.save(update_fields=fields)
+    msg.save(update_fields=["status", "error", "updated_at"])
 
 
 def _destination(request_obj):
@@ -60,20 +64,23 @@ def _deliver(msg: CashDeskMessage) -> None:
         balances=balances_for_tenant_channel(tenant_id=tenant.pk, wallet_type=Wallet.Type.CASH),
         revenue_error=revenue_error,
     )
-    telegram_message = TelegramDispatcher(tenant).send(
+    outcome = TelegramDispatcher(tenant).deliver(
         action=get_requests_messaging_gateway_settings(tenant=tenant).send_action,
         recipient_id=str(chat.chat_id),
         text=text,
+        idempotency_key=make_delivery_key(tenant.pk, DELIVERY_KIND, msg.pk),
+        kind=DELIVERY_KIND,
+        link=msg,
+        binder=BINDER,
         request_id=request_obj.pk,
     )
-    if telegram_message is None:
+    if not settle_status_record(msg, outcome, binder=bind_movement_message):
         _mark(msg, status=CashDeskMessage.Status.FAILED, error=NO_MESSAGE_ID_ERROR)
         logger.error("cash_desk: message not delivered message_id=%s request_id=%s", msg.pk, request_obj.pk)
-        return
-    _mark(msg, status=CashDeskMessage.Status.SENT, telegram_message=telegram_message)
 
 
 def send_movement_message(message_id: int) -> None:
+    """Send one PENDING message. Safe to repeat: the key is the record, the gateway sends it once."""
     try:
         msg = CashDeskMessage.objects.select_related("request", "tenant").filter(pk=message_id).first()
         if msg is None or msg.status != CashDeskMessage.Status.PENDING:

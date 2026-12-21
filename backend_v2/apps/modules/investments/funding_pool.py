@@ -338,6 +338,8 @@ def _collect_into_investments(
             logger.exception(
                 "Failed to route approvals for project investment %s collected from requests", investment.pk
             )
+        # A delivered notification step may have confirmed the investment through another instance.
+        investment.refresh_from_db(fields=["confirmed"])
     return investments
 
 

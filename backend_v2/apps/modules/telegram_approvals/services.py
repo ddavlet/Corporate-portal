@@ -26,7 +26,6 @@ from apps.modules.telegram_approvals.delivery_keys import (
     new_event_nonce,
 )
 from apps.modules.telegram_approvals.models import (
-    Notification,
     TelegramChatRegistry,
     TelegramDelivery,
     TelegramEvent,
@@ -185,7 +184,8 @@ def dispatch_draft_request_notification(
 ) -> bool:
     """
     Outbound n8n/Telegram: action from settings (default send_draft_notification), no Approval row.
-    Records a Notification linked to the sent TelegramMessage for debugging.
+    The binder records a Notification linked to the sent TelegramMessage for debugging. Returns
+    True when the message was accepted (sent, or the gateway will deliver it later).
     """
     if chat_id is None:
         logger.info("draft notification skipped: no chat_id for request_id=%s", request_obj.pk)
@@ -228,25 +228,22 @@ def dispatch_draft_request_notification(
         f"• Заявитель: {escape(requester_name)}\n\n"
         f"Укажите сумму и отправьте заявку на согласование кнопкой в этом сообщении.{url_part}{template_part}"
     )
-    dispatcher = TelegramDispatcher(request_obj.tenant)
-    message = dispatcher.send(
+    from apps.modules.telegram_approvals.binders import bind_draft_notification
+
+    outcome = TelegramDispatcher(request_obj.tenant).deliver(
         action=action,
         recipient_id=chat_id,
         text=message_text,
+        idempotency_key=make_delivery_key(request_obj.tenant_id, DRAFT_KIND, request_obj.pk, new_event_nonce()),
+        kind=DRAFT_KIND,
         buttons=[],
-        link=None,
+        link=request_obj,
+        binder=DRAFT_BINDER,
         request_id=request_obj.pk,
     )
-    if message is not None:
-        Notification.objects.create(
-            tenant=request_obj.tenant,
-            kind=Notification.KIND_DRAFT,
-            telegram_message=message,
-            content_type=ContentType.objects.get_for_model(Request),
-            object_id=request_obj.pk,
-        )
-        return True
-    return False
+    if outcome.delivered:
+        bind_draft_notification(request_obj, outcome.telegram_message)
+    return outcome.accepted
 
 
 def _parse_bridge_response(resp: requests.Response) -> dict | None:
@@ -504,11 +501,59 @@ def post_messaging_gateway_result(*, tenant, payload: dict, idempotency_key: str
     return GatewayResult(outcome=OUTCOME_FAILED_TEMPORARY, error="Messaging gateway: attempts exhausted.")
 
 
+# Note on a module's record that stays PENDING until the reconcile job gets the message_id.
+DELIVERY_QUEUED_NOTE = "В очереди Telegram-шлюза"
+
+_OUTCOMES_REPEATED_BY_RECONCILE = frozenset({OUTCOME_QUEUED, OUTCOME_FAILED_TEMPORARY, OUTCOME_UNKNOWN})
+
+
 @dataclass(frozen=True)
 class DeliveryOutcome:
+    """Result of ``deliver``. Modules decide by the properties, not by ``outcome``.
+
+    - ``delivered``: sent and persisted, the binder can link ``telegram_message`` right now;
+    - ``pending``: accepted, the message_id is not known yet: the reconcile job repeats the SAME key
+      and runs the binder;
+    - ``accepted`` (delivered or pending): the message must not be sent again with a new key,
+      that would be a duplicate;
+    - not accepted (failed_permanent, skipped): the module does what it always did on a refusal.
+
+    ``sent_unbound`` is the one pending outcome nobody will finish: the gateway answered "sent"
+    without message_id and the journal has no row of the key, so the message_id never comes and
+    no binder runs. The message is in the chat; it is never sent again:
+
+    - records with a status (cash desk, card top-up, card auto-requests, investor report) become
+      SENT without a TelegramMessage; a note becomes ``sent`` without a Notification;
+    - approval cards, cash-withdrawal cards, drafts, tasks: no link, a log line only (a repeated
+      dispatch uses the same key, the gateway does not send it twice);
+    - Kapitalbank, payout reminders: accepted, the dedup row stays;
+    - assistant: an answer part counts as sent (no chain node); MCP answers "queued, do not retry";
+      a confirmation is closed, because its buttons cannot work without the message_id.
+    """
+
     outcome: str
     telegram_message: TelegramMessage | None
     result: GatewayResult
+    # The journal has an open row of the key: the reconcile job will finish this delivery.
+    journaled: bool = False
+
+    @property
+    def delivered(self) -> bool:
+        return self.outcome == OUTCOME_SENT and self.telegram_message is not None
+
+    @property
+    def pending(self) -> bool:
+        return self.outcome in _OUTCOMES_REPEATED_BY_RECONCILE or (
+            self.outcome == OUTCOME_SENT and self.telegram_message is None
+        )
+
+    @property
+    def accepted(self) -> bool:
+        return self.delivered or self.pending
+
+    @property
+    def sent_unbound(self) -> bool:
+        return self.outcome == OUTCOME_SENT and self.telegram_message is None and not self.journaled
 
 
 _DELIVERY_STATUS_BY_OUTCOME = {
@@ -519,6 +564,8 @@ _DELIVERY_STATUS_BY_OUTCOME = {
 }
 # A row in these statuses is never moved back by a later repeat of its key.
 _DELIVERY_FINAL_STATUSES = (TelegramDelivery.STATUS_DELIVERED, TelegramDelivery.STATUS_RESOLVED)
+# Rows in these statuses are repeated by the reconcile job.
+_DELIVERY_WAITING_STATUSES = (TelegramDelivery.STATUS_QUEUED, TelegramDelivery.STATUS_FAILED_TEMPORARY)
 DELIVERY_RECHECK_DELAY = timedelta(minutes=5)
 SENT_WITHOUT_MESSAGE_ID_ERROR = "Gateway answered sent without message_id."
 
@@ -987,8 +1034,9 @@ class TelegramDispatcher:
                 sent_payload=sent_payload,
                 link=None if binder else link,
             )
+        journaled = False
         if result.outcome != OUTCOME_SKIPPED:
-            self._journal_delivery(
+            journaled = self._journal_delivery(
                 key=key,
                 result=result,
                 message=message,
@@ -1000,7 +1048,12 @@ class TelegramDispatcher:
                 link=link,
                 binder=binder,
             )
-        return DeliveryOutcome(outcome=result.outcome, telegram_message=message, result=result)
+        outcome = DeliveryOutcome(
+            outcome=result.outcome, telegram_message=message, result=result, journaled=journaled
+        )
+        if outcome.sent_unbound:
+            logger.warning("TelegramDispatcher.deliver: sent without message_id, nothing to link key=%s", key)
+        return outcome
 
     def persist_sent_message(
         self,
@@ -1072,8 +1125,11 @@ class TelegramDispatcher:
         payload: dict,
         link,
         binder: str,
-    ) -> None:
-        """Write the TelegramDelivery row for ``key``. Swallows errors so the journal never breaks dispatch."""
+    ) -> bool:
+        """Write the TelegramDelivery row for ``key``; True when an open row is left for the reconcile job.
+
+        Swallows errors so the journal never breaks dispatch.
+        """
         try:
             with transaction.atomic():
                 now = timezone.now()
@@ -1082,8 +1138,7 @@ class TelegramDispatcher:
                     open_rows = rows.exclude(status__in=_DELIVERY_FINAL_STATUSES)
                     if message is None:
                         # Nothing to bind: keep the row open for the reconcile job.
-                        open_rows.update(last_error=SENT_WITHOUT_MESSAGE_ID_ERROR, updated_at=now)
-                        return
+                        return bool(open_rows.update(last_error=SENT_WITHOUT_MESSAGE_ID_ERROR, updated_at=now))
                     # A repeat of a queued/failed key that got through: close its row. The text is
                     # kept in TelegramMessageHistory, the journal does not need it any more.
                     open_rows.update(
@@ -1095,14 +1150,14 @@ class TelegramDispatcher:
                         next_check_at=None,
                         updated_at=now,
                     )
-                    return
+                    return False
                 existing = rows.select_for_update().first()
                 if existing is not None and existing.status in _DELIVERY_FINAL_STATUSES:
                     # Already delivered/resolved: a failed repeat must not reopen it.
                     rows.filter(pk=existing.pk).update(
                         attempts=F("attempts") + 1, last_error=result.error, updated_at=now
                     )
-                    return
+                    return False
                 status = _DELIVERY_STATUS_BY_OUTCOME.get(result.outcome, TelegramDelivery.STATUS_FAILED_TEMPORARY)
                 link_content_type = None
                 link_object_id = ""
@@ -1131,12 +1186,14 @@ class TelegramDispatcher:
                     },
                 )
                 TelegramDelivery.objects.filter(pk=row.pk).update(attempts=F("attempts") + 1)
+                return status in _DELIVERY_WAITING_STATUSES
         except Exception:
             logger.exception(
                 "TelegramDispatcher.deliver: failed to write TelegramDelivery key=%s outcome=%s",
                 key,
                 result.outcome,
             )
+            return False
 
     @staticmethod
     def _redact_for_journal(payload: dict) -> dict:
@@ -1181,16 +1238,20 @@ def current_pending_step_approvals_count(*, request_obj: Request) -> int:
 
 APPROVAL_CARD_BINDER = "apps.modules.telegram_approvals.binders.bind_approval_card"
 RESEND_CARD_BINDER = "apps.modules.telegram_approvals.binders.bind_resend_card"
-_DELIVERY_WAITING_STATUSES = (TelegramDelivery.STATUS_QUEUED, TelegramDelivery.STATUS_FAILED_TEMPORARY)
+DRAFT_KIND = "draft"
+DRAFT_BINDER = "apps.modules.telegram_approvals.binders.bind_draft_notification"
 
 
-def approval_card_delivery_key(approval: Approval, *, tenant_id: int) -> str:
-    """Current idempotency key of the approval card (generation = resolved rows of its key base)."""
-    base = key_base(approval_card_key(tenant_id, approval.pk, approval.approver_recipient_id, 0))
+def approval_card_delivery_key(approval, *, tenant_id: int, kind: str = REQ_APPROVAL_KIND) -> str:
+    """Current idempotency key of the approval card (generation = resolved rows of its key base).
+
+    ``kind`` other than the default is an investment approval (``INVEST_RETURN_APPROVAL_KIND`` …).
+    """
+    base = key_base(approval_card_key(tenant_id, approval.pk, approval.approver_recipient_id, 0, kind=kind))
     generation = TelegramDelivery.objects.filter(
         key_base=base, status=TelegramDelivery.STATUS_RESOLVED
     ).count()
-    return approval_card_key(tenant_id, approval.pk, approval.approver_recipient_id, generation)
+    return approval_card_key(tenant_id, approval.pk, approval.approver_recipient_id, generation, kind=kind)
 
 
 def blocking_delivery(*, key: str, now=None) -> TelegramDelivery | None:
@@ -1210,8 +1271,8 @@ def blocking_delivery(*, key: str, now=None) -> TelegramDelivery | None:
     return None
 
 
-def approval_card_dispatch_blocked(approval: Approval, *, tenant_id: int, now=None) -> bool:
-    key = approval_card_delivery_key(approval, tenant_id=tenant_id)
+def approval_card_dispatch_blocked(approval, *, tenant_id: int, kind: str = REQ_APPROVAL_KIND, now=None) -> bool:
+    key = approval_card_delivery_key(approval, tenant_id=tenant_id, kind=kind)
     return blocking_delivery(key=key, now=now) is not None
 
 
@@ -1420,6 +1481,13 @@ def refresh_request_messages(*, request_obj: Request) -> int:
 
 RESEND_MAX = 3
 RESEND_COOLDOWN_SECONDS = 10
+
+
+def resend_history_count(message: TelegramMessage) -> int:
+    """All resend attempts written on this card, delivered or not; the next attempt number is this plus one."""
+    return TelegramMessageHistory.objects.filter(
+        telegram_message=message, action=TelegramMessageHistory.ACTION_RESEND_NEW
+    ).count()
 
 
 def resend_approval_card(*, approval_pk: int, actor_user) -> TelegramMessage | None:

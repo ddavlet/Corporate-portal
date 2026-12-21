@@ -7,7 +7,8 @@ from django.db import DEFAULT_DB_ALIAS, connections
 from django.test import TestCase
 
 from apps.modules.bank_expenses.models import BankExpense, BankRevenue
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import gateway_ok
+from apps.modules.telegram_approvals.fixtures import patch_gateway
 from apps.modules.vendors.models import Vendor
 from apps.modules.wallets.calendar_utils import TASHKENT, start_of_year_utc
 from apps.modules.wallets.models import BankAccount, CorporateCardAccount, Wallet
@@ -152,7 +153,7 @@ class RunnerTests(KapitalbankFixtures, TestCase):
         patches = [
             patch("apps.modules.wallets.services.now_tashkent", lambda: NOW.astimezone(TASHKENT)),
             patch("apps.modules.wallets.services.ytd_bounds", lambda: (start_of_year_utc(2026), NOW, 2026)),
-            patch(GATEWAY_PATH, side_effect=gateway_ok()),
+            patch_gateway(side_effect=gateway_ok()),
         ]
         mocks = [p.start() for p in patches]
         for p in patches:

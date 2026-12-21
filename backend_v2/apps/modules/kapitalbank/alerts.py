@@ -9,6 +9,9 @@ sent/is sending). If the send then fails, the row is not deleted (CLAUDE.md: no 
 deletion); its ``dedup_key`` is set to NULL and the payload marked ``failed`` so a later
 retry can claim the key again. Time-based alerts (mismatch/down) dedup through the
 timestamps on AccountSyncState, which are only advanced after a successful send.
+
+"Successful" means accepted: a message the gateway queued, or one whose answer was lost, is
+repeated by the delivery reconcile job with the same key, so a second alert would be a duplicate.
 """
 
 from __future__ import annotations
@@ -23,7 +26,8 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
-from apps.modules.telegram_approvals.services import TelegramDispatcher, TelegramDispatchMissingMessageId
+from apps.modules.telegram_approvals.delivery_keys import make_delivery_key, new_event_nonce
+from apps.modules.telegram_approvals.services import TelegramDispatcher
 
 from .client import StatementDoc
 from .models import AccountSyncState, BankAccountLink, KapitalbankAlertSettings, SyncEvent
@@ -31,6 +35,7 @@ from .models import AccountSyncState, BankAccountLink, KapitalbankAlertSettings,
 logger = logging.getLogger(__name__)
 
 REPEAT_AFTER = timedelta(hours=24)
+DELIVERY_KIND = "kb-alert"
 
 
 def format_amount(value: Decimal) -> str:
@@ -64,28 +69,31 @@ def _fmt_time(value: datetime) -> str:
     return timezone.localtime(value).strftime("%d.%m.%Y %H:%M")
 
 
-def _send_text(*, tenant, recipient_id: str, text: str) -> bool:
-    """True when the gateway accepted the message. With require_message_id the dispatcher
-    tells the cases apart: None = gateway unreachable or non-OK response (failed);
-    TelegramDispatchMissingMessageId = OK response without message_id (sent, nothing to
-    persist on our side)."""
+def _send_text(*, tenant, recipient_id: str, text: str, event_key) -> bool:
+    """True when the gateway accepted the message (sent, or it will be delivered later).
+
+    ``event_key`` makes the idempotency key: the SyncEvent pk of a keyed alert, else a nonce.
+    """
     try:
         gateway = get_requests_messaging_gateway_settings(tenant=tenant)
-        message = TelegramDispatcher(tenant).send(
-            action=gateway.send_action, recipient_id=recipient_id, text=text, buttons=None, require_message_id=True
+        outcome = TelegramDispatcher(tenant).deliver(
+            action=gateway.send_action,
+            recipient_id=recipient_id,
+            text=text,
+            idempotency_key=make_delivery_key(tenant.pk, DELIVERY_KIND, event_key),
+            kind=DELIVERY_KIND,
         )
-    except TelegramDispatchMissingMessageId:
+    except Exception:
+        logger.exception("kapitalbank alerts: send failed tenant_id=%s", getattr(tenant, "pk", None))
+        return False
+    if not outcome.accepted:
+        logger.error("kapitalbank alerts: not delivered tenant_id=%s", getattr(tenant, "pk", None))
+        return False
+    if outcome.sent_unbound:
         logger.warning(
             "kapitalbank alerts: gateway answered OK without message_id; treated as sent tenant_id=%s",
             getattr(tenant, "pk", None),
         )
-        return True
-    except Exception:
-        logger.exception("kapitalbank alerts: send failed tenant_id=%s", getattr(tenant, "pk", None))
-        return False
-    if message is None:
-        logger.error("kapitalbank alerts: not delivered tenant_id=%s", getattr(tenant, "pk", None))
-        return False
     return True
 
 
@@ -117,7 +125,7 @@ def send_owner_alert(
     }
 
     if dedup_key is None:
-        if not _send_text(tenant=tenant, recipient_id=recipient_id, text=text):
+        if not _send_text(tenant=tenant, recipient_id=recipient_id, text=text, event_key=new_event_nonce()):
             return False
         SyncEvent.objects.create(**event_fields)
         return True
@@ -129,7 +137,7 @@ def send_owner_alert(
             event = SyncEvent.objects.create(dedup_key=dedup_key, **event_fields)
     except IntegrityError:
         return False
-    if _send_text(tenant=tenant, recipient_id=recipient_id, text=text):
+    if _send_text(tenant=tenant, recipient_id=recipient_id, text=text, event_key=event.pk):
         return True
     failed_payload = dict(event_payload, failed=True, failed_dedup_key=dedup_key)
     SyncEvent.objects.filter(pk=event.pk).update(dedup_key=None, payload=failed_payload)

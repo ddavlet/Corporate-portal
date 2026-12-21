@@ -9,7 +9,7 @@ from django.test import TestCase, override_settings
 
 from apps.modules.cash_withdrawals import formatter
 from apps.modules.cash_withdrawals.alerts import process_due_alerts
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, CashWithdrawalFixtures, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import CashWithdrawalFixtures, gateway_ok
 from apps.modules.cash_withdrawals.models import CashWithdrawalMessage, CashWithdrawalReceipt
 from apps.modules.cash_withdrawals.services import (
     IntercompanyReceiptError,
@@ -18,6 +18,7 @@ from apps.modules.cash_withdrawals.services import (
 )
 from apps.modules.cashier.models import CashRevenue
 from apps.modules.requests.models import Request
+from apps.modules.telegram_approvals.fixtures import patch_gateway
 from apps.modules.wallets.models import CashRegister, Wallet
 from apps.modules.wallets.resolution import get_or_create_bank_wallet, get_or_create_cash_wallet
 from apps.tenants.models import Tenant
@@ -64,7 +65,7 @@ class CreateIntercompanyReceiptTests(IntercompanyFixtures, TestCase):
         self.assertFalse(CashWithdrawalReceipt.objects.exists())
         return ctx.exception
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_creates_receipt_in_receiving_tenant_and_sends_card(self, gw):
         gw.side_effect = gateway_ok()
         req = self.make_sender_request()
@@ -84,7 +85,7 @@ class CreateIntercompanyReceiptTests(IntercompanyFixtures, TestCase):
         self.assertIn("От компании: Lemonfit ONE", payload["text"])
         self.assertEqual(receipt.messages.filter(kind=CashWithdrawalMessage.Kind.CARD).count(), 1)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_repeat_call_returns_existing_without_second_card(self, gw):
         gw.side_effect = gateway_ok()
         req = self.make_sender_request()
@@ -98,7 +99,7 @@ class CreateIntercompanyReceiptTests(IntercompanyFixtures, TestCase):
         self.assertEqual(CashWithdrawalReceipt.objects.filter(request=req).count(), 1)
         self.assertEqual(gw.call_count, 1)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_existing_receipt_with_other_wallet_is_conflict(self, gw):
         gw.side_effect = gateway_ok()
         req = self.make_sender_request()
@@ -179,7 +180,7 @@ class IntercompanyReceiptLifecycleTests(IntercompanyFixtures, TestCase):
         self.request_obj = self.make_sender_request()
         self.receipt = self.make_receipt(self.request_obj)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_confirm_creates_revenue_in_receiving_tenant(self, gw):
         gw.side_effect = gateway_ok()
         with self.captureOnCommitCallbacks(execute=True):
@@ -242,7 +243,7 @@ class IntercompanyReceiptLifecycleTests(IntercompanyFixtures, TestCase):
         self.assertNotIn("От компании", formatter.build_card_text(receipt=receipt, confirmers=[]))
         self.assertNotIn("От компании", formatter.build_alert_text(receipt=receipt, days=3, responsible=[]))
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_overdue_alert_picks_up_intercompany_receipt(self, gw):
         gw.side_effect = gateway_ok()
         CashWithdrawalReceipt.objects.filter(pk=self.receipt.pk).update(

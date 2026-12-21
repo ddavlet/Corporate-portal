@@ -19,11 +19,13 @@ from django.utils import timezone
 from apps.mcp_server.assistant_actions import (
     COMMENT_MAX_CHARS,
     COMMENT_PREFIX,
+    QUEUED_NOTE,
     action_log,
     check_comment_tenant_limit,
     check_message_limits,
     check_notify_me_limit,
     check_resend_tenant_limit,
+    deliver_reserved,
     display_name,
     ensure_admin,
     message_prefix,
@@ -73,6 +75,7 @@ def get_request_holders(tenant_id: int, request_id: int) -> dict[str, Any]:
         RESEND_COOLDOWN_SECONDS,
         RESEND_MAX,
         _current_pending_step,
+        resend_history_count,
     )
 
     r = _get_request(tenant, request_id)
@@ -97,6 +100,8 @@ def get_request_holders(tenant_id: int, request_id: int) -> dict[str, Any]:
                 if candidate > now:
                     available_at = candidate
             resend_count = tm.resend_count if tm is not None else 0
+            # The count resend_approval_card checks: queued and refused attempts on the card included.
+            attempts = resend_count + resend_history_count(tm) if tm is not None else 0
             holders.append({
                 "approval_id": a.id,
                 "user_id": approver.id,
@@ -109,7 +114,7 @@ def get_request_holders(tenant_id: int, request_id: int) -> dict[str, Any]:
                 "card_sent_at": tm.sent_at if tm is not None else None,
                 "resend_count": resend_count,
                 "resend_available_at": available_at,
-                "can_resend": has_card and resend_count < RESEND_MAX and available_at is None,
+                "can_resend": has_card and attempts < RESEND_MAX and available_at is None,
                 "can_message": in_private and has_telegram,
             })
 
@@ -264,18 +269,22 @@ def _resend_invest_card(*, tenant_id: int, approval_id: int, action: str, target
         reserve_delivery(
             entry, lock_key=tenant_lock_key(tenant), check=lambda: check_resend_tenant_limit(tenant=tenant)
         )
-        tm = _run_resend(
+        result = _run_resend(
             lambda: service(tenant=tenant, approval_pk=approval.pk, actor_user=user),
             tenant=tenant,
             approval_id=approval.pk,
         )
-        entry.telegram_message_id = tm.message_id
-        return {
+        tm = result.telegram_message
+        answer = {
             "ok": True,
             "approval_id": approval.pk,
-            "resend_count": tm.resend_count,
+            "resend_count": tm.resend_count if tm is not None else 0,
             "first_send": not had_card,
         }
+        if result.pending:
+            return {**answer, "status": "queued", "note": QUEUED_NOTE}
+        entry.telegram_message_id = tm.message_id
+        return answer
 
 
 def resend_invest_return_approval_card(tenant_id: int, approval_id: int) -> dict[str, Any]:
@@ -348,9 +357,7 @@ def send_message_to_approver(tenant_id: int, request_id: int, user_id: int, text
 
         from django.contrib.auth import get_user_model
 
-        from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
         from apps.modules.requests.models import Approval
-        from apps.modules.telegram_approvals.services import TelegramDispatcher
         from apps.tenants.models import TenantMembership
 
         body = (text or "").strip()
@@ -401,37 +408,22 @@ def send_message_to_approver(tenant_id: int, request_id: int, user_id: int, text
             lock_key=tenant_lock_key(tenant),
             check=lambda: check_message_limits(tenant=tenant, request_id=r.id, recipient_user_id=recipient.id),
         )
-        log_args = (tenant.id, r.id, recipient.id)
-        try:
-            sent = TelegramDispatcher(tenant).send(
-                action=get_requests_messaging_gateway_settings(tenant=tenant).send_action,
-                recipient_id=tm.recipient_id,
-                text=final_text,
-                reply_to_message_id=tm.message_id,
-                request_id=r.id,
-                approval_id=approval.id,
-            )
-        except Exception as exc:
-            logger.exception(
-                "mcp assistant: gateway error send_message tenant_id=%s request_id=%s recipient_user_id=%s",
-                *log_args,
-            )
-            raise ValueError("Messaging gateway failed") from exc
-        if sent is None:
-            logger.warning(
-                "mcp assistant: gateway failed send_message tenant_id=%s request_id=%s recipient_user_id=%s",
-                *log_args,
-            )
-            raise ValueError("Messaging gateway failed")
-
-        entry.telegram_message_id = sent.message_id
+        sent = deliver_reserved(
+            entry,
+            recipient_id=tm.recipient_id,
+            text=final_text,
+            log=logger,
+            reply_to_message_id=tm.message_id,
+            request_id=r.id,
+            approval_id=approval.id,
+        )
         return {
             "ok": True,
             "request_id": r.id,
             "recipient_user_id": recipient.id,
             "approval_id": approval.id,
             "reply_to_message_id": tm.message_id,
-            "message_id": sent.message_id,
+            **sent,
         }
 
 
@@ -451,9 +443,6 @@ def notify_me(tenant_id: int, text: str) -> dict[str, Any]:
     ) as entry:
         ensure_admin(user, tenant, None)
 
-        from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
-        from apps.modules.telegram_approvals.services import TelegramDispatcher
-
         body = (text or "").strip()
         max_chars = settings.MCP_ASSISTANT_NOTIFY_ME_MAX_CHARS
         if not body:
@@ -468,22 +457,7 @@ def notify_me(tenant_id: int, text: str) -> dict[str, Any]:
 
         check_notify_me_limit(user=user)
         reserve_delivery(entry, lock_key=user_lock_key(user), check=lambda: check_notify_me_limit(user=user))
-        log_args = (tenant.id, user.id)
-        try:
-            sent = TelegramDispatcher(tenant).send(
-                action=get_requests_messaging_gateway_settings(tenant=tenant).send_action,
-                recipient_id=str(user.telegram_chat_id),
-                text=body,
-            )
-        except Exception as exc:
-            logger.exception("mcp assistant: gateway error notify_me tenant_id=%s user_id=%s", *log_args)
-            raise ValueError("Messaging gateway failed") from exc
-        if sent is None:
-            logger.warning("mcp assistant: gateway failed notify_me tenant_id=%s user_id=%s", *log_args)
-            raise ValueError("Messaging gateway failed")
-
-        entry.telegram_message_id = sent.message_id
-        return {"ok": True, "message_id": sent.message_id}
+        return {"ok": True, **deliver_reserved(entry, recipient_id=str(user.telegram_chat_id), text=body, log=logger)}
 
 
 # ---------------------------------------------------------------------------

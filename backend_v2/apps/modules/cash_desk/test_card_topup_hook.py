@@ -6,8 +6,9 @@ from apps.modules.cash_desk import card_topup
 from apps.modules.cash_desk.card_topup import NO_MESSAGE_ID_ERROR, NO_TELEGRAM_ERROR, on_request_payed
 from apps.modules.cash_desk.card_topup_fixtures import CardTopupFixtures, make_card_wallet
 from apps.modules.cash_desk.models import CardTopupNotification, CashDeskMessage
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import gateway_ok
 from apps.modules.requests.status_events import dispatch_request_payed_event_handlers
+from apps.modules.telegram_approvals.fixtures import patch_gateway, refused
 from apps.modules.telegram_approvals.services import TelegramDispatcher
 from apps.tenants.models import Tenant, TenantMembership
 
@@ -24,7 +25,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
     def _texts_by_recipient(self, gw) -> dict:
         return {c.kwargs["payload"]["recipient_id"]: c.kwargs["payload"]["text"] for c in gw.call_args_list}
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_sends_personal_message_after_commit(self, gw):
         gw.side_effect = gateway_ok()
         req = self.make_topup_request()
@@ -49,7 +50,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
         self.assertIsNotNone(notification.telegram_message_id)
         self.assertFalse(CashDeskMessage.objects.filter(request=req).exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_sends_to_each_recipient(self, gw):
         gw.side_effect = gateway_ok()
         self.topup_config.recipients.add(self.admin)
@@ -61,7 +62,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
             CardTopupNotification.objects.filter(request=req, status=CardTopupNotification.Status.SENT).count(), 2
         )
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_uses_wallet_ref_card(self, gw):
         gw.side_effect = gateway_ok()
         other = make_card_wallet(self.tenant, label="Visa USD", currency="USD", opening_balance="120.50")
@@ -72,7 +73,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
         self.assertIn("💳 <b>Карта:</b> Visa USD", text)
         self.assertIn("💰 <b>Остаток на карте:</b> <code>120.50 USD</code>", text)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_non_card_wallet_ref_falls_back_to_first_card(self, gw):
         gw.side_effect = gateway_ok()
         make_card_wallet(self.tenant, label="Вторая карта")
@@ -81,7 +82,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
 
         self.assertIn("💳 <b>Карта:</b> Humo Neuron", gw.call_args.kwargs["payload"]["text"])
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_card_label_empty_uses_currency(self, gw):
         gw.side_effect = gateway_ok()
         self.card.corporate_card_account.label = "  "
@@ -91,7 +92,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
 
         self.assertIn("💳 <b>Карта:</b> UZS", gw.call_args.kwargs["payload"]["text"])
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_without_card_omits_card_lines(self, gw):
         gw.side_effect = gateway_ok()
         other_tenant = Tenant.objects.create(name="Other", subdomain="other-ct", is_active=True)
@@ -109,14 +110,14 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
             CardTopupNotification.objects.get(request=req).status, CardTopupNotification.Status.SENT
         )
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_non_topup_request_ignored(self, gw):
         for payment_type in ("Наличные", "Перечисление"):
             self._pay(self.make_topup_request(payment_type=payment_type))
         self.assertFalse(CardTopupNotification.objects.exists())
         gw.assert_not_called()
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_inactive_config_does_nothing(self, gw):
         self.topup_config.is_active = False
         self.topup_config.save(update_fields=["is_active"])
@@ -125,7 +126,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
         gw.assert_not_called()
         self.assertFalse(CardTopupNotification.objects.exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_no_recipients_does_nothing(self, gw):
         self.topup_config.recipients.clear()
         self._pay(self.make_topup_request())
@@ -133,7 +134,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
         gw.assert_not_called()
         self.assertFalse(CardTopupNotification.objects.exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_inactive_member_is_not_notified(self, gw):
         TenantMembership.objects.filter(tenant=self.tenant, user=self.accountant).update(is_active=False)
         self._pay(self.make_topup_request())
@@ -141,7 +142,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
         gw.assert_not_called()
         self.assertFalse(CardTopupNotification.objects.exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_repeated_payed_does_not_resend(self, gw):
         gw.side_effect = gateway_ok()
         req = self.make_topup_request()
@@ -151,7 +152,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
         self.assertEqual(gw.call_count, 1)
         self.assertEqual(CardTopupNotification.objects.filter(request=req).count(), 1)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_recipient_without_telegram_skipped(self, gw):
         gw.side_effect = gateway_ok()
         self.topup_config.recipients.add(self.no_tg)
@@ -169,7 +170,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
 
     def test_send_returning_none_marks_failed(self):
         req = self.make_topup_request()
-        with patch.object(TelegramDispatcher, "send", return_value=None) as send:
+        with patch.object(TelegramDispatcher, "deliver", return_value=refused()) as send:
             self._pay(req)
 
         send.assert_called_once()
@@ -181,7 +182,7 @@ class CardTopupHookTests(CardTopupFixtures, TestCase):
     def test_send_exception_marks_failed_and_continues(self):
         self.topup_config.recipients.add(self.admin)
         req = self.make_topup_request()
-        with patch.object(TelegramDispatcher, "send", side_effect=RuntimeError("gateway down")) as send:
+        with patch.object(TelegramDispatcher, "deliver", side_effect=RuntimeError("gateway down")) as send:
             self._pay(req)  # must not raise
 
         self.assertEqual(send.call_count, 2)

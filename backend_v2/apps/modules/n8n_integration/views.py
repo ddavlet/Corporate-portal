@@ -1683,6 +1683,8 @@ class N8nInvestReturnPortalCreateView(_N8nBaseView):
             create_approvals_for_invest_return(invest_return=invest_return)
 
         route_invest_return_approvals(invest_return=invest_return)
+        # A delivered notification step may have confirmed the payout through another instance.
+        invest_return.refresh_from_db(fields=["confirmed"])
         return Response(InvestReturnSerializer(invest_return, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
 

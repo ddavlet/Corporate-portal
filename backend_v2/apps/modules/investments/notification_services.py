@@ -205,12 +205,19 @@ def _payout_notification_buttons(schedule) -> list[list[dict]]:
     return rows
 
 
-def _dispatch_payout_notification(*, schedule, config, text: str) -> bool:
+PAYOUT_REMINDER_KIND = "invest-payout-log"
+
+
+def _dispatch_payout_notification(*, schedule, config, text: str, log) -> bool:
     """Send an interactive Telegram message carrying the 'Create Payment' button. Shared by
     the upcoming and overdue flows — they differ only in the message text.
 
     Goes through ``TelegramDispatcher`` so the card is persisted as ``TelegramMessage`` with
-    a ``TelegramMessageHistory`` row, like every other outbound card."""
+    a ``TelegramMessageHistory`` row, like every other outbound card.
+
+    The idempotency key is the ``InvestPayoutNotificationLog`` row. True when the gateway accepted
+    the message: a queued one is delivered later, so the log row must stay."""
+    from apps.modules.telegram_approvals.delivery_keys import make_delivery_key
     from apps.modules.telegram_approvals.services import TelegramDispatcher
     from apps.tenants.integration_settings import get_messaging_gateway_settings
 
@@ -229,14 +236,16 @@ def _dispatch_payout_notification(*, schedule, config, text: str) -> bool:
         logger.warning("invest_notify: tenant=%s has no Telegram bot token, skipping", config.tenant_id)
         return False
 
-    message = dispatcher.send(
+    outcome = dispatcher.deliver(
         action=get_messaging_gateway_settings(tenant=config.tenant).send_action,
         recipient_id=chat_id,
         text=text,
+        idempotency_key=make_delivery_key(config.tenant_id, PAYOUT_REMINDER_KIND, log.pk),
+        kind=PAYOUT_REMINDER_KIND,
         buttons=_payout_notification_buttons(schedule),
         external_user_id=None if config.telegram_chat else getattr(user, "telegram_from_id", None),
     )
-    return message is not None
+    return outcome.accepted
 
 
 def refresh_payout_notification_message(*, schedule, chat_id, message_id, note: str) -> bool:
@@ -304,7 +313,7 @@ def process_due_invest_payout_notifications(*, now_dt: dt.datetime | None = None
         if not created:
             return False
         try:
-            if _dispatch_payout_notification(schedule=schedule, config=config, text=text):
+            if _dispatch_payout_notification(schedule=schedule, config=config, text=text, log=log):
                 return True
             log.delete()  # free the slot so a later run can retry
         except Exception:

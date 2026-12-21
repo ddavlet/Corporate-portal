@@ -11,6 +11,7 @@ logged and recorded on the CardAutoRequestNotification row.
 from __future__ import annotations
 
 import logging
+from functools import partial
 from html import escape
 
 from django.db import transaction
@@ -20,6 +21,8 @@ from apps.modules.corporate_card.auto_request_config import user_display_name, w
 from apps.modules.corporate_card.models import CardExpense, CardExpenseAutoRequestConfig
 from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
 from apps.modules.requests.models import CardAutoRequestNotification, Request, RequestAttachment
+from apps.modules.telegram_approvals.binders import BIND_BOUND, bind_status_record, settle_status_record
+from apps.modules.telegram_approvals.delivery_keys import make_delivery_key
 from apps.modules.telegram_approvals.miniapp_links import PORTAL_APP_SHORT_NAME, direct_link
 from apps.modules.telegram_approvals.services import TelegramDispatcher
 from apps.tenants.models import TenantMembership
@@ -30,6 +33,8 @@ START_PARAM_PREFIX = "autoreq_"
 DESCRIPTION_MAX_LENGTH = 300
 NO_TELEGRAM_ERROR = "У пользователя не привязан Telegram"
 NO_MESSAGE_ID_ERROR = "Шлюз не вернул message_id"
+DELIVERY_KIND = "card-auto-req"
+BINDER = "apps.modules.requests.card_expense_auto_request_notify.bind_card_auto_request_notification"
 
 
 def card_expense_for_request(request_obj) -> CardExpense | None:
@@ -113,14 +118,28 @@ def card_auto_request_buttons(request_obj) -> list:
     return [[{"label": "Проверить заявку", "url": f"{base}?startapp={START_PARAM_PREFIX}{request_obj.pk}"}]]
 
 
-def _mark(notification, *, status: str, error: str = "", telegram_message=None) -> None:
+def _refresh_after_bind(request_pk: int) -> None:
+    request_obj = Request.objects.select_related("tenant").filter(pk=request_pk).first()
+    if request_obj is not None:
+        refresh_card_auto_request_messages(request_obj)
+
+
+def bind_card_auto_request_notification(notification, telegram_message) -> str:
+    """Link a delivered message; re-render it when the request was checked while it was on its way."""
+    with transaction.atomic():
+        result = bind_status_record(notification, telegram_message)
+        reviewed = CardAutoRequestNotification.objects.filter(
+            request_id=notification.request_id, reviewed_by__isnull=False
+        ).exists()
+        if result == BIND_BOUND and reviewed:
+            transaction.on_commit(partial(_refresh_after_bind, notification.request_id), robust=True)
+    return result
+
+
+def _mark(notification, *, status: str, error: str = "") -> None:
     notification.status = status
     notification.error = error
-    fields = ["status", "error", "updated_at"]
-    if telegram_message is not None:
-        notification.telegram_message = telegram_message
-        fields.append("telegram_message")
-    notification.save(update_fields=fields)
+    notification.save(update_fields=["status", "error", "updated_at"])
 
 
 def _deliver(notification, *, text: str, buttons: list) -> None:
@@ -130,23 +149,25 @@ def _deliver(notification, *, text: str, buttons: list) -> None:
     if not recipient.telegram_chat_id:
         _mark(notification, status=CardAutoRequestNotification.Status.SKIPPED, error=NO_TELEGRAM_ERROR)
         return
-    telegram_message = TelegramDispatcher(tenant).send(
+    outcome = TelegramDispatcher(tenant).deliver(
         action=get_requests_messaging_gateway_settings(tenant=tenant).send_action,
         recipient_id=str(recipient.telegram_chat_id),
         text=text,
+        idempotency_key=make_delivery_key(tenant.pk, DELIVERY_KIND, notification.pk),
+        kind=DELIVERY_KIND,
         buttons=buttons,
+        link=notification,
+        binder=BINDER,
         external_user_id=recipient.telegram_from_id,
         request_id=request_obj.pk,
     )
-    if telegram_message is None:
+    if not settle_status_record(notification, outcome, binder=bind_card_auto_request_notification):
         _mark(notification, status=CardAutoRequestNotification.Status.FAILED, error=NO_MESSAGE_ID_ERROR)
         logger.error(
             "card_auto_request_notify: message not delivered notification_id=%s request_id=%s",
             notification.pk,
             request_obj.pk,
         )
-        return
-    _mark(notification, status=CardAutoRequestNotification.Status.SENT, telegram_message=telegram_message)
 
 
 def send_card_auto_request_notifications(notification_ids: list[int]) -> None:
