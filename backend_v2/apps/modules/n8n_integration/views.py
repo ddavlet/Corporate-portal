@@ -69,6 +69,7 @@ from apps.modules.wallets.models import Wallet
 from apps.modules.wallets.services import balances_for_tenant_channel
 from apps.tenants.integration_settings import get_n8n_integration_settings
 from apps.tenants.models import Tenant, TenantModuleConfig
+from apps.tenants.permissions import HasEffectiveModuleAccess
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -735,7 +736,9 @@ class N8nCashflowDataView(_N8nBaseView):
 
 
 class PnlDataProxyView(APIView):
-    permission_classes = [IsAuthenticated]
+    # Same gate as /api/reports/*: a login alone must not open another company's report.
+    module_key = "reports"
+    permission_classes = [IsAuthenticated, HasEffectiveModuleAccess]
 
     def get(self, request):
         return _pnl_payload_backend_or_proxy(
@@ -746,7 +749,9 @@ class PnlDataProxyView(APIView):
 
 
 class CashflowDataProxyView(APIView):
-    permission_classes = [IsAuthenticated]
+    # Same gate as /api/reports/*: a login alone must not open another company's report.
+    module_key = "reports"
+    permission_classes = [IsAuthenticated, HasEffectiveModuleAccess]
 
     def get(self, request):
         return _proxy_n8n_json(request, "/n8n/cashflow-data")
