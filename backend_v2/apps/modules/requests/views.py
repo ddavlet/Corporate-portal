@@ -18,7 +18,7 @@ from django.utils import timezone
 import requests
 from rest_framework import viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
@@ -369,60 +369,66 @@ class RequestApprovalsMixin:
         if approval.step_type != Approval.STEP_TYPE_PAYMENT:
             raise ValidationError({"approval_id": "Approval is not a payment step."})
 
-        suppression_reason = payment_step_suppression_reason(request_obj=approval.request)
-        if suppression_reason:
-            raise ValidationError({"detail": suppression_reason})
+        # One transaction under the request lock: a confirmation refused by confirm_approval_by_id
+        # (already decided, inactive step) must not leave its expense on the request.
+        with transaction.atomic():
+            request_obj = Request.objects.select_for_update(of=("self",)).filter(pk=approval.request_id).first()
+            if request_obj is None:
+                raise NotFound("Request not found.")
 
-        step_cfg = resolve_effective_payment_step_config_for_request(
-            request_obj=approval.request,
-            step=approval.step,
-            step_type=approval.step_type,
-        )
-        if (
-            step_cfg
-            and step_cfg.payment_action_mode == RequestApprovalStepConfig.PAYMENT_ACTION_MODE_CALLBACK
-        ):
-            raise ValidationError({"approval_id": "Payment step is configured for callback mode."})
+            suppression_reason = payment_step_suppression_reason(request_obj=request_obj)
+            if suppression_reason:
+                raise ValidationError({"detail": suppression_reason})
 
-        expense_id = str(payload.validated_data.get("expense_id") or "").strip()
-        if (
-            step_cfg
-            and step_cfg.payment_action_mode == RequestApprovalStepConfig.PAYMENT_ACTION_MODE_WEBAPP
-            and not expense_id
-        ):
-            raise ValidationError({"expense_id": "Expense id is required for webapp mode."})
-
-        request_obj = approval.request
-        if expense_id:
-            request_obj.expense_id = expense_id
-            ref, normalized_expense_id = resolve_request_expense_ref(
-                tenant=tenant,
-                payment_type=request_obj.payment_type,
-                category=request_obj.category,
-                expense_id_raw=expense_id,
-                expense_year=request_obj.expense_year,
-                amount=request_obj.amount,
+            step_cfg = resolve_effective_payment_step_config_for_request(
+                request_obj=request_obj,
+                step=approval.step,
+                step_type=approval.step_type,
             )
-            if normalized_expense_id and canonical_payment_type(request_obj.payment_type) in (
-                Request.PAYMENT_TYPE_CASH,
-                Request.PAYMENT_TYPE_PAYROLL,
+            if (
+                step_cfg
+                and step_cfg.payment_action_mode == RequestApprovalStepConfig.PAYMENT_ACTION_MODE_CALLBACK
             ):
-                request_obj.expense_id = normalized_expense_id
-            tgt = expense_ref_target_for(
-                payment_type=request_obj.payment_type,
-                category=request_obj.category,
-            ) if ref else None
-            request_obj.expense_ref_id = ref
-            request_obj.expense_ref_target = tgt
-            request_obj.save(update_fields=["expense_id", "expense_ref_id", "expense_ref_target"])
+                raise ValidationError({"approval_id": "Payment step is configured for callback mode."})
 
-        data = confirm_approval_by_id(
-            tenant=tenant,
-            approval_id=approval.id,
-            request_id=request_obj.id,
-            approver_user_id=request.user.id,
-            decision=Approval.DECISION_APPROVED,
-        )
+            expense_id = str(payload.validated_data.get("expense_id") or "").strip()
+            if (
+                step_cfg
+                and step_cfg.payment_action_mode == RequestApprovalStepConfig.PAYMENT_ACTION_MODE_WEBAPP
+                and not expense_id
+            ):
+                raise ValidationError({"expense_id": "Expense id is required for webapp mode."})
+
+            if expense_id:
+                request_obj.expense_id = expense_id
+                ref, normalized_expense_id = resolve_request_expense_ref(
+                    tenant=tenant,
+                    payment_type=request_obj.payment_type,
+                    category=request_obj.category,
+                    expense_id_raw=expense_id,
+                    expense_year=request_obj.expense_year,
+                    amount=request_obj.amount,
+                )
+                if normalized_expense_id and canonical_payment_type(request_obj.payment_type) in (
+                    Request.PAYMENT_TYPE_CASH,
+                    Request.PAYMENT_TYPE_PAYROLL,
+                ):
+                    request_obj.expense_id = normalized_expense_id
+                tgt = expense_ref_target_for(
+                    payment_type=request_obj.payment_type,
+                    category=request_obj.category,
+                ) if ref else None
+                request_obj.expense_ref_id = ref
+                request_obj.expense_ref_target = tgt
+                request_obj.save(update_fields=["expense_id", "expense_ref_id", "expense_ref_target"])
+
+            data = confirm_approval_by_id(
+                tenant=tenant,
+                approval_id=approval.id,
+                request_id=request_obj.id,
+                approver_user_id=request.user.id,
+                decision=Approval.DECISION_APPROVED,
+            )
         return Response(
             ApprovalFullContextSerializer(data, context={"request": request}).data,
             status=status.HTTP_200_OK,

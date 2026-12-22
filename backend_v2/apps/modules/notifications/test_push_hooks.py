@@ -373,6 +373,7 @@ class InvestmentPushHooksTests(TestCase):
                 tenant=self.tenant,
                 approval_id=self.approvals[self.first].id,
                 decision=InvestmentReturnApproval.DECISION_APPROVED,
+                acting_user=self.first,
             )
         _flush()
 
@@ -416,6 +417,7 @@ class InvestmentPushHooksTests(TestCase):
                 tenant=self.tenant,
                 approval_id=approvals[self.first].id,
                 decision=ProjectInvestmentApproval.DECISION_APPROVED,
+                acting_user=self.first,
             )
         _flush()
 
