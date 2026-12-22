@@ -252,13 +252,22 @@ def confirm_approval_by_id(
         raise ValidationError({"decision": "Unsupported decision value."})
 
     with transaction.atomic():
-        approval = _approval_match_queryset(
+        matching = _approval_match_queryset(
             approval_id=approval_id,
             approver_user_id=approver_user_id,
             approver_recipient_id=approver_recipient_id,
             approver_external_user_id=approver_external_user_id,
             require_pending=False,
-        ).select_related("request", "approver_user").first()
+        )
+        # Lock the request, then the approval (the order of the card binders), and only then read
+        # the decision: a decision read before the lock may be stale, and with another approver
+        # pending on the step the step check below would not catch it.
+        request_obj = None
+        matched_request_id = matching.values_list("request_id", flat=True).first()
+        if matched_request_id is not None:
+            # all_objects: a decided card of a deleted request still answers 409, which removes its buttons.
+            request_obj = Request.all_objects.select_for_update(of=("self",)).select_related("contract_ref", "vendor_ref").filter(id=matched_request_id, tenant=tenant).first()
+        approval = matching.select_for_update(of=("self",)).select_related("request", "approver_user").first()
 
         if approval is None:
             if Approval.objects.filter(id=approval_id, request__tenant=tenant).exists():
@@ -270,8 +279,7 @@ def confirm_approval_by_id(
         if approval.decision != Approval.DECISION_PENDING:
             raise ApprovalDecisionAlreadyMade()
 
-        request_obj = Request.objects.select_for_update(of=("self",)).select_related("contract_ref", "vendor_ref").filter(id=approval.request_id, tenant=tenant).first()
-        if request_obj is None:
+        if request_obj is None or request_obj.status == Request.STATUS_DELETED:
             raise NotFound("Request not found.")
         if request_id is not None and request_obj.id != request_id:
             raise ValidationError({"approval_id": "Approval does not belong to this request."})

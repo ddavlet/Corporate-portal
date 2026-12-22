@@ -9,6 +9,11 @@ from django.utils import timezone
 from django.utils.formats import date_format
 
 from apps.tenants.actor_access import ensure_active_tenant_actor
+from apps.modules.investments.approval_decision_access import (
+    ensure_portal_decision_actor,
+    log_admin_decision,
+    portal_decision_comment,
+)
 from apps.modules.investments.approval_events import notifies_approvals_changed, project_investment_ref
 from apps.modules.investments.approval_services import INVESTMENT_APPROVAL_CASCADE_REJECTION_COMMENT
 from apps.modules.investments.models import (
@@ -381,7 +386,15 @@ def confirm_project_investment_approval_by_id(
     approver_external_user_id: int | None = None,
     decision: str,
     comment: str = "",
+    acting_user=None,
 ) -> InvestmentProjectApprovalDecisionResult:
+    """Store one decision and move the chain on.
+
+    ``acting_user`` is the signed-in portal user, checked against the approval row. The Telegram
+    webhook passes the presser's ``approver_external_user_id`` instead. One of them is required.
+    """
+    if acting_user is None and approver_external_user_id is None:
+        raise ValueError("Approver identity is required.")
     with transaction.atomic():
         # Parent first, then the approval: the lock order of the dispatch and the card binders.
         ProjectInvestment.objects.select_for_update(of=("self",)).filter(
@@ -395,6 +408,9 @@ def confirm_project_investment_approval_by_id(
         )
         if approval is None:
             raise ValueError("Approval not found.")
+        if acting_user is not None:
+            ensure_portal_decision_actor(approval=approval, user=acting_user, tenant=tenant)
+            comment = portal_decision_comment(approval=approval, user=acting_user, comment=comment)
         if approval.step_type == InvestmentProjectApprovalConfigStep.STEP_TYPE_NOTIFICATION:
             raise ValueError("Этап notification подтверждается автоматически после отправки сообщения.")
         # Отключённый или исключённый из компании согласующий не решает (403), даже если его
@@ -425,6 +441,7 @@ def confirm_project_investment_approval_by_id(
         approval.decision_comment = comment or ""
         approval.decided_at = timezone.now()
         approval.save(update_fields=["decision", "decision_comment", "decided_at", "updated_at"])
+        log_admin_decision(approval=approval, user=acting_user)
 
         if decision == ProjectInvestmentApproval.DECISION_REJECTED:
             reject_remaining_pending_project_investment_approvals(project_investment=approval.project_investment)

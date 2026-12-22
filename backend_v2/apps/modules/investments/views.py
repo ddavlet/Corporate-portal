@@ -912,10 +912,9 @@ class InvestmentApprovalDecisionView(APIView):
             result = confirm_invest_return_approval_by_id(
                 tenant=request.tenant,
                 approval_id=approval_id,
-                approver_recipient_id=payload.get("approver_recipient_id"),
-                approver_external_user_id=payload.get("approver_external_user_id"),
                 decision=payload["decision"],
                 comment=payload.get("comment", ""),
+                acting_user=request.user,
             )
         except InvestmentApprovalDecisionAlreadyMade:
             return Response({"detail": "Decision already made."}, status=status.HTTP_409_CONFLICT)
@@ -943,10 +942,9 @@ class InvestmentProjectApprovalDecisionView(APIView):
             result = confirm_project_investment_approval_by_id(
                 tenant=request.tenant,
                 approval_id=approval_id,
-                approver_recipient_id=payload.get("approver_recipient_id"),
-                approver_external_user_id=payload.get("approver_external_user_id"),
                 decision=payload["decision"],
                 comment=payload.get("comment", ""),
+                acting_user=request.user,
             )
         except InvestmentProjectApprovalDecisionAlreadyMade:
             return Response({"detail": "Decision already made."}, status=status.HTTP_409_CONFLICT)
