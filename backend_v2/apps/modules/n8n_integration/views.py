@@ -913,11 +913,20 @@ class N8nRequestAmortizationView(_N8nBaseView):
 
 
 class N8nApprovalUpsertView(_N8nBaseView):
+    """Create and edit approval rows. Decisions are not accepted here (see the serializer)."""
+
     def post(self, request):
         tenant = request.tenant
 
         def get_instance(pk):
-            return Approval.objects.filter(pk=pk, request__tenant=tenant).first()
+            # Request first, then approval: the order of every decision path. The serializer compares
+            # the decision with this locked row, and the save cannot overwrite a parallel decision.
+            row = Approval.objects.filter(pk=pk, request__tenant=tenant)
+            request_id = row.values_list("request_id", flat=True).first()
+            if request_id is None:
+                return None
+            Request.all_objects.select_for_update(of=("self",)).filter(pk=request_id).first()
+            return row.select_for_update(of=("self",)).first()
 
         def other_tenant_conflict(pk):
             o = Approval.objects.filter(pk=pk).select_related("request").first()
@@ -926,13 +935,14 @@ class N8nApprovalUpsertView(_N8nBaseView):
         def build_create_kwargs(req, su):
             return {}
 
-        return _n8n_upsert(
-            request,
-            serializer_class=N8nApprovalImportSerializer,
-            get_instance=get_instance,
-            other_tenant_conflict=other_tenant_conflict,
-            build_create_kwargs=build_create_kwargs,
-        )
+        with transaction.atomic():
+            return _n8n_upsert(
+                request,
+                serializer_class=N8nApprovalImportSerializer,
+                get_instance=get_instance,
+                other_tenant_conflict=other_tenant_conflict,
+                build_create_kwargs=build_create_kwargs,
+            )
 
 
 class N8nCashExpenseUpsertView(_N8nBaseView):

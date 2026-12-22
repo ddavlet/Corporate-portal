@@ -42,7 +42,7 @@ BIND_ALREADY = "already"
 _CLOSED_STATUSES = (Request.STATUS_REJECTED, Request.STATUS_PAYED)
 
 
-def _lock_request_and_approval(approval: Approval) -> tuple[Request, Approval]:
+def lock_request_and_approval(approval: Approval) -> tuple[Request, Approval]:
     """Request first, then approval: the order every decision path takes."""
     request_obj = Request.all_objects.select_for_update(of=("self",)).get(pk=approval.request_id)
     locked = Approval.objects.select_for_update(of=("self",)).get(pk=approval.pk)
@@ -146,7 +146,7 @@ def _mark_stale(*, approval: Approval, telegram_message: TelegramMessage) -> str
 def bind_approval_card(approval: Approval, telegram_message: TelegramMessage) -> str:
     """Link a delivered card to its approval; a notification step is approved and routed on."""
     with transaction.atomic():
-        request_obj, locked = _lock_request_and_approval(approval)
+        request_obj, locked = lock_request_and_approval(approval)
         if _same_chat_message(locked.telegram_message_id, telegram_message):
             result = BIND_ALREADY
         elif locked.telegram_message_id is not None or _is_stale(request_obj=request_obj, approval=locked):
@@ -163,7 +163,7 @@ def bind_approval_card(approval: Approval, telegram_message: TelegramMessage) ->
 def bind_resend_card(approval: Approval, telegram_message: TelegramMessage) -> str:
     """Move the approval to the card of a manual resend; the resend counters move with it."""
     with transaction.atomic():
-        request_obj, locked = _lock_request_and_approval(approval)
+        request_obj, locked = lock_request_and_approval(approval)
         if _same_chat_message(locked.telegram_message_id, telegram_message):
             return BIND_ALREADY
         if _is_stale(request_obj=request_obj, approval=locked):

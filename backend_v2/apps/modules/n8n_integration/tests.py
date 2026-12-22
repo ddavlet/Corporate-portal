@@ -1824,13 +1824,14 @@ class N8nIntegrationAuthTests(APITestCase):
 
         res2 = self.client.post(
             url,
-            {**body, "decision": "approved"},
+            {**body, "approver_recipient_id": "555002"},
             format="json",
             **self._headers(self.admin),
         )
         self.assertEqual(res2.status_code, 200, res2.content)
         appr.refresh_from_db()
-        self.assertEqual(appr.decision, "approved")
+        self.assertEqual(appr.approver_recipient_id, "555002")
+        self.assertEqual(appr.decision, "pending")
 
 
 @override_settings(
