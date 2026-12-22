@@ -12,7 +12,7 @@ from django.db import transaction
 from django.db.models import CharField, Q
 from django.db.models.functions import Cast
 from django.core.files.storage import default_storage
-from django.http import FileResponse
+from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 import requests
@@ -77,7 +77,7 @@ from apps.modules.requests.expense_refs import (
     expense_ref_target_for,
     resolve_request_expense_ref,
 )
-from apps.modules.requests.payment_type_families import cash_like_payment_types, canonical_payment_type
+from apps.modules.requests.payment_type_families import canonical_payment_type
 from apps.modules.requests.payment_type_policies import (
     check_request_mutation,
     get_payment_type_policy,
@@ -88,6 +88,12 @@ from apps.modules.requests.approval_config_resolver import resolve_effective_pay
 from apps.modules.requests.auto_requests import create_request_copy_for_template
 from apps.modules.requests.payment_step_guards import payment_step_suppression_reason
 from apps.modules.requests.telegram_webapp_links import tenant_bot_username
+from apps.modules.requests.request_file_access import (
+    legacy_file_url,
+    visible_attachment_exists,
+    visible_file_link_exists,
+)
+from apps.modules.requests.request_visibility import filter_requests_visible_to_user
 from apps.modules.requests.services import store_request_attachment, validate_request_attachment_uploads
 from apps.modules.requests.approval_workflow import (
     _recalculate_request_status,
@@ -664,48 +670,7 @@ class PortalRequestViewSet(
             "vendor_ref", "contract_ref", "requester"
         )
 
-        # Requesters can only see items they created.
-        is_admin = self._has_role(tenant, TenantUserRole.ROLE_ADMIN)
-        is_director = self._has_role(tenant, TenantUserRole.ROLE_DIRECTOR)
-        is_approver = self._has_role(tenant, TenantUserRole.ROLE_APPROVER)
-        is_requester = self._has_role(tenant, TenantUserRole.ROLE_REQUESTER)
-        is_accountant = self._has_role(tenant, TenantUserRole.ROLE_ACCOUNTANT)
-        is_cashier = self._has_role(tenant, TenantUserRole.ROLE_CASHIER)
-
-        # Finance role visibility rules:
-        # - accountant: transfer/topup/corporate-card requests
-        # - cashier: cash requests
-        # Admin keeps full visibility.
-        if not (is_admin or is_director or is_requester or is_approver) and (is_accountant or is_cashier):
-            allowed_payment_types: set[str] = set()
-            if is_accountant:
-                allowed_payment_types.update(
-                    {
-                        Request.PAYMENT_TYPE_TRANSFER,
-                        Request.PAYMENT_TYPE_TOPUP,
-                        Request.PAYMENT_TYPE_CARD,
-                        Request.PAYMENT_TYPE_PAYROLL,
-                        Request.PAYMENT_TYPE_INVEST_TRANSFER,
-                    }
-                )
-            if is_cashier:
-                allowed_payment_types.update(cash_like_payment_types())
-            qs = qs.filter(payment_type__in=allowed_payment_types)
-
-        if is_approver and not (is_admin or is_director):
-            # Keep approver list scoped, but allow detail permission checks to return 403
-            # for non-assigned users instead of queryset-level 404.
-            if self.action not in {"approvals_confirm", "update", "partial_update"}:
-                qs = qs.filter(
-                    Q(approvals__approver_user=self.request.user)
-                    | Q(requester=self.request.user)
-                ).distinct()
-
-        if is_requester and not (is_admin or is_director or is_approver):
-            if self.action in {"approvals_decision", "approvals_confirm"}:
-                qs = qs.filter(approvals__approver_user=self.request.user).distinct()
-            else:
-                qs = qs.filter(requester=self.request.user)
+        qs = filter_requests_visible_to_user(qs, tenant=tenant, user=self.request.user, action=self.action)
 
         submitted_from = self._parse_date_query("submitted_from")
         submitted_to = self._parse_date_query("submitted_to")
@@ -1119,19 +1084,26 @@ class PortalRequestViewSet(
 
 class FileGatewayView(APIView):
     """
-    Proxies file fetch through backend using tenant requests_file_gateway_token.
+    Proxies a legacy n8n request file through backend using tenant requests_file_gateway_token.
+
+    The token leaves the portal here, so only links accepted by `legacy_file_url` are fetched and
+    redirects are never followed.
     """
 
-    permission_classes = [IsAuthenticated]
+    module_key = "requests"
+    permission_classes = [IsAuthenticated, HasEffectiveModuleAccess]
 
     def get(self, request):
         raw_path = request.query_params.get("path", "").strip()
         if not raw_path:
             raise ValidationError({"path": "Query param 'path' is required."})
-        if not (raw_path.startswith("http://") or raw_path.startswith("https://")):
-            raise ValidationError({"path": "Path must be an absolute URL."})
+        upstream_url = legacy_file_url(raw_path)
+        if upstream_url is None:
+            raise ValidationError({"path": "This file address is not allowed."})
+        if not visible_file_link_exists(tenant=request.tenant, user=request.user, file_link=raw_path):
+            return Response({"detail": "File not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        token = get_requests_gateway_settings(tenant=getattr(request, "tenant", None)).bearer_token
+        token = get_requests_gateway_settings(tenant=request.tenant).bearer_token
         if not token:
             return Response(
                 {"detail": "Requests file gateway token is not configured for this tenant."},
@@ -1140,23 +1112,32 @@ class FileGatewayView(APIView):
 
         try:
             upstream = requests.get(
-                raw_path,
+                upstream_url,
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=30,
-                stream=True,
+                allow_redirects=False,
             )
         except requests.RequestException:
+            logger.exception("Legacy request file fetch failed tenant_id=%s", request.tenant.pk)
             return Response({"detail": "Could not fetch file from upstream."}, status=status.HTTP_502_BAD_GATEWAY)
 
-        content_type = upstream.headers.get("Content-Type", "application/octet-stream")
-        content_disposition = upstream.headers.get("Content-Disposition")
-        content_length = upstream.headers.get("Content-Length")
+        if upstream.status_code == status.HTTP_404_NOT_FOUND:
+            return Response({"detail": "File not found."}, status=status.HTTP_404_NOT_FOUND)
+        if upstream.status_code != status.HTTP_200_OK:
+            # Redirects included. An upstream 401/403 must not look like an expired portal session.
+            logger.warning(
+                "Legacy request file fetch: unexpected status=%s tenant_id=%s",
+                upstream.status_code,
+                request.tenant.pk,
+            )
+            return Response({"detail": "Could not fetch file from upstream."}, status=status.HTTP_502_BAD_GATEWAY)
 
-        resp = Response(upstream.content, status=upstream.status_code, content_type=content_type)
-        if content_disposition:
-            resp["Content-Disposition"] = content_disposition
-        if content_length:
-            resp["Content-Length"] = content_length
+        # HttpResponse, not DRF Response: the JSON renderer cannot output binary content.
+        resp = HttpResponse(
+            upstream.content,
+            content_type=upstream.headers.get("Content-Type", "application/octet-stream"),
+        )
+        resp["Content-Disposition"] = "attachment"  # never render an upstream page on the portal domain
         return resp
 
 
@@ -1193,13 +1174,20 @@ def _sanitize_storage_relative_path(raw_path: str) -> str:
 
 class FileDownloadView(APIView):
     """
-    Auth-protected file download endpoint for files stored inside Django filesystem storage.
+    Download of a request attachment stored inside Django filesystem storage.
+
+    Served only if the file is attached to a request of the current tenant that the user may see;
+    otherwise 404, the same as for a missing file.
     """
 
-    permission_classes = [IsAuthenticated]
+    module_key = "requests"
+    permission_classes = [IsAuthenticated, HasEffectiveModuleAccess]
 
     def get(self, request):
         rel_path = _sanitize_storage_relative_path(request.query_params.get("path", ""))
+
+        if not visible_attachment_exists(tenant=request.tenant, user=request.user, file_path=rel_path):
+            return Response({"detail": "File not found."}, status=status.HTTP_404_NOT_FOUND)
 
         if not default_storage.exists(rel_path):
             return Response({"detail": "File not found."}, status=status.HTTP_404_NOT_FOUND)

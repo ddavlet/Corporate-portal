@@ -2562,26 +2562,17 @@ class RequestFileLinkRewriteTests(APITestCase):
         self.client.force_authenticate(self.requester)
 
     def _create_request(self, *, file_link: str) -> int:
-        res = self.client.post(
-            "/api/requests/",
-            {
-                "title": "T",
-                "description": "",
-                "amount": 10,
-                "currency": "UZS",
-                "payment_type": "Наличные",
-                "urgency": "Обычно",
-                "billing_date": "2026-01-01",
-                "file_link": file_link,
-            },
-            format="json",
-            HTTP_HOST=self.host,
-        )
-        if res.status_code != 201:
-            raise AssertionError(
-                f"Expected 201, got {res.status_code}. Response content: {res.content!r}"
-            )
-        return res.data["id"]
+        # file_link is read-only in the API: legacy values are written by the server side only.
+        return Request.objects.create(
+            tenant=self.tenant,
+            created_by=self.requester,
+            requester=self.requester,
+            amount=10,
+            currency="UZS",
+            payment_type="Наличные",
+            billing_date=date(2026, 1, 1),
+            file_link=file_link,
+        ).id
 
     def test_file_link_http_goes_through_gateway(self):
         raw = "https://example.com/doc.pdf"
