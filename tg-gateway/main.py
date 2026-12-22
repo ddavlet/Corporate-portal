@@ -113,9 +113,6 @@ async def lifespan(app: FastAPI):
 
 async def _init_outbox_safely(pool) -> None:
     """Outbox DDL and token store. A failure only disables the outbox; startup goes on."""
-    if not db.OUTBOX_ENABLED:
-        logger.info("Outbox disabled by TG_GATEWAY_OUTBOX_ENABLED")
-        return
     try:
         await db.init_outbox(pool)
     except Exception as exc:
@@ -836,12 +833,8 @@ async def _outbox_worker_tick() -> int:
 
 
 def _start_outbox_worker() -> asyncio.Task | None:
-    if not outbox_worker.WORKER_ENABLED:
-        logger.info("Outbox worker disabled by TG_GATEWAY_OUTBOX_WORKER_ENABLED")
-        outbox_worker.state.disable()
-        return None
     if not db.outbox_enabled():
-        logger.info("Outbox worker not started: outbox disabled")
+        logger.info("Outbox worker not started: the outbox is not available")
         outbox_worker.state.disable()
         return None
     return outbox_worker.start(

@@ -159,15 +159,8 @@ async def is_cooldown_ok(recipient_id: str, cb_key: str) -> bool:
 # Bot tokens are kept apart, in the first store that can be set up:
 #   private        — gateway_private.bot_tokens (schema without USAGE for anyone else);
 #   public_revoked — public.telegram_bot_tokens, REVOKE in the same transaction;
-#   none           — outbox disabled, requests go the legacy way.
+#   none           — no usable store: the outbox is off, requests go the legacy way.
 
-def _env_flag(name: str, default: str = "1") -> bool:
-    value = (os.environ.get(name) or default).strip().lower()
-    return value not in ("0", "false", "no", "off")
-
-
-# Rollback switch: 0/false/no turns the outbox off, idempotency_key is ignored.
-OUTBOX_ENABLED: bool = _env_flag("TG_GATEWAY_OUTBOX_ENABLED")
 # Role of the Postgres MCP reader; revoked from the public token table (fallback store).
 MCP_ROLE: str = (os.environ.get("TG_GATEWAY_MCP_ROLE", "mcp_readonly") or "").strip()
 
@@ -192,7 +185,7 @@ def get_token_store() -> str:
 
 def outbox_enabled() -> bool:
     """True when idempotent sends may go through telegram_outbox."""
-    return OUTBOX_ENABLED and _pool is not None and _outbox_ready and _token_store != TOKEN_STORE_NONE
+    return _pool is not None and _outbox_ready and _token_store != TOKEN_STORE_NONE
 
 
 async def init_outbox(pool) -> bool:

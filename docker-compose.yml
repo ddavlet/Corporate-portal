@@ -873,13 +873,9 @@ services:
       DATABASE_URL: ${TG_GATEWAY_DATABASE_URL:-}
       # Telegram user ids (comma-separated) allowed to delete bot messages by replying "-". Empty = off.
       OWNER_TELEGRAM_IDS: ${TG_GATEWAY_OWNER_TELEGRAM_IDS:-}
-      # Idempotent sends via telegram_outbox; 0 = rollback to the legacy path (key ignored).
-      TG_GATEWAY_OUTBOX_ENABLED: ${TG_GATEWAY_OUTBOX_ENABLED:-1}
       # Seconds /send waits for the first outbox attempt before answering 202.
       TG_GATEWAY_SYNC_BUDGET_SECONDS: ${TG_GATEWAY_SYNC_BUDGET_SECONDS:-8}
-      # Outbox worker that resends pending rows; 0 = rollback of the worker only.
-      TG_GATEWAY_OUTBOX_WORKER_ENABLED: ${TG_GATEWAY_OUTBOX_WORKER_ENABLED:-1}
-      # Worker poll interval (seconds), rows per tick, retry window before failed_permanent (seconds, 7 days).
+      # Outbox worker (resends pending rows): poll interval (seconds), rows per tick, retry window before failed_permanent (seconds, 7 days).
       TG_GATEWAY_OUTBOX_POLL_SECONDS: ${TG_GATEWAY_OUTBOX_POLL_SECONDS:-5}
       TG_GATEWAY_OUTBOX_BATCH: ${TG_GATEWAY_OUTBOX_BATCH:-20}
       TG_GATEWAY_OUTBOX_MAX_AGE_SECONDS: ${TG_GATEWAY_OUTBOX_MAX_AGE_SECONDS:-604800}

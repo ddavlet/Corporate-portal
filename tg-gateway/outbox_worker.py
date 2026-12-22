@@ -27,7 +27,6 @@ import random
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
-import db
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +43,6 @@ def _positive_env(name: str, default, cast):
     return value if value > 0 else default
 
 
-# Rollback switch of the worker alone (0/false/no/off): the synchronous outbox keeps working.
-WORKER_ENABLED: bool = db._env_flag("TG_GATEWAY_OUTBOX_WORKER_ENABLED")
 POLL_SECONDS: float = _positive_env("TG_GATEWAY_OUTBOX_POLL_SECONDS", 5.0, float)
 # Rows taken per tick at most.
 BATCH: int = _positive_env("TG_GATEWAY_OUTBOX_BATCH", 20, int)

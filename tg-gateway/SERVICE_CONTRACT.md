@@ -1,6 +1,6 @@
 # Service Contract — Messaging Gateway
 
-Version: 2.9
+Version: 2.10
 Base URL:
 - Internal (backend -> gateway): `http://tg-gateway:8080`
 - Public (Telegram -> gateway webhook only): `https://<TG_GATEWAY_PUBLIC_HOST>`
@@ -119,8 +119,8 @@ Optional field `idempotency_key` (`^[A-Za-z0-9:._-]{1,200}$`, otherwise 422) for
 `send_interactive`. The key is unique forever and must be built from the source of the event's
 uniqueness **including the tenant and the source** (e.g. `t<tenant>:req-approval:<id>:to:<user>:g<n>`):
 it is global in the gateway, not scoped per tenant or bot. Edit/delete/typing and requests without a
-key take the legacy path; so does any key while the outbox is off (`TG_GATEWAY_OUTBOX_ENABLED=0`, no
-DB, token store `none`), a malformed token (see below), or a non-numeric `recipient_id`.
+key take the legacy path; so does any key while the outbox is not available (no DB, failed outbox
+init, token store `none`), a malformed token (see below), or a non-numeric `recipient_id`.
 
 One `telegram_outbox` row per key (`pending` / `sending` / `sent` / `failed_permanent`); at most one
 Telegram call at a time per key. Responses:
@@ -156,12 +156,17 @@ Rules of the attempt:
   the row at the `TG_GATEWAY_OUTBOX_MAX_AMBIGUOUS_ATTEMPTS`-th one (default 5, the first attempt in
   `/send` included, counted in the column `ambiguous_attempts`), so a recipient gets at most that many
   copies; failures without a Telegram call (`no_token`, `token_mismatch`) end after 24 h. A repeat of the same key still
-  works as before. `TG_GATEWAY_OUTBOX_WORKER_ENABLED=0` and a restart switch off the worker only.
+  works as before.
 - The bot token is kept in a separate store (`gateway_private.bot_tokens`, fallback
   `public.telegram_bot_tokens` closed to the MCP role) for the worker: stored when the bot id is seen
   first, replaced only after Telegram accepted a call with the new token. Neither `telegram_outbox`
   nor `gateway_logs` holds the token.
-- Rollback: `TG_GATEWAY_OUTBOX_ENABLED=0` and restart; keys are ignored, answers are 200/502 as before.
+- The outbox and its worker have no off switch (removed in v2.10). Rollback is a revert in `main` and
+  `make deploy`; `make rollback` does not touch the gateway. v2.7–v2.9 use the outbox too, so going
+  back to them does not turn it off. Code without the outbox ignores the key: a backend repeat of a
+  message whose row is still `pending` goes out the legacy way, and the worker sends the row once more
+  when the outbox returns. Check the `pending` rows before bringing it back. The age of a row is
+  checked only after a failure: a row older than the resend window still gets one attempt.
   Deploy order: gateway before backend.
 - The outbox takes only a well-formed token (`<digits>:<A-Za-z0-9_->`); any other token goes the legacy
   path. The row keeps `bot_token_hash` (sha256 of the caller's token, hidden from the MCP role).
@@ -444,8 +449,8 @@ Liveness check.
 `db` is `false` if `DATABASE_URL` is unset or the pool is down. The gateway remains functional
 without a database (all DB ops are no-ops).
 
-- `outbox`: `enabled` when `TG_GATEWAY_OUTBOX_ENABLED` is on, the pool is up, `telegram_outbox` is
-  ready and a token store exists; otherwise `disabled` (requests with `idempotency_key` go the legacy way).
+- `outbox`: `enabled` when the pool is up, `telegram_outbox` is ready and a token store exists;
+  otherwise `disabled` (requests with `idempotency_key` go the legacy way).
 - `token_store`: `private` (`gateway_private.bot_tokens`), `public_revoked`
   (`public.telegram_bot_tokens`, revoked from PUBLIC and the MCP role) or `none`.
 - `outbox_worker`: `alive` / `stalled` / `disabled` / `not_started`, with `outbox_worker_last_tick`
@@ -473,7 +478,7 @@ Every send/edit/delete call and every inbound callback is written to the `gatewa
 | `tg_response`| Raw platform API response |
 
 The column `error_text` is hidden from the read-only `mcp_readonly` role used by the Postgres MCP
-server; `payload` and `tg_response` (Telegram users' names and phones) are readable by it
+server, as are `telegram_outbox.last_error` and `telegram_outbox.bot_token_hash`; `payload` and `tg_response` (Telegram users' names and phones) are readable by it
 (see `docs/POSTGRES_MCP.md`). A new column in this table must be
 hidden or marked as reviewed in `backend_v2/apps/common/test_postgres_mcp_role.py`, otherwise CI fails.
 
@@ -488,8 +493,11 @@ hidden or marked as reviewed in `backend_v2/apps/common/test_postgres_mcp_role.p
 | `DATABASE_URL`         | no       | —       | PostgreSQL DSN; omit to disable logging |
 | `CALLBACK_COOLDOWN_SECS` | no     | `10`    | Dedup window for identical button clicks |
 | `OWNER_TELEGRAM_IDS`   | no       | empty   | Comma-separated Telegram user ids allowed to delete bot messages by replying `-` (spaces ignored); empty → owner delete off. In compose: `TG_GATEWAY_OWNER_TELEGRAM_IDS` |
-| `TG_GATEWAY_OUTBOX_ENABLED` | no  | `1`     | `0`/`false`/`no` turns the outbox off (`idempotency_key` ignored) |
 | `TG_GATEWAY_SYNC_BUDGET_SECONDS` | no | `8` | How long `/send` waits for the first outbox attempt before answering 202 |
+| `TG_GATEWAY_OUTBOX_POLL_SECONDS` | no | `5` | Poll interval of the outbox worker |
+| `TG_GATEWAY_OUTBOX_BATCH` | no | `20` | Rows the worker takes per tick at most |
+| `TG_GATEWAY_OUTBOX_MAX_AGE_SECONDS` | no | `604800` | Resend window since `/send` (7 days); a row that fails later becomes `failed_permanent` |
+| `TG_GATEWAY_OUTBOX_MAX_AMBIGUOUS_ATTEMPTS` | no | `5` | Ambiguous failures per message, the first attempt included, before `failed_permanent` |
 | `TG_GATEWAY_MCP_ROLE`  | no       | `mcp_readonly` | Postgres MCP role revoked from the fallback token table; in compose taken from `POSTGRES_MCP_USER`. If other roles still hold a grant on that table, the store is refused and the outbox stays off |
 
 `BACKEND_TOKEN` and `N8N_INTEGRATION_TOKEN` are **removed** — network isolation replaces them.
