@@ -176,6 +176,9 @@ class PortalRequestSerializer(serializers.ModelSerializer):
             "created_by_username",
             "contract_label",
             "status",
+            # Written by the server only (file upload, n8n, transfer commands): a client value could
+            # point the file endpoints at someone else's file.
+            "file_link",
             "attachments",
         ]
 
