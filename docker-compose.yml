@@ -849,6 +849,8 @@ services:
       # timeouts of keyed sends to tg-gateway (TelegramDispatcher.deliver).
       MESSAGING_GATEWAY_TIMEOUT_SECONDS: ${MESSAGING_GATEWAY_TIMEOUT_SECONDS:-12}
       MESSAGING_GATEWAY_CONNECT_TIMEOUT_SECONDS: ${MESSAGING_GATEWAY_CONNECT_TIMEOUT_SECONDS:-3}
+      # Recipients of alerts about undelivered Telegram messages (alert_undelivered_telegram). Empty = log only.
+      TG_GATEWAY_OWNER_TELEGRAM_IDS: ${TG_GATEWAY_OWNER_TELEGRAM_IDS:-}
       TZ: Asia/Tashkent
     volumes:
       - ./backend_v2:/app
