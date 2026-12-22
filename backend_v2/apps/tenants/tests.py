@@ -887,11 +887,15 @@ class SharedHostHelpersTests(TestCase):
             "/api/me/companies/",
             "/api/notifications/action-items/all/",
             "/api/portal/config/",
-            "/api/investments/public/payout-schedule/x/",
         ):
             with self.subTest(path=path):
                 self.assertTrue(sh.is_tenantless_path(path))
-        for path in ("/api/notifications/action-items/", "/api/investments/", "/api/requests/"):
+        for path in (
+            "/api/notifications/action-items/",
+            "/api/investments/",
+            "/api/investments/public/payout-schedule/x/",
+            "/api/requests/",
+        ):
             with self.subTest(path=path):
                 self.assertFalse(sh.is_tenantless_path(path))
 

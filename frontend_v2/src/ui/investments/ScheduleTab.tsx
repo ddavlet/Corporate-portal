@@ -24,12 +24,9 @@ import dayjs, { type Dayjs } from 'dayjs'
 
 import {
   createInvestPayoutSchedule,
-  createInvestPayoutScheduleShareLink,
   createReturnFromPayoutSchedule,
-  deleteInvestPayoutScheduleShareLink,
   markPayoutScheduleAsPaid,
   type InvestPayoutScheduleRow,
-  type InvestPayoutScheduleShareLinkRow,
 } from '../../lib/api'
 import { KpiStrip } from './KpiStrip'
 import { LinkReturnsModal } from './LinkReturnsModal'
@@ -50,12 +47,9 @@ import {
 type Props = {
   loading: boolean
   rows: InvestPayoutScheduleRow[]
-  shareLinks: InvestPayoutScheduleShareLinkRow[]
   paidFilter: SchedulePaidFilter
   notifyDaysBefore: number | null
   onCreated: () => Promise<void> | void
-  onShareLinkCreated: (link: InvestPayoutScheduleShareLinkRow) => void
-  onShareLinkDeleted: (id: number) => void
 }
 
 const RETURN_TYPE_OPTIONS = [
@@ -93,12 +87,9 @@ type SeriesFormValues = {
 export function ScheduleTab({
   loading,
   rows,
-  shareLinks,
   paidFilter,
   notifyDaysBefore,
   onCreated,
-  onShareLinkCreated,
-  onShareLinkDeleted,
 }: Props) {
   const [singleForm] = Form.useForm<SingleFormValues>()
   const [seriesForm] = Form.useForm<SeriesFormValues>()
@@ -106,8 +97,6 @@ export function ScheduleTab({
   const [seriesOpen, setSeriesOpen] = useState(false)
   const [singleSubmitting, setSingleSubmitting] = useState(false)
   const [seriesSubmitting, setSeriesSubmitting] = useState(false)
-  const [creatingShareLink, setCreatingShareLink] = useState(false)
-  const [deletingShareLinkId, setDeletingShareLinkId] = useState<number | null>(null)
   const [rowActionId, setRowActionId] = useState<number | null>(null)
   const [payTarget, setPayTarget] = useState<InvestPayoutScheduleRow | null>(null)
   const [paySubmitting, setPaySubmitting] = useState(false)
@@ -332,68 +321,6 @@ export function ScheduleTab({
     ]
   }, [notifyDaysBefore, today, rowActionId, onCreated])
 
-  const shareLinkRows = useMemo(
-    () =>
-      shareLinks.map((link) => ({
-        ...link,
-        url: `${window.location.origin}/app/public/investments/schedule/${encodeURIComponent(link.token)}`,
-      })),
-    [shareLinks],
-  )
-
-  const shareLinkColumns: ColumnsType<InvestPayoutScheduleShareLinkRow & { url: string }> = useMemo(() => {
-    const base: ColumnsType<InvestPayoutScheduleShareLinkRow & { url: string }> = [
-    { title: 'Создано', dataIndex: 'created_at', width: 170, render: (v: string) => dateText(v) },
-    {
-      title: 'Статус',
-      dataIndex: 'paid_filter',
-      width: 150,
-      render: (v: SchedulePaidFilter) => (v === 'paid' ? 'Оплачено' : v === 'unpaid' ? 'Не оплачено' : 'Все'),
-    },
-    {
-      title: 'Ссылка',
-      dataIndex: 'url',
-      render: (v: string) => (
-        <Button
-          size="small"
-          onClick={async () => {
-            await navigator.clipboard.writeText(v)
-            message.success('Ссылка скопирована')
-          }}
-        >
-          Копировать
-        </Button>
-      ),
-    },
-    {
-      title: 'Действия',
-      width: 120,
-      render: (_, row) => (
-        <Button
-          danger
-          size="small"
-          loading={deletingShareLinkId === row.id}
-          onClick={async () => {
-            try {
-              setDeletingShareLinkId(row.id)
-              await deleteInvestPayoutScheduleShareLink(row.id)
-              onShareLinkDeleted(row.id)
-              message.success('Ссылка удалена')
-            } catch (e: unknown) {
-              message.error(e instanceof Error ? e.message : 'Не удалось удалить ссылку')
-            } finally {
-              setDeletingShareLinkId(null)
-            }
-          }}
-        >
-          Удалить
-        </Button>
-      ),
-    },
-    ]
-    return base
-  }, [deletingShareLinkId, onShareLinkDeleted])
-
   const openSingle = () => {
     singleForm.resetFields()
     singleForm.setFieldsValue({ payout_date: dayjs(), currency: 'USD' })
@@ -518,28 +445,6 @@ export function ScheduleTab({
         ]}
       />
 
-      <Space wrap>
-        <Button
-          loading={creatingShareLink}
-          onClick={async () => {
-            try {
-              setCreatingShareLink(true)
-              const created = await createInvestPayoutScheduleShareLink({ paid_filter: paidFilter })
-              const url = `${window.location.origin}/app/public/investments/schedule/${encodeURIComponent(created.token)}`
-              onShareLinkCreated(created)
-              await navigator.clipboard.writeText(url)
-              message.success('Внешняя ссылка создана и скопирована')
-            } catch (e: unknown) {
-              message.error(e instanceof Error ? e.message : 'Не удалось создать ссылку')
-            } finally {
-              setCreatingShareLink(false)
-            }
-          }}
-        >
-          Создать внешнюю ссылку по текущим фильтрам
-        </Button>
-      </Space>
-
       {loading ? (
         <Skeleton active />
       ) : (
@@ -568,18 +473,6 @@ export function ScheduleTab({
           }}
         />
       )}
-
-      <Typography.Title level={5} style={{ margin: 0 }}>
-        Сохранённые внешние ссылки
-      </Typography.Title>
-      <Table
-        rowKey="id"
-        size="small"
-        columns={shareLinkColumns}
-        dataSource={shareLinkRows}
-        pagination={{ pageSize: 10 }}
-        scroll={{ x: 700 }}
-      />
 
       <Modal
         open={singleOpen}

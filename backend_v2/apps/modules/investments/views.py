@@ -49,7 +49,6 @@ from apps.modules.investments.models import (
     InvestmentReturnApproval,
     InvestNotificationConfig,
     InvestPayoutSchedule,
-    InvestPayoutScheduleShareLink,
     InvestReturn,
     ProjectInvestment,
     ProjectInvestmentApproval,
@@ -82,9 +81,7 @@ from apps.modules.investments.serializers import (
     InvestmentReturnApprovalReadSerializer,
     InvestNotificationConfigSerializer,
     InvestPayoutScheduleSerializer,
-    InvestPayoutScheduleShareLinkSerializer,
     InvestReturnSerializer,
-    PublicInvestPayoutScheduleShareViewSerializer,
     ProjectInvestmentApprovalReadSerializer,
     ProjectInvestmentSerializer,
     ProjectInvestmentWithEquivalentsSerializer,
@@ -252,6 +249,23 @@ class ProjectInvestmentApprovalReadViewSet(_ReadOnlyInvestmentsTenantViewSet):
         return qs.order_by("step", "id")
 
 
+class _AdminWriteConfigView(APIView):
+    """Module settings: everyone with module access reads them, only a tenant admin changes them.
+
+    The approval chain and the allowed payout types control how money leaves the company, so a
+    module role such as investor must not be able to rewrite them.
+    """
+
+    module_key = "investments"
+    permission_classes = [IsAuthenticated, HasEffectiveModuleAccess]
+
+    def get_permissions(self):
+        permissions = super().get_permissions()
+        if self.request is not None and self.request.method == "PUT":
+            permissions.append(IsTenantAdmin())
+        return permissions
+
+
 class InvestReturnViewSet(_EditableInvestmentsTenantViewSet):
     serializer_class = InvestReturnSerializer
     queryset = InvestReturn.objects.all()
@@ -264,7 +278,8 @@ class InvestReturnViewSet(_EditableInvestmentsTenantViewSet):
         return qs
 
     def perform_create(self, serializer):
-        obj = serializer.save(tenant=self.request.tenant, created_by=self.request.user)
+        # A client-sent ``confirmed`` is ignored: only the approval chain (or an admin edit) confirms a payout.
+        obj = serializer.save(tenant=self.request.tenant, created_by=self.request.user, confirmed=False)
         create_approvals_for_invest_return(invest_return=obj)
         route_invest_return_approvals(invest_return=obj)
         # A delivered notification step may have confirmed the record through another instance.
@@ -378,8 +393,8 @@ class ProjectInvestmentViewSet(_EditableInvestmentsTenantViewSet):
 class InvestCompanyDeprecatedStubViewSet(viewsets.ViewSet):
     """DEPRECATED: удаляется на этапе 2 вместе с моделью компаний инвестиций.
 
-    Компании внутри тенанта больше не используются. Заглушка отдаёт пустую cursor-страницу,
-    чтобы открытые вкладки со старым бандлом (общий Promise.all на странице инвестиций) не падали.
+    Компании внутри тенанта и публичные ссылки на график выплат больше не используются.
+    Заглушка отдаёт пустую cursor-страницу, чтобы открытые вкладки со старым бандлом (общий Promise.all на странице инвестиций) не падали.
     Запись не поддерживается (405).
     """
 
@@ -394,68 +409,7 @@ class InvestCompanyDeprecatedStubViewSet(viewsets.ViewSet):
         raise NotFound()
 
 
-class InvestPayoutScheduleShareLinkViewSet(_InvestmentsTenantViewSet):
-    serializer_class = InvestPayoutScheduleShareLinkSerializer
-    queryset = InvestPayoutScheduleShareLink.objects.all()
-    http_method_names = ["get", "post", "delete", "head", "options"]
-
-    def get_queryset(self):
-        qs = super().get_queryset()
-        return qs.filter(is_active=True)
-
-    def perform_destroy(self, instance):
-        instance.is_active = False
-        instance.save(update_fields=["is_active"])
-
-
-class PublicInvestPayoutScheduleByTokenView(APIView):
-    permission_classes = [AllowAny]
-    authentication_classes = []
-
-    def get(self, request, token: str):
-        link = (
-            InvestPayoutScheduleShareLink.objects.filter(token=token, is_active=True)
-            .select_related("tenant")
-            .first()
-        )
-        # DEPRECATED company scope: a legacy link limited to one company must not widen
-        # to the whole tenant schedule, so it is treated as missing (fail-closed).
-        if not link or link.company_id is not None:
-            return Response({"detail": "Link not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        qs = InvestPayoutSchedule.objects.filter(tenant=link.tenant)
-        if link.paid_filter == InvestPayoutScheduleShareLink.PaidFilter.PAID:
-            qs = qs.filter(is_paid=True)
-        elif link.paid_filter == InvestPayoutScheduleShareLink.PaidFilter.UNPAID:
-            qs = qs.filter(is_paid=False)
-
-        rows = [
-            {
-                "id": row.id,
-                "payout_date": row.payout_date,
-                "amount": row.amount,
-                "is_paid": row.is_paid,
-                "payment_amount": row.payment_amount,
-                "comment": row.comment,
-                "currency": row.currency,
-            }
-            for row in qs.order_by("payout_date", "id")
-        ]
-        return Response(
-            {
-                "filters": {
-                    "tenant_name": link.tenant.name,
-                    "paid_filter": link.paid_filter,
-                },
-                "rows": PublicInvestPayoutScheduleShareViewSerializer(rows, many=True).data,
-            }
-        )
-
-
-class InvestmentFormConfigView(APIView):
-    permission_classes = [IsAuthenticated, HasEffectiveModuleAccess]
-    module_key = "investments"
-
+class InvestmentFormConfigView(_AdminWriteConfigView):
     @staticmethod
     def _all_return_type_values() -> list[str]:
         return [c[0] for c in InvestReturn.ReturnType.choices]
@@ -737,10 +691,7 @@ class InvestPayoutScheduleLinkReturnsView(APIView):
         )
 
 
-class InvestmentApprovalConfigView(APIView):
-    permission_classes = [IsAuthenticated, HasEffectiveModuleAccess]
-    module_key = "investments"
-
+class InvestmentApprovalConfigView(_AdminWriteConfigView):
     @staticmethod
     def _parse_return_type_param(raw) -> str | None:
         if raw in (None, "", "null"):
@@ -833,10 +784,7 @@ class InvestmentApprovalConfigView(APIView):
         )
 
 
-class InvestmentProjectApprovalConfigView(APIView):
-    permission_classes = [IsAuthenticated, HasEffectiveModuleAccess]
-    module_key = "investments"
-
+class InvestmentProjectApprovalConfigView(_AdminWriteConfigView):
     def _get_or_create(self, tenant):
         config, _ = InvestmentProjectApprovalConfig.objects.get_or_create(
             tenant=tenant,

@@ -50,8 +50,7 @@ class SharedHostPortalJWTAuthentication(PortalJWTAuthentication):
     Views with their own ``authentication_classes`` never reach this class (audited 2026-11-11):
     n8n integration views (N8nIntegrationTokenOnlyAuthentication; /api/n8n/ is excluded on the
     shared host), telegram_approvals webhook/events (``[]``; excluded paths, tenant comes from
-    Approval), investments public payout schedule (``[]``; tenantless path, tenant comes from the
-    link token), investments approval callback (``[]``; no URL, called from the webhook only).
+    Approval), investments approval callback (``[]``; no URL, called from the webhook only).
     """
 
     def authenticate(self, request):

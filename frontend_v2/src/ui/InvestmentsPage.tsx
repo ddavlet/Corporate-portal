@@ -7,12 +7,10 @@ import {
   getInvestmentFormConfig,
   getInvestNotificationConfig,
   getInvestPayoutSchedule,
-  getInvestPayoutScheduleShareLinks,
   getInvestReturns,
   getProjectInvestments,
   type InvestmentFormConfigResponse,
   type InvestPayoutScheduleRow,
-  type InvestPayoutScheduleShareLinkRow,
   type InvestReturnRow,
   type ProjectInvestmentRow,
 } from '../lib/api'
@@ -29,7 +27,6 @@ export function InvestmentsPage() {
   const [investments, setInvestments] = useState<ProjectInvestmentRow[]>([])
   const [schedule, setSchedule] = useState<InvestPayoutScheduleRow[]>([])
   const [returns, setReturns] = useState<InvestReturnRow[]>([])
-  const [shareLinks, setShareLinks] = useState<InvestPayoutScheduleShareLinkRow[]>([])
   const [invFormCfg, setInvFormCfg] = useState<InvestmentFormConfigResponse | null>(null)
   const [notifyDaysBefore, setNotifyDaysBefore] = useState<number | null>(null)
   // Deep link from notifications: ?tab=<returns|investments|...>&open=<id> opens that tab and the record's card.
@@ -48,18 +45,16 @@ export function InvestmentsPage() {
     try {
       const cfgPromise = getInvestmentFormConfig().catch(() => DEFAULT_INVESTMENT_FORM_CONFIG)
       const notifyCfgPromise = getInvestNotificationConfig().catch(() => null)
-      const [i, s, r, links, cfg, notifyCfg] = await Promise.all([
+      const [i, s, r, cfg, notifyCfg] = await Promise.all([
         getProjectInvestments(),
         getInvestPayoutSchedule(),
         getInvestReturns(),
-        getInvestPayoutScheduleShareLinks(),
         cfgPromise,
         notifyCfgPromise,
       ])
       setInvestments(i)
       setSchedule(s)
       setReturns(r)
-      setShareLinks(links)
       setInvFormCfg(cfg)
       setNotifyDaysBefore(notifyCfg?.is_active ? notifyCfg.days_before : null)
     } catch (e: unknown) {
@@ -100,12 +95,9 @@ export function InvestmentsPage() {
           <ScheduleTab
             loading={loading}
             rows={schedule}
-            shareLinks={shareLinks}
             paidFilter={schedulePaidFilter}
             notifyDaysBefore={notifyDaysBefore}
             onCreated={loadAll}
-            onShareLinkCreated={(l) => setShareLinks((prev) => [l, ...prev])}
-            onShareLinkDeleted={(id) => setShareLinks((prev) => prev.filter((x) => x.id !== id))}
           />
         ),
       },
@@ -122,7 +114,7 @@ export function InvestmentsPage() {
         ),
       },
     ],
-    [loading, investments, schedule, returns, shareLinks, schedulePaidFilter, returnTypeSelectOptions],
+    [loading, investments, schedule, returns, schedulePaidFilter, returnTypeSelectOptions],
   )
 
   const effectiveTab = tabItems.some((t) => t.key === activeTab) ? activeTab : tabItems[0]?.key

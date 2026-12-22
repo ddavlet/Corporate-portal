@@ -229,7 +229,7 @@ class InvestCompany(models.Model):
 
 
 class InvestPayoutScheduleShareLink(models.Model):
-    """Public read-only link for filtered payout schedule viewing."""
+    """DEPRECATED: public schedule links are removed; the table only keeps the old rows."""
 
     class PaidFilter(models.TextChoices):
         ALL = "all", "All"

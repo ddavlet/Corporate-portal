@@ -20,7 +20,6 @@ from apps.modules.investments.models import (
     InvestmentReturnApproval,
     InvestNotificationConfig,
     InvestPayoutSchedule,
-    InvestPayoutScheduleShareLink,
     InvestReturn,
     ProjectInvestment,
     ProjectInvestmentApproval,
@@ -391,35 +390,6 @@ class FundingCollectPayloadSerializer(serializers.Serializer):
     funding_method = serializers.ChoiceField(choices=ProjectInvestment.FundingMethod.choices)
     request_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), allow_empty=False)
     comment = serializers.CharField(required=False, allow_blank=True, default="")
-
-
-class InvestPayoutScheduleShareLinkSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = InvestPayoutScheduleShareLink
-        fields = [
-            "id",
-            "tenant",
-            "token",
-            "paid_filter",
-            "is_active",
-            "created_at",
-            "created_by",
-        ]
-        read_only_fields = ["id", "tenant", "token", "is_active", "created_at", "created_by"]
-
-    def validate(self, attrs):
-        reject_client_pk_on_create(self)
-        return attrs
-
-
-class PublicInvestPayoutScheduleShareViewSerializer(serializers.Serializer):
-    id = serializers.IntegerField()
-    payout_date = serializers.DateField()
-    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
-    is_paid = serializers.BooleanField()
-    payment_amount = serializers.DecimalField(max_digits=18, decimal_places=2)
-    comment = serializers.CharField(allow_blank=True)
-    currency = serializers.CharField()
 
 
 class InvestmentApprovalConfigStepSerializer(serializers.Serializer):

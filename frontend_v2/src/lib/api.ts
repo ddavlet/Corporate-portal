@@ -1365,37 +1365,6 @@ export type InvestPayoutScheduleRow = {
   created_at: string
 }
 
-export type InvestPayoutScheduleShareLinkRow = {
-  id: number
-  token: string
-  paid_filter: 'all' | 'paid' | 'unpaid'
-  is_active: boolean
-  created_at: string
-  created_by: number
-}
-
-export type CreateInvestPayoutScheduleShareLinkPayload = {
-  paid_filter: 'all' | 'paid' | 'unpaid'
-}
-
-export type PublicInvestPayoutScheduleRow = {
-  id: number
-  payout_date: string
-  amount: string | number
-  is_paid: boolean
-  payment_amount: string | number
-  comment: string
-  currency: string
-}
-
-export type PublicInvestPayoutScheduleResponse = {
-  filters: {
-    tenant_name: string
-    paid_filter: 'all' | 'paid' | 'unpaid'
-  }
-  rows: PublicInvestPayoutScheduleRow[]
-}
-
 export type InvestReturnRow = {
   id: number
   payout_schedule: number | null
@@ -1521,46 +1490,6 @@ export async function getProjectInvestments(): Promise<ProjectInvestmentRow[]> {
 
 export async function getInvestPayoutSchedule(): Promise<InvestPayoutScheduleRow[]> {
   return fetchAllCursorPages<InvestPayoutScheduleRow>('/api/investments/payout-schedule/')
-}
-
-export async function getInvestPayoutScheduleShareLinks(): Promise<InvestPayoutScheduleShareLinkRow[]> {
-  return fetchAllCursorPages<InvestPayoutScheduleShareLinkRow>('/api/investments/payout-schedule-share-links/')
-}
-
-export async function createInvestPayoutScheduleShareLink(
-  payload: CreateInvestPayoutScheduleShareLinkPayload,
-): Promise<InvestPayoutScheduleShareLinkRow> {
-  const body: Record<string, unknown> = { paid_filter: payload.paid_filter }
-  const res = await apiFetch('/api/investments/payout-schedule-share-links/', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  if (!res.ok) throw new Error(await parseErrorBody(res))
-  const json = (await res.json().catch(() => null)) as InvestPayoutScheduleShareLinkRow | null
-  if (!json) throw new Error('Пустой ответ от сервера')
-  return json
-}
-
-export async function deleteInvestPayoutScheduleShareLink(id: number): Promise<void> {
-  const res = await apiFetch(`/api/investments/payout-schedule-share-links/${id}/`, { method: 'DELETE' })
-  if (!res.ok) throw new Error(await parseErrorBody(res))
-}
-
-export async function getPublicInvestPayoutSchedule(token: string): Promise<PublicInvestPayoutScheduleResponse> {
-  const res = await fetch(`/api/investments/public/payout-schedule/${encodeURIComponent(token)}/`, {
-    headers: { Accept: 'application/json' },
-  })
-  const json = (await res.json().catch(() => null)) as PublicInvestPayoutScheduleResponse | { detail?: string } | null
-  if (!res.ok) {
-    const detail =
-      json && typeof json === 'object' && 'detail' in json && typeof (json as { detail?: unknown }).detail === 'string'
-        ? (json as { detail: string }).detail
-        : `HTTP ${res.status}`
-    throw new Error(detail)
-  }
-  if (!json || !('rows' in json) || !Array.isArray(json.rows)) throw new Error('Пустой ответ от сервера')
-  return json
 }
 
 export async function getInvestReturns(): Promise<InvestReturnRow[]> {

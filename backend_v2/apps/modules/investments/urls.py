@@ -29,10 +29,8 @@ from apps.modules.investments.views import (
     InvestPayoutScheduleLinkReturnsView,
     InvestPayoutScheduleMarkPaidView,
     InvestPayoutScheduleViewSet,
-    InvestPayoutScheduleShareLinkViewSet,
     InvestReturnViewSet,
     ProjectInvestmentApprovalReadViewSet,
-    PublicInvestPayoutScheduleByTokenView,
     ProjectInvestmentViewSet,
 )
 
@@ -42,7 +40,12 @@ router = DefaultRouter()
 router.register(r"companies", InvestCompanyDeprecatedStubViewSet, basename="invest-companies")
 router.register(r"returns", InvestReturnViewSet, basename="invest-returns")
 router.register(r"payout-schedule", InvestPayoutScheduleViewSet, basename="invest-payout-schedule")
-router.register(r"payout-schedule-share-links", InvestPayoutScheduleShareLinkViewSet, basename="invest-payout-schedule-share-links")
+# DEPRECATED: публичные ссылки удалены; пустой список нужен только открытым вкладкам со старым бандлом.
+router.register(
+    r"payout-schedule-share-links",
+    InvestCompanyDeprecatedStubViewSet,
+    basename="invest-payout-schedule-share-links",
+)
 router.register(r"project-investments", ProjectInvestmentViewSet, basename="project-investments")
 router.register(r"form-config-records", InvestmentFormConfigReadViewSet, basename="invest-form-config-records")
 router.register(r"approval-configs", InvestmentApprovalConfigReadViewSet, basename="invest-approval-configs")
@@ -76,7 +79,6 @@ router.register(
 
 urlpatterns = [
     path("", include(router.urls)),
-    path("public/payout-schedule/<str:token>/", PublicInvestPayoutScheduleByTokenView.as_view(), name="invest-public-payout-schedule"),
     path("form-config/", InvestmentFormConfigView.as_view(), name="invest-form-config"),
     path("funding-config/", InvestmentFundingConfigView.as_view(), name="invest-funding-config"),
     path("notification-config/", InvestNotificationConfigView.as_view(), name="invest-notification-config"),
