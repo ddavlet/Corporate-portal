@@ -11,6 +11,16 @@ from rest_framework.test import APITestCase
 from urllib.parse import parse_qs, urlparse
 
 from apps.common.test_utils import list_results
+from apps.modules.telegram_approvals.fixtures import (
+    CONNECTION_LOST,
+    QUEUED,
+    REFUSED,
+    answers,
+    delivered,
+    patch_gateway,
+    run_reconcile,
+    sent_keys,
+)
 from apps.tenants.models import Tenant, TenantIntegrationConfig, TenantMembership, TenantModuleConfig, TenantUserRole
 from apps.modules.telegram_approvals.models import TelegramMessage
 from apps.modules.requests.models import (
@@ -4123,7 +4133,7 @@ class DraftRequestPatchSubmitTests(APITestCase):
         self.assertIsInstance(min_v, Decimal)
         self.assertEqual(min_v, Decimal("0.01"))
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_dispatch_draft_notification_payload(self, mock_send):
         from apps.modules.telegram_approvals.services import dispatch_draft_request_notification
         from apps.modules.telegram_approvals.models import TelegramMessage
@@ -4134,7 +4144,7 @@ class DraftRequestPatchSubmitTests(APITestCase):
             message_id=1,
             sent_at=timezone.now(),
         )
-        mock_send.return_value = tm
+        mock_send.return_value = delivered(tm)
 
         req = self._draft_request()
         ok = dispatch_draft_request_notification(request_obj=req, chat_id=123, template_id=77)
@@ -4155,6 +4165,31 @@ class DraftRequestPatchSubmitTests(APITestCase):
         self.assertIn(
             f"https://{self.tenant.subdomain}.example.com/app/requests/{req.id}",
             call_kwargs["text"],
+        )
+
+    @patch_gateway()
+    def test_accepted_draft_notification_is_recorded_by_reconcile(self, gw):
+        from apps.modules.telegram_approvals.models import Notification
+        from apps.modules.telegram_approvals.services import dispatch_draft_request_notification
+
+        for answer in (QUEUED, CONNECTION_LOST):
+            with self.subTest(outcome=answer.outcome):
+                gw.reset_mock()
+                gw.side_effect = answers(answer)
+                req = self._draft_request()
+                self.assertTrue(dispatch_draft_request_notification(request_obj=req, chat_id=123, template_id=77))
+                drafts = Notification.objects.filter(kind=Notification.KIND_DRAFT, object_id=req.pk)
+                self.assertFalse(drafts.exists())
+
+                run_reconcile()
+
+                self.assertEqual(drafts.count(), 1)
+                self.assertEqual(len(set(sent_keys(gw))), 1)
+                self.assertTrue(sent_keys(gw)[0].startswith(f"t{self.tenant.pk}:draft:{req.pk}:"))
+
+        gw.side_effect = answers(REFUSED)
+        self.assertFalse(
+            dispatch_draft_request_notification(request_obj=self._draft_request(), chat_id=123, template_id=77)
         )
 
 

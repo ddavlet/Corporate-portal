@@ -193,6 +193,9 @@ notify_me: on your own you may write only to the user (yourself as caller).
   5. notify_me(text) — a message to the CALLER's own private Telegram chat
      (evening digest, urgent signals); nobody else. Up to 4000 characters,
      HTML formatting as in bot notifications; 10 per day per user.
+     status="queued" in the answer of a sending tool means the message was
+     accepted and will be delivered later: it counts toward the limits, do
+     not retry.
   6. Next day: list_assistant_actions(request_id=..., days=...) to see what
      was done and then check the request again for a reaction.
 
@@ -1711,6 +1714,7 @@ def resend_invest_return_approval_card(tenant_id: int, approval_id: int) -> dict
     Only on a direct instruction from the user. If the first card was never
     delivered and its step is current, the card is sent for the first time
     (first_send=true). Same limits as request cards. Journaled.
+    status="queued": accepted, the card arrives later, do not retry.
 
     Args:
         approval_id: Payout approval ID.
@@ -1730,6 +1734,7 @@ def resend_project_investment_approval_card(tenant_id: int, approval_id: int) ->
     Only on a direct instruction from the user. If the first card was never
     delivered and its step is current, the card is sent for the first time
     (first_send=true). Same limits as request cards. Journaled.
+    status="queued": accepted, the card arrives later, do not retry.
 
     Args:
         approval_id: Project investment approval ID.
@@ -1754,6 +1759,7 @@ def send_message_to_approver(tenant_id: int, request_id: int, user_id: int, text
     assistant mark naming who asked. Daily limits per request and approver,
     per approver and per company, plus a pause between messages to the same
     person; a "Message limit reached" error means stop. Journaled.
+    status="queued": accepted, the message arrives later, do not retry.
 
     Args:
         request_id: Request ID.
@@ -1797,6 +1803,7 @@ def notify_me(tenant_id: int, text: str) -> dict:
     other people cannot be reached with this tool. HTML formatting as in bot
     notifications (<b>, <i>); escape other < > & characters. Up to 10 messages
     per day per user. Journaled.
+    status="queued": accepted, the message arrives later, do not retry.
 
     Args:
         text: Message text, up to 4000 characters.
@@ -1880,6 +1887,7 @@ def send_message_to_user(tenant_id: int, user_id: int, text: str, dry_run: bool 
     mark; call with dry_run=false only after the owner's "yes". Same daily
     limits and pause as send_message_to_approver; "Message limit reached"
     means stop. Journaled.
+    status="queued": accepted, the message arrives later, do not retry.
 
     Args:
         user_id: Recipient user ID (from find_company_user).

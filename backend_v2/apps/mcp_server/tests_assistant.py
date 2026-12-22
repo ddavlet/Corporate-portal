@@ -14,12 +14,16 @@ from rest_framework.exceptions import Throttled, ValidationError
 
 from apps.mcp_server.models import AssistantActionLog
 from apps.modules.requests.models import Approval, Request, RequestComment
-from apps.modules.telegram_approvals.models import TelegramMessage
+from apps.modules.telegram_approvals.fixtures import run_reconcile
+from apps.modules.telegram_approvals.models import TelegramMessage, TelegramMessageHistory
+from apps.modules.telegram_approvals.services import OUTCOME_SENT, GatewayResult
+from apps.modules.telegram_approvals.tests_dispatch_on_commit import failed_permanent_response, queued_response
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
 User = get_user_model()
 
 GATEWAY_POST = "apps.modules.telegram_approvals.services.requests.post"
+RECONCILE_POST = "apps.modules.telegram_approvals.delivery_reconcile.post_messaging_gateway_result"
 PREFIX_START = "Ассистент Kolberg по поручению "
 
 ASSISTANT_TOOLS = (
@@ -402,6 +406,21 @@ class GetRequestHoldersTests(_AssistantTestBase):
         self.assertIsNotNone(holders[cooling.id]["resend_available_at"])
 
 
+    def test_cannot_resend_when_attempts_on_the_card_used_up_the_limit(self):
+        req = self._request()
+        card = self._card()
+        self._approval(req, card=card)
+        for _ in range(3):
+            TelegramMessageHistory.objects.create(
+                telegram_message=card, action=TelegramMessageHistory.ACTION_RESEND_NEW, success=False
+            )
+
+        holder = _server().get_request_holders(tenant_id=self.tenant.id, request_id=req.id)["holders"][0]
+
+        self.assertEqual(holder["resend_count"], 0)
+        self.assertFalse(holder["can_resend"])
+
+
 class ListAssistantActionsTests(_AssistantTestBase):
     def _list(self, **kwargs):
         return _server().list_assistant_actions(tenant_id=self.tenant.id, **kwargs)
@@ -654,6 +673,18 @@ class ResendInvestCardTests(_AssistantTestBase):
         self.assertEqual(log.target_type, AssistantActionLog.TARGET_INVEST_RETURN)
 
     @patch(GATEWAY_POST)
+    def test_queued_resend_answers_ok(self, mocked_post):
+        mocked_post.side_effect = [_gateway_response(5321), queued_response()]
+        approval = self._return_approval(self._invest_return())
+
+        result = self._resend_return(approval)
+
+        self.assertEqual((result["ok"], result["status"]), (True, "queued"))
+        self.assertIn("Do not retry", result["note"])
+        log = self._logs().get()
+        self.assertEqual((log.result, log.telegram_message_id), (AssistantActionLog.RESULT_OK, None))
+
+    @patch(GATEWAY_POST)
     def test_unsent_card_of_current_step_is_sent_first_time(self, mocked_post):
         mocked_post.return_value = _gateway_response(7777)
         approval = self._return_approval(self._invest_return(), card=False)
@@ -745,6 +776,20 @@ class SendMessageToApproverTests(_AssistantTestBase):
         self.assertTrue(log.text.startswith(PREFIX_START))
 
     @patch(GATEWAY_POST)
+    def test_queued_reply_is_ok_and_keeps_the_reply_target(self, mocked_post):
+        mocked_post.return_value = queued_response()
+
+        result = self._send()
+
+        self.assertEqual((result["ok"], result["status"], result["message_id"]), (True, "queued", None))
+        self.assertEqual(result["reply_to_message_id"], 5001)
+        payload = mocked_post.call_args.kwargs["json"]
+        self.assertEqual(payload["reply_to_message_id"], 5001)
+        log = self._logs().get()
+        self.assertEqual(payload["idempotency_key"], f"t{self.tenant.id}:mcp-action:{log.pk}")
+        self.assertEqual((log.result, log.telegram_message_id), (AssistantActionLog.RESULT_OK, None))
+
+    @patch(GATEWAY_POST)
     def test_reply_goes_to_current_message_id_after_resend(self, mocked_post):
         mocked_post.return_value = _gateway_response(7002)
         TelegramMessage.objects.filter(pk=self.approval.telegram_message_id).update(message_id=5999, resend_count=1)
@@ -816,7 +861,7 @@ class SendMessageToApproverTests(_AssistantTestBase):
     @override_settings(MCP_ASSISTANT_MSG_RECIPIENT_COOLDOWN_SECONDS=0, MCP_ASSISTANT_MSG_PER_REQUEST_RECIPIENT_DAY=1)
     @patch(GATEWAY_POST)
     def test_gateway_failure_is_logged_and_counted(self, mocked_post):
-        mocked_post.return_value = _gateway_response(None)
+        mocked_post.return_value = failed_permanent_response()
 
         with self.assertLogs("apps.mcp_server.tools.assistant", level="WARNING") as captured:
             result = self._send()
@@ -1009,6 +1054,36 @@ class NotifyMeTests(_AssistantTestBase):
         self.assertEqual(log.result, AssistantActionLog.RESULT_ERROR)
         self.assertFalse(log.delivery_attempted)
 
+    @patch(GATEWAY_POST)
+    def test_every_call_has_its_own_key(self, mocked_post):
+        mocked_post.side_effect = [_gateway_response(8004), _gateway_response(8005)]
+        self._notify()
+        self._notify()
+
+        keys = [call.kwargs["json"]["idempotency_key"] for call in mocked_post.call_args_list]
+        rows = self._logs().order_by("pk").values_list("pk", flat=True)
+        self.assertEqual(keys, [f"t{self.tenant.id}:mcp-action:{pk}" for pk in rows])
+        self.assertEqual(len(set(keys)), 2)
+
+    @override_settings(MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY=1)
+    @patch(GATEWAY_POST)
+    def test_queued_message_is_ok_counts_and_gets_its_id_from_reconcile(self, mocked_post):
+        mocked_post.return_value = queued_response()
+
+        result = self._notify()
+
+        self.assertEqual((result["ok"], result["status"], result["message_id"]), (True, "queued", None))
+        self.assertIn("Do not retry", result["note"])
+        log = self._logs().get()
+        self.assertEqual((log.result, log.telegram_message_id), (AssistantActionLog.RESULT_OK, None))
+        self.assertIn("Notify limit reached", self._notify()["error"])
+
+        with patch(RECONCILE_POST, return_value=GatewayResult(outcome=OUTCOME_SENT, message_id=8006, data={})):
+            run_reconcile()
+
+        log.refresh_from_db()
+        self.assertEqual(log.telegram_message_id, 8006)
+
     @override_settings(MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY=2)
     @patch(GATEWAY_POST)
     def test_daily_limit_per_user_across_tenants(self, mocked_post):
@@ -1050,7 +1125,7 @@ class NotifyMeTests(_AssistantTestBase):
 
     @patch(GATEWAY_POST)
     def test_gateway_failure_logs_warning_and_error(self, mocked_post):
-        mocked_post.return_value = _gateway_response(None)
+        mocked_post.return_value = failed_permanent_response()
 
         with self.assertLogs("apps.mcp_server.tools.assistant", level="WARNING") as captured:
             result = self._notify()

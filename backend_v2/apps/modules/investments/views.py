@@ -14,6 +14,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.modules.investments.approval_card_flow import FLOWS_BY_MODEL
 from apps.modules.investments.approval_resend_services import (
     resend_invest_return_approval_card,
     resend_project_investment_approval_card,
@@ -61,6 +62,7 @@ from apps.modules.investments.project_investment_approval_services import (
     deactivate_project_investment_approval_buttons,
     route_project_investment_approvals,
 )
+from apps.modules.investments.telegram_binders import adopt_pressed_resend
 from apps.modules.telegram_approvals.models import TelegramMessage
 from apps.tenants.actor_access import ensure_active_tenant_actor
 from apps.modules.investments.serializers import (
@@ -265,6 +267,8 @@ class InvestReturnViewSet(_EditableInvestmentsTenantViewSet):
         obj = serializer.save(tenant=self.request.tenant, created_by=self.request.user)
         create_approvals_for_invest_return(invest_return=obj)
         route_invest_return_approvals(invest_return=obj)
+        # A delivered notification step may have confirmed the record through another instance.
+        obj.refresh_from_db(fields=["confirmed"])
 
 
 class InvestPayoutScheduleViewSet(_EditableInvestmentsTenantViewSet):
@@ -322,6 +326,7 @@ class ProjectInvestmentViewSet(_EditableInvestmentsTenantViewSet):
         obj = serializer.save(tenant=self.request.tenant, created_by=self.request.user)
         create_approvals_for_project_investment(project_investment=obj)
         route_project_investment_approvals(project_investment=obj)
+        obj.refresh_from_db(fields=["confirmed"])
 
     def perform_destroy(self, instance):
         # Иначе заявки вернутся в пул, и повторный сбор даст второй приход в кассу.
@@ -1060,6 +1065,27 @@ class InvestmentApprovalWebhookView(APIView):
             raise ValidationError({"user_id": "User is not allowed for this approval."})
         ensure_active_tenant_actor(user=approval.approver_user, tenant=approval.tenant)
 
+    def _ensure_card_callback(self, *, approval, message_id: int | None, chat_id: str | None, from_id: int) -> None:
+        """Message, chat and user checks of a button press; no writes until the presser is verified."""
+        identity = {
+            "callback_recipient_id": chat_id,
+            "stored_recipient_id": approval.approver_recipient_id,
+            "callback_external_user_id": from_id,
+            "stored_external_user_id": approval.approver_external_user_id,
+        }
+        stored_message_id = approval.gateway_message_id
+        if message_id is not None and stored_message_id is not None and message_id != stored_message_id:
+            # Perhaps the card of a queued resend that the reconcile job has not bound yet.
+            ensure_callback_identity(callback_message_id=None, stored_message_id=None, **identity)
+            self._ensure_card_actor(approval=approval, from_id=from_id)
+            flow = FLOWS_BY_MODEL[type(approval)]
+            if adopt_pressed_resend(flow, approval, recipient_id=chat_id, message_id=message_id):
+                approval.refresh_from_db()
+        ensure_callback_identity(
+            callback_message_id=message_id, stored_message_id=approval.gateway_message_id, **identity
+        )
+        self._ensure_card_actor(approval=approval, from_id=from_id)
+
     def post(self, request):
         serializer = InvestmentApprovalWebhookSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -1084,15 +1110,7 @@ class InvestmentApprovalWebhookView(APIView):
                 raise ValidationError({"approval_id": "Approval not found."})
             if approval.step_type == InvestmentProjectApprovalConfigStep.STEP_TYPE_NOTIFICATION:
                 raise ValidationError({"detail": "Этап notification не принимает ответы по кнопкам."})
-            ensure_callback_identity(
-                callback_message_id=message_id,
-                stored_message_id=approval.gateway_message_id,
-                callback_recipient_id=chat_id,
-                stored_recipient_id=approval.approver_recipient_id,
-                callback_external_user_id=from_id,
-                stored_external_user_id=approval.approver_external_user_id,
-            )
-            self._ensure_card_actor(approval=approval, from_id=from_id)
+            self._ensure_card_callback(approval=approval, message_id=message_id, chat_id=chat_id, from_id=from_id)
 
             if message_id is not None and approval.telegram_message_id is None:
                 tg_message = TelegramMessage.objects.create(
@@ -1126,15 +1144,7 @@ class InvestmentApprovalWebhookView(APIView):
             raise ValidationError({"approval_id": "Approval not found."})
         if approval.step_type == InvestmentApprovalConfigStep.STEP_TYPE_NOTIFICATION:
             raise ValidationError({"detail": "Этап notification не принимает ответы по кнопкам."})
-        ensure_callback_identity(
-            callback_message_id=message_id,
-            stored_message_id=approval.gateway_message_id,
-            callback_recipient_id=chat_id,
-            stored_recipient_id=approval.approver_recipient_id,
-            callback_external_user_id=from_id,
-            stored_external_user_id=approval.approver_external_user_id,
-        )
-        self._ensure_card_actor(approval=approval, from_id=from_id)
+        self._ensure_card_callback(approval=approval, message_id=message_id, chat_id=chat_id, from_id=from_id)
 
         if message_id is not None and approval.telegram_message_id is None:
             tg_message = TelegramMessage.objects.create(

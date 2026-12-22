@@ -1,6 +1,6 @@
 from datetime import date, timedelta
 from decimal import Decimal
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import override_settings
@@ -16,6 +16,7 @@ from apps.modules.investments.models import (
     InvestmentFormConfig,
     InvestmentFundingConfig,
     InvestmentProjectApprovalConfig,
+    InvestmentProjectApprovalConfigStep,
     ProjectInvestment,
     ProjectInvestmentApproval,
     ProjectInvestmentRequestLink,
@@ -32,6 +33,9 @@ from apps.modules.requests.models import (
     RequestFormPaymentTypeRequester,
 )
 from apps.modules.requests.services import create_expense_for_request_payment
+from apps.modules.telegram_approvals.fixtures import fake_deliver
+from apps.modules.telegram_approvals.models import TenantTelegramChat
+from apps.modules.telegram_approvals.tests_dispatch_on_commit import simulate_autocommit
 from apps.modules.wallets.models import BankAccount, CashRegister, Wallet
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
@@ -413,8 +417,11 @@ class InvestmentFundingCollectTests(_FundingModeTestBase):
 
     def setUp(self):
         super().setUp()
-        send_patcher = patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
-        send_patcher.start().return_value = MagicMock()
+        send_patcher = patch(
+            "apps.modules.telegram_approvals.services.TelegramDispatcher.deliver",
+            side_effect=fake_deliver(self.tenant),
+        )
+        send_patcher.start()
         self.addCleanup(send_patcher.stop)
         # Курсы — только из архива; сеть в запросах не используется (фетч «недоступен»).
         CbuExchangeRate.objects.get_or_create(date=date(2026, 1, 1), defaults={"usd_uzs_rate": Decimal("12600")})
@@ -618,6 +625,19 @@ class InvestmentFundingCollectTests(_FundingModeTestBase):
         self.assertEqual(res.status_code, 400)
         self.assertIn("request_ids", res.data)
 
+    def test_collected_investment_confirmed_at_once_is_confirmed_in_the_answer(self):
+        self._enable_mode()
+        chat = TenantTelegramChat.objects.create(tenant=self.tenant, name="Инвест", chat_id="-100777")
+        InvestmentProjectApprovalConfigStep.objects.filter(config__tenant=self.tenant).update(
+            step_type=InvestmentProjectApprovalConfigStep.STEP_TYPE_NOTIFICATION, telegram_chat=chat
+        )
+        request_obj = self._make_request(INV_TRANSFER)
+        simulate_autocommit(self)
+
+        investments = self._collect_ok(ProjectInvestment.FundingMethod.BANK_TRANSFER, [request_obj])
+
+        self.assertTrue(investments[0]["confirmed"])
+
     def test_rejected_investment_releases_requests(self):
         self._enable_mode()
         first = self._make_request(INV_CASH, amount="10")
@@ -819,8 +839,11 @@ class InvestmentFundingRevenueTests(_FundingModeTestBase):
 
     def setUp(self):
         super().setUp()
-        send_patcher = patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
-        send_patcher.start().return_value = MagicMock()
+        send_patcher = patch(
+            "apps.modules.telegram_approvals.services.TelegramDispatcher.deliver",
+            side_effect=fake_deliver(self.tenant),
+        )
+        send_patcher.start()
         self.addCleanup(send_patcher.stop)
         # Курсы — только из архива; сеть в запросах не используется (фетч «недоступен»).
         CbuExchangeRate.objects.get_or_create(date=date(2026, 1, 1), defaults={"usd_uzs_rate": Decimal("12600")})

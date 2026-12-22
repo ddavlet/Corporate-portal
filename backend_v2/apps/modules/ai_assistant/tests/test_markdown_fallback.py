@@ -6,6 +6,7 @@ from apps.modules.ai_assistant import telegram_out
 from apps.modules.ai_assistant.markdown_fallback import markdown_to_telegram_html
 from apps.modules.ai_assistant.prompts import SYSTEM_PROMPT
 from apps.modules.ai_assistant.telegram_out import render_answer_html, send_answer
+from apps.modules.telegram_approvals.fixtures import delivered
 
 
 class MarkdownFallbackTests(SimpleTestCase):
@@ -35,9 +36,9 @@ class MarkdownFallbackTests(SimpleTestCase):
 
     def test_send_answer_sends_converted_html(self):
         with mock.patch.object(telegram_out, "TelegramDispatcher") as dispatcher:
-            dispatcher.return_value.send.return_value = mock.Mock(message_id=101)
+            dispatcher.return_value.deliver.return_value = delivered(mock.Mock(message_id=101))
             send_answer(mock.Mock(), "5", 100, "- **Касса:** приход")
-        self.assertEqual(dispatcher.return_value.send.call_args.kwargs["text"], "• <b>Касса:</b> приход")
+        self.assertEqual(dispatcher.return_value.deliver.call_args.kwargs["text"], "• <b>Касса:</b> приход")
 
 
 class PromptFormatAndTimezoneTests(SimpleTestCase):

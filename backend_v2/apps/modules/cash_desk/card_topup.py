@@ -15,6 +15,8 @@ from apps.modules.cash_desk.card_topup_formatter import build_card_topup_text
 from apps.modules.cash_desk.models import CardTopupNotification, CardTopupNotifyConfig
 from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
 from apps.modules.requests.models import Request
+from apps.modules.telegram_approvals.binders import bind_status_record, settle_status_record
+from apps.modules.telegram_approvals.delivery_keys import make_delivery_key
 from apps.modules.telegram_approvals.services import TelegramDispatcher
 from apps.modules.wallets.models import Wallet
 from apps.modules.wallets.services import wallet_balance_payload
@@ -25,6 +27,8 @@ User = get_user_model()
 
 NO_TELEGRAM_ERROR = "У пользователя не привязан Telegram"
 NO_MESSAGE_ID_ERROR = "Шлюз не вернул message_id"
+DELIVERY_KIND = "card-topup"
+BINDER = "apps.modules.cash_desk.card_topup.bind_card_topup_notification"
 
 
 def is_topup_request(request_obj) -> bool:
@@ -71,14 +75,14 @@ def card_payload(request_obj) -> dict | None:
     }
 
 
-def _mark(notification: CardTopupNotification, *, status: str, error: str = "", telegram_message=None) -> None:
+def bind_card_topup_notification(notification: CardTopupNotification, telegram_message) -> str:
+    return bind_status_record(notification, telegram_message)
+
+
+def _mark(notification: CardTopupNotification, *, status: str, error: str = "") -> None:
     notification.status = status
     notification.error = error
-    fields = ["status", "error", "updated_at"]
-    if telegram_message is not None:
-        notification.telegram_message = telegram_message
-        fields.append("telegram_message")
-    notification.save(update_fields=fields)
+    notification.save(update_fields=["status", "error", "updated_at"])
 
 
 def _deliver(notification: CardTopupNotification, *, text: str) -> None:
@@ -88,21 +92,23 @@ def _deliver(notification: CardTopupNotification, *, text: str) -> None:
     if not recipient.telegram_chat_id:
         _mark(notification, status=CardTopupNotification.Status.SKIPPED, error=NO_TELEGRAM_ERROR)
         return
-    telegram_message = TelegramDispatcher(tenant).send(
+    outcome = TelegramDispatcher(tenant).deliver(
         action=get_requests_messaging_gateway_settings(tenant=tenant).send_action,
         recipient_id=str(recipient.telegram_chat_id),
         text=text,
+        idempotency_key=make_delivery_key(tenant.pk, DELIVERY_KIND, notification.pk),
+        kind=DELIVERY_KIND,
+        link=notification,
+        binder=BINDER,
         external_user_id=recipient.telegram_from_id,
         request_id=request_obj.pk,
     )
-    if telegram_message is None:
+    if not settle_status_record(notification, outcome, binder=bind_card_topup_notification):
         _mark(notification, status=CardTopupNotification.Status.FAILED, error=NO_MESSAGE_ID_ERROR)
         logger.error(
             "cash_desk.card_topup: message not delivered notification_id=%s request_id=%s",
             notification.pk, request_obj.pk,
         )
-        return
-    _mark(notification, status=CardTopupNotification.Status.SENT, telegram_message=telegram_message)
 
 
 def send_card_topup_notifications(notification_ids: list[int]) -> None:

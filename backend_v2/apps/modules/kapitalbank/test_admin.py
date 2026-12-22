@@ -1,7 +1,6 @@
 import re
 from datetime import timedelta
 from unittest import skipUnless
-from unittest.mock import patch
 
 from django.contrib.admin.sites import site
 from django.contrib.auth import get_user_model
@@ -11,7 +10,7 @@ from django.utils import timezone
 
 from apps.modules.kapitalbank.admin import BankAccountLinkForm
 from apps.common.test_postgres_mcp_role import ROLE_SQL
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import gateway_ok
 from apps.modules.kapitalbank.fixtures import ACCOUNT_1, ACCOUNT_2, CARD_REF, KapitalbankFixtures
 from apps.modules.kapitalbank.models import (
     BankAccountLink,
@@ -19,6 +18,7 @@ from apps.modules.kapitalbank.models import (
     KapitalbankConnection,
     SyncEvent,
 )
+from apps.modules.telegram_approvals.fixtures import patch_gateway
 from apps.modules.wallets.models import BankAccount
 from apps.modules.wallets.resolution import get_or_create_bank_wallet_for_account
 from apps.tenants.models import Tenant
@@ -311,7 +311,7 @@ class KapitalbankAdminTests(KapitalbankFixtures, TestCase):
         linked.refresh_from_db()
         self.assertEqual(linked.decision, BankAccountLink.LINKED)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_admin_type_change_on_linked_bank_link_alerts(self, gw):
         gw.side_effect = gateway_ok()
         settings_obj = KapitalbankAlertSettings.load()

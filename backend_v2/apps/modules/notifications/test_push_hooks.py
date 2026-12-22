@@ -42,6 +42,7 @@ from apps.modules.requests.models import (
     RequestApprovalStepApproverConfig,
     RequestApprovalStepConfig,
 )
+from apps.modules.telegram_approvals.fixtures import queued
 from apps.modules.telegram_approvals.services import OUTCOME_QUEUED, DeliveryOutcome
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
@@ -348,7 +349,7 @@ class InvestmentPushHooksTests(TestCase):
             )
             for step, user in ((1, self.first), (2, self.second))
         }
-        tg_patcher = patch(TG_SEND, return_value=None)
+        tg_patcher = patch(TG_DELIVER, return_value=queued())
         tg_patcher.start()
         self.addCleanup(tg_patcher.stop)
         webpush_patcher = patch(WEBPUSH)

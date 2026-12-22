@@ -12,6 +12,7 @@ from apps.modules.telegram_approvals.services import TelegramDispatcher
 from .config import CALLBACK_PREFIX
 from .jobs import submit_resume
 from .models import PendingConfirmation
+from .telegram_binders import adopt_pressed_confirmation
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,11 @@ def handle_confirmation_callback(*, payload: str, event_data: dict) -> tuple[int
         if message_id is not None
         else None
     )
+    if pending is None and message_id is not None and presser is not None:
+        # Сообщение ещё в очереди доставки: сверка узнает его номер позже, чем человек нажмёт кнопку.
+        pending = adopt_pressed_confirmation(
+            pending_id=pending_id, chat_id=chat_id, presser=presser, message_id=message_id
+        )
     if pending is None:
         logger.info("ai_assistant: confirmation %s not found for this chat/message", pending_id)
         return _ignored()

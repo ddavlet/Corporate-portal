@@ -12,6 +12,7 @@ from apps.modules.ai_assistant.agent import AgentOutcome, TurnUsage
 from apps.modules.ai_assistant.chain import add_node
 from apps.modules.ai_assistant.mcp_client import ToolSpec
 from apps.modules.ai_assistant.models import ChainNode, PendingConfirmation, UsageRecord
+from apps.modules.telegram_approvals.fixtures import delivered
 from apps.modules.telegram_approvals.models import TelegramMessage
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
@@ -127,7 +128,7 @@ class JobsTests(_JobsBase):
             kind="confirm", messages=[{"role": "user", "content": "q"}], pending_tool_calls=calls, usage=_usage()
         )
         tg = TelegramMessage.objects.create(tenant=self.tenant, recipient_id=CHAT, message_id=300, sent_at=timezone.now())
-        self.send_confirmation.return_value = tg
+        self.send_confirmation.return_value = delivered(tg)
         jobs.run_turn(self.node.id)
         pending = PendingConfirmation.objects.get()
         self.assertEqual(pending.status, PendingConfirmation.STATUS_PENDING)

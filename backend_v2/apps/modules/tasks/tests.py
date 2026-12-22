@@ -4,9 +4,17 @@ from django.contrib.auth import get_user_model
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
-from unittest.mock import patch
 
 from apps.modules.tasks.models import Task, TaskComment
+from apps.modules.tasks.notifications.task_notifier import send_task_notification
+from apps.modules.telegram_approvals.fixtures import (
+    CONNECTION_LOST,
+    QUEUED,
+    answers,
+    patch_gateway,
+    run_reconcile,
+    sent_keys,
+)
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
 User = get_user_model()
@@ -415,10 +423,8 @@ class TaskNotifierTransportTests(APITestCase):
         self.admin = _add_member(self.tenant, "task_admin", role=TenantUserRole.ROLE_ADMIN, tg_chat_id=10101)
         self.task = _make_task(self.tenant, self.admin, "Transport task", Task.Status.NEW, created_by=self.admin)
 
-    @patch("apps.modules.telegram_approvals.services.post_messaging_gateway")
+    @patch_gateway()
     def test_task_notifier_uses_gateway_value_buttons(self, mocked_gateway):
-        from apps.modules.tasks.notifications.task_notifier import send_task_notification
-
         mocked_gateway.return_value = {"message_id": 777}
         send_task_notification(task=self.task, tenant=self.tenant, bot_token="token")
 
@@ -428,3 +434,30 @@ class TaskNotifierTransportTests(APITestCase):
         self.assertIn("value", first_button)
         self.assertNotIn("callback_data", first_button)
 
+    @patch_gateway()
+    def test_assignment_and_reminders_have_their_own_keys(self, gw):
+        gw.side_effect = answers()
+
+        send_task_notification(task=self.task, tenant=self.tenant, bot_token="token")
+        for _ in range(2):
+            send_task_notification(task=self.task, tenant=self.tenant, bot_token="token", is_reminder=True)
+
+        keys = sent_keys(gw)
+        self.assertEqual(keys[0], f"t{self.tenant.pk}:task:{self.task.pk}:new")
+        self.assertTrue(all(key.startswith(f"t{self.tenant.pk}:task:{self.task.pk}:remind:") for key in keys[1:]))
+        self.assertEqual(len(set(keys)), 3)
+
+    @patch_gateway()
+    def test_accepted_message_is_linked_by_reconcile(self, gw):
+        for answer in (QUEUED, CONNECTION_LOST):
+            with self.subTest(outcome=answer.outcome):
+                gw.side_effect = answers(answer)
+                task = _make_task(self.tenant, self.admin, "Queued", Task.Status.NEW, created_by=self.admin)
+                send_task_notification(task=task, tenant=self.tenant, bot_token="token")
+                task.refresh_from_db()
+                self.assertIsNone(task.telegram_message_id)
+
+                run_reconcile()
+
+                task.refresh_from_db()
+                self.assertIsNotNone(task.telegram_message_id)

@@ -9,6 +9,7 @@ from django.test import override_settings
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.modules.telegram_approvals.fixtures import fake_deliver
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 from apps.modules.bank_expenses.models import BankExpense, BankRevenue
 from apps.modules.cashier.models import CashExpense
@@ -1889,9 +1890,9 @@ class N8nInvestReturnPortalCreateTests(APITestCase):
     def _headers(self):
         return {"HTTP_HOST": "acme.example.com", "HTTP_X_N8N_INTEGRATION_TOKEN": "integ-test-secret"}
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_portal_create_returns_201_and_creates_approval(self, tg_mock):
-        tg_mock.return_value = None
+        tg_mock.side_effect = fake_deliver(self.tenant)
         payload = {
             "date": "2026-06-08",
             "billing_date": "2026-06-01",
@@ -3136,6 +3137,14 @@ class NotifyInvestReturnConfirmedTests(APITestCase):
             self._notify()
 
         self.assertEqual(len(logs.records), 1)
+
+    @patch("apps.modules.n8n_integration.event_handlers.threading.Thread")
+    def test_short_command_waits_for_the_sender(self, mock_thread):
+        # Выплату может подтвердить cron-команда: daemon-поток погиб бы вместе с её процессом.
+        self._notify()
+
+        self.assertIs(mock_thread.call_args.kwargs["daemon"], False)
+        mock_thread.return_value.start.assert_called_once()
 
     @override_settings(N8N_INTEGRATION_TOKEN="")
     @patch("apps.modules.n8n_integration.views._n8n_session.post")

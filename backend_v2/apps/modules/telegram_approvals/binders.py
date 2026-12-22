@@ -1,5 +1,6 @@
 """
-Binders of delivered request approval cards (``TelegramDelivery.binder``).
+Binders of delivered request approval cards (``TelegramDelivery.binder``), of draft notifications
+and the shared part of the binders of other modules (``settle_status_record`` / ``bind_status_record``).
 
 A binder links a TelegramMessage that came back from tg-gateway to its approval. It runs right
 after a send answered 200 (``dispatch_pending_approvals``, ``resend_approval_card``) and from the
@@ -16,14 +17,21 @@ from __future__ import annotations
 import logging
 from functools import partial
 
+from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from django.utils import timezone
 
 from apps.modules.requests.integration_settings import get_requests_messaging_gateway_settings
 from apps.modules.requests.models import Approval, Request
 from apps.modules.telegram_approvals.formatter import build_approval_message
-from apps.modules.telegram_approvals.models import TelegramMessage
-from apps.modules.telegram_approvals.services import TelegramDispatcher
+from apps.modules.telegram_approvals.models import Notification, TelegramDelivery, TelegramMessage
+from apps.modules.telegram_approvals.services import (
+    DELIVERY_QUEUED_NOTE,
+    OUTCOME_SENT,
+    DeliveryOutcome,
+    GatewayResult,
+    TelegramDispatcher,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -168,3 +176,98 @@ def bind_resend_card(approval: Approval, telegram_message: TelegramMessage) -> s
         locked.telegram_message = telegram_message
         locked.save(update_fields=["telegram_message"])
         return BIND_BOUND
+
+
+def store_pressed_message(delivery: TelegramDelivery, *, message_id: int) -> TelegramMessage:
+    """The TelegramMessage of a queued message whose button was pressed before the reconcile job stored it.
+
+    The text and the reply target come from the journal payload. The journal row stays open: the
+    reconcile job finds this message by chat and message_id, and its binder answers BIND_ALREADY.
+    """
+    payload = delivery.payload or {}
+    return TelegramDispatcher(delivery.tenant).persist_sent_message(
+        key=delivery.idempotency_key,
+        # "duplicate" makes it reuse a message of this chat that is already stored.
+        result=GatewayResult(
+            outcome=OUTCOME_SENT, message_id=message_id, data={"duplicate": True, "source": "callback"}
+        ),
+        recipient_id=delivery.recipient_id,
+        external_user_id=delivery.external_user_id,
+        text=str(payload.get("text") or ""),
+        buttons=payload.get("buttons") or [],
+        sent_payload=payload,
+    )
+
+
+def bind_notification(source, telegram_message: TelegramMessage, *, tenant, kind: str) -> str:
+    """Record a Notification of ``source`` for a delivered message, once per Telegram message."""
+    content_type = ContentType.objects.get_for_model(source)
+    with transaction.atomic():
+        # The lock of the source serializes the direct send and the reconcile job of one key.
+        type(source)._base_manager.select_for_update(of=("self",)).get(pk=source.pk)
+        exists = Notification.objects.filter(
+            kind=kind,
+            content_type=content_type,
+            object_id=source.pk,
+            telegram_message__recipient_id=telegram_message.recipient_id,
+            telegram_message__message_id=telegram_message.message_id,
+        ).exists()
+        if exists:
+            return BIND_ALREADY
+        Notification.objects.create(
+            tenant=tenant,
+            kind=kind,
+            telegram_message=telegram_message,
+            content_type=content_type,
+            object_id=source.pk,
+        )
+        return BIND_BOUND
+
+
+def bind_draft_notification(request_obj: Request, telegram_message: TelegramMessage) -> str:
+    return bind_notification(
+        request_obj, telegram_message, tenant=request_obj.tenant, kind=Notification.KIND_DRAFT
+    )
+
+
+def bind_status_record(record, telegram_message: TelegramMessage) -> str:
+    """Link a delivered message to a module's notification record and mark it SENT.
+
+    ``record`` has ``Status``, ``status``, ``error``, ``telegram_message`` and ``updated_at``
+    (CashDeskMessage, CardTopupNotification, CardAutoRequestNotification).
+    """
+    model = type(record)
+    with transaction.atomic():
+        locked = model.objects.select_for_update(of=("self",)).get(pk=record.pk)
+        if locked.telegram_message_id is not None:
+            return BIND_ALREADY
+        locked.status = model.Status.SENT
+        locked.error = ""
+        locked.telegram_message = telegram_message
+        locked.save(update_fields=["status", "error", "telegram_message", "updated_at"])
+        return BIND_BOUND
+
+
+def settle_status_record(record, outcome: DeliveryOutcome, *, binder) -> bool:
+    """Apply the outcome of ``deliver`` to a PENDING record of ``bind_status_record``.
+
+    Delivered: ``binder`` links the message. Pending: the record stays PENDING with
+    DELIVERY_QUEUED_NOTE until the reconcile job runs the binder. Sent without a message_id that
+    will never come: SENT without a link. Returns False on a refusal, the caller marks it FAILED.
+    """
+    if not outcome.accepted:
+        return False
+    if outcome.delivered:
+        try:
+            binder(record, outcome.telegram_message)
+        except Exception:
+            # The message is in the chat: FAILED would be a lie. A repeat with the same key binds it.
+            logger.exception("binding a delivered message failed %s pk=%s", type(record).__name__, record.pk)
+        return True
+    fields = {"error": DELIVERY_QUEUED_NOTE}
+    if outcome.sent_unbound:
+        fields = {"error": "", "status": record.Status.SENT}
+    type(record).objects.filter(
+        pk=record.pk, status=record.Status.PENDING, telegram_message__isnull=True
+    ).update(updated_at=timezone.now(), **fields)
+    return True

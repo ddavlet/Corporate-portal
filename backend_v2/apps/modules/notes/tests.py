@@ -6,6 +6,17 @@ from rest_framework.test import APITestCase
 
 from django.utils import timezone
 
+from apps.modules.telegram_approvals.fixtures import (
+    CONNECTION_LOST,
+    QUEUED,
+    REFUSED,
+    answers,
+    delivered,
+    patch_gateway,
+    run_reconcile,
+    sent_keys,
+)
+from apps.modules.telegram_approvals.models import Notification
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 from apps.modules.notes.models import Note
 from apps.modules.notes.views import _send_note_via_gateway
@@ -33,7 +44,7 @@ class NotesSmokeTests(TestCase):
         self.assertIsNotNone(obj.id)
         self.assertEqual(Note.objects.filter(tenant=self.tenant).count(), 1)
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_send_note_via_gateway_uses_dispatcher(self, mocked_send):
         from apps.modules.telegram_approvals.models import TelegramMessage
         from django.utils import timezone
@@ -43,19 +54,23 @@ class NotesSmokeTests(TestCase):
             message_id=1,
             sent_at=timezone.now(),
         )
-        mocked_send.return_value = tm
-        sent = _send_note_via_gateway(
-            bot_token="token",
-            chat_id=12345,
-            text="hello",
+        mocked_send.return_value = delivered(tm)
+        note = Note.objects.create(
             tenant=self.tenant,
+            created_by=self.sender,
+            recipient_user=self.recipient,
+            target_type=Note.TARGET_REQUEST,
+            target_id=1,
+            message="hello",
         )
-        self.assertTrue(sent)
+        sent = _send_note_via_gateway(note=note, chat_id=12345, text="hello")
+        self.assertTrue(sent.delivered)
         mocked_send.assert_called_once()
         call_kw = mocked_send.call_args.kwargs
         self.assertEqual(call_kw["action"], "send")
         self.assertEqual(call_kw["recipient_id"], 12345)
         self.assertEqual(call_kw["buttons"], [])
+        self.assertEqual(call_kw["idempotency_key"], f"t{self.tenant.pk}:note:{note.pk}:to:12345")
 
 
 @override_settings(BASE_DOMAIN="example.com", N8N_INTEGRATION_TOKEN="", ALLOWED_HOSTS=["*"])
@@ -85,7 +100,7 @@ class NotesApiTests(APITestCase):
 
         self.host = "acme.example.com"
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_create_note_returns_201(self, mock_send):
         from apps.modules.telegram_approvals.models import TelegramMessage
         from django.utils import timezone
@@ -96,7 +111,7 @@ class NotesApiTests(APITestCase):
             message_id=42,
             sent_at=timezone.now(),
         )
-        mock_send.return_value = tm
+        mock_send.return_value = delivered(tm)
 
         self.client.force_authenticate(self.sender)
         payload = {
@@ -112,11 +127,13 @@ class NotesApiTests(APITestCase):
     def _post_note_and_get_text(self, mock_send, **extra):
         from apps.modules.telegram_approvals.models import TelegramMessage
 
-        mock_send.return_value = TelegramMessage.objects.create(
-            tenant=self.tenant,
-            recipient_id=str(self.recipient.telegram_chat_id),
-            message_id=43,
-            sent_at=timezone.now(),
+        mock_send.return_value = delivered(
+            TelegramMessage.objects.create(
+                tenant=self.tenant,
+                recipient_id=str(self.recipient.telegram_chat_id),
+                message_id=43,
+                sent_at=timezone.now(),
+            )
         )
         payload = {
             "recipient_user": self.recipient.id,
@@ -132,7 +149,7 @@ class NotesApiTests(APITestCase):
         return mock_send.call_args.kwargs["text"]
 
     @override_settings(PORTAL_SHARED_HOST="app.example.com")
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_note_link_on_shared_host_points_to_tenant_subdomain(self, mock_send):  # crit. 21
         from rest_framework_simplejwt.tokens import RefreshToken
 
@@ -147,13 +164,55 @@ class NotesApiTests(APITestCase):
         self.assertNotIn("app.example.com", text)
 
     @override_settings(PORTAL_SHARED_HOST="app.example.com")
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
     def test_note_link_on_subdomain_is_unchanged(self, mock_send):
         self.client.force_authenticate(self.sender)
 
         text = self._post_note_and_get_text(mock_send, HTTP_HOST=self.host)
 
         self.assertIn(f"Открыть запись: http://acme.example.com/app/requests/{self.request_obj.id}", text)
+
+    def _create_note(self):
+        self.client.force_authenticate(self.sender)
+        payload = {
+            "recipient_user": self.recipient.id,
+            "target_type": Note.TARGET_REQUEST,
+            "target_id": self.request_obj.id,
+            "message": "Queue check",
+        }
+        with patch.object(Tenant, "get_telegram_bot_token", return_value="bot-token"):
+            res = self.client.post("/api/notes/", payload, format="json", HTTP_HOST=self.host)
+        self.assertEqual(res.status_code, 201, res.content)
+        return res.data["delivery"], Note.objects.latest("pk")
+
+    @patch_gateway()
+    def test_accepted_note_stays_pending_until_reconcile(self, gw):
+        for answer in (QUEUED, CONNECTION_LOST):
+            with self.subTest(outcome=answer.outcome):
+                gw.reset_mock()
+                gw.side_effect = answers(answer)
+                delivery, note = self._create_note()
+                self.assertEqual(delivery, {"status": Note.DELIVERY_PENDING, "error": None})
+
+                run_reconcile()
+
+                note.refresh_from_db()
+                self.assertEqual((note.delivery_status, note.delivery_error), (Note.DELIVERY_SENT, ""))
+                self.assertIsNotNone(note.sent_at)
+                self.assertEqual(
+                    Notification.objects.filter(kind=Notification.KIND_NOTE, object_id=note.pk).count(), 1
+                )
+                self.assertEqual(set(sent_keys(gw)), {f"t{self.tenant.pk}:note:{note.pk}:to:99999"})
+
+    @patch_gateway()
+    def test_refused_note_is_failed(self, gw):
+        gw.side_effect = answers(REFUSED)
+
+        delivery, note = self._create_note()
+
+        self.assertEqual(delivery["status"], Note.DELIVERY_FAILED)
+        self.assertTrue(delivery["error"])
+        self.assertEqual(note.delivery_status, Note.DELIVERY_FAILED)
 
     def test_create_note_unauthenticated_returns_401(self):
         payload = {

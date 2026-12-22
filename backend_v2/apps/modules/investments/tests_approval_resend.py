@@ -18,13 +18,14 @@ from apps.modules.investments.models import (
     ProjectInvestmentApproval,
 )
 from apps.modules.telegram_approvals.models import TelegramMessage
+from apps.modules.telegram_approvals.tests_dispatch_on_commit import failed_permanent_response, queued_response
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
 User = get_user_model()
 
 
 def _gateway_response(message_id):
-    body = {"result": {"message_id": message_id}} if message_id is not None else {}
+    body = {"result": {"message_id": message_id}}
     resp = type("Resp", (), {"status_code": 200, "content": b"{}"})()
     resp.json = lambda: body
     return resp
@@ -90,7 +91,7 @@ class InvestmentApprovalResendTests(APITestCase):
         )
 
     @patch("apps.modules.telegram_approvals.services.requests.post")
-    def test_project_investment_card_resend_keeps_message_row_and_swaps_message_id(self, mocked_post):
+    def test_project_investment_card_resend_moves_approval_to_the_new_card(self, mocked_post):
         mocked_post.side_effect = [_gateway_response(4321), _gateway_response(9999)]
 
         res = self._resend_project()
@@ -273,7 +274,7 @@ class InvestmentApprovalResendTests(APITestCase):
 
     @patch("apps.modules.telegram_approvals.services.requests.post")
     def test_invest_return_unsent_card_gateway_failure_keeps_button(self, mocked_post):
-        mocked_post.return_value = _gateway_response(None)
+        mocked_post.return_value = failed_permanent_response()
         invest_return, unsent, _later = self._invest_return_with_unsent_card()
 
         res = self.client.post(
@@ -300,3 +301,40 @@ class InvestmentApprovalResendTests(APITestCase):
         self.assertEqual(mocked_post.call_count, 1)
         self.project_approval.refresh_from_db()
         self.assertEqual(self.project_approval.telegram_message.message_id, 6666)
+
+    @patch("apps.modules.telegram_approvals.services.requests.post")
+    def test_queued_resend_answers_success(self, mocked_post):
+        mocked_post.side_effect = [_gateway_response(4321), queued_response()]
+
+        res = self._resend_project()
+
+        self.assertEqual(res.status_code, 200, res.content)
+        self.project_approval.refresh_from_db()
+        # The reconcile job moves the approval to the new card when it is delivered.
+        self.assertEqual(self.project_approval.telegram_message.message_id, 4321)
+        self.assertEqual(self._resend_project().status_code, 429)
+
+    @patch("apps.modules.telegram_approvals.services.requests.post")
+    def test_unsent_card_waiting_in_the_queue_is_not_sent_twice(self, mocked_post):
+        mocked_post.return_value = queued_response()
+        _invest_return, unsent, _later = self._invest_return_with_unsent_card()
+        url = f"/api/investments/approvals/{unsent.id}/resend/"
+
+        for _ in range(2):
+            res = self.client.post(url, {}, format="json", HTTP_HOST=self.host)
+            self.assertEqual(res.status_code, 200, res.content)
+
+        self.assertEqual(mocked_post.call_count, 1)
+
+    @patch("apps.modules.telegram_approvals.services.requests.post")
+    def test_resend_button_after_a_permanent_failure_opens_the_next_generation(self, mocked_post):
+        mocked_post.side_effect = [failed_permanent_response(), _gateway_response(7777)]
+        _invest_return, unsent, _later = self._invest_return_with_unsent_card()
+        url = f"/api/investments/approvals/{unsent.id}/resend/"
+
+        self.assertEqual(self.client.post(url, {}, format="json", HTTP_HOST=self.host).status_code, 400)
+        self.assertEqual(self.client.post(url, {}, format="json", HTTP_HOST=self.host).status_code, 200)
+
+        keys = [call.kwargs["json"]["idempotency_key"] for call in mocked_post.call_args_list]
+        base = f"t{self.tenant.pk}:invret-approval:{unsent.pk}:to:455001"
+        self.assertEqual(keys, [f"{base}:g0", f"{base}:g1"])

@@ -7,7 +7,9 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urlparse
 
+from apps.modules.telegram_approvals.delivery_keys import make_delivery_key, new_event_nonce
 from apps.modules.telegram_approvals.services import (
+    DeliveryOutcome,
     TelegramDispatcher,
     build_gateway_payload,
     post_messaging_gateway,
@@ -16,8 +18,13 @@ from apps.modules.telegram_approvals.services import (
 from .calculator import CALCULATOR_TOOL_NAME
 from .config import CALLBACK_PREFIX, TELEGRAM_TEXT_LIMIT
 from .markdown_fallback import markdown_to_telegram_html
+from .models import PendingConfirmation
 
 logger = logging.getLogger(__name__)
+
+ANSWER_KIND = "ai-answer"
+CONFIRMATION_KIND = "ai-confirm"
+CONFIRMATION_BINDER = "apps.modules.ai_assistant.telegram_binders.bind_confirmation"
 
 ALLOWED_TAGS = frozenset({"b", "strong", "i", "em", "u", "s", "code", "pre", "a", "blockquote"})
 ALLOWED_URL_SCHEMES = frozenset({"http", "https", "tg"})
@@ -243,28 +250,37 @@ def render_answer_html(text: str) -> str:
 
 
 def send_answer(tenant, chat_id: str, reply_to_message_id: int, text: str) -> list:
-    """Санитизирует, режет и отправляет ответ; каждая часть отвечает на предыдущую."""
+    """Санитизирует, режет и отправляет ответ; каждая часть отвечает на предыдущую.
+
+    Возвращает по элементу на каждую принятую шлюзом часть, по порядку: TelegramMessage или None,
+    если часть придёт позже (её довозит сверка доставки, повторять нельзя). Отказ прерывает отправку.
+    Ключ — nonce вызова: на одно входящее сообщение могут уйти и ответ, и текст ошибки.
+    """
     parts = split_message(render_answer_html(text))
     dispatcher = TelegramDispatcher(tenant)
-    sent = []
+    nonce = new_event_nonce()
+    accepted = []
     reply_to = reply_to_message_id
-    for part in parts:
+    for index, part in enumerate(parts):
         try:
-            message = dispatcher.send(
+            outcome = dispatcher.deliver(
                 action="send",
                 recipient_id=chat_id,
                 text=part,
+                idempotency_key=make_delivery_key(tenant.pk, ANSWER_KIND, nonce, index),
+                kind=ANSWER_KIND,
                 reply_to_message_id=reply_to,
             )
         except Exception:
             logger.exception("ai_assistant: failed to send answer part chat_id=%s", chat_id)
             break
-        if message is None:
-            logger.warning("ai_assistant: gateway returned no message for answer part, stopping chat_id=%s", chat_id)
+        if not outcome.accepted:
+            logger.warning("ai_assistant: gateway refused an answer part, stopping chat_id=%s", chat_id)
             break
-        sent.append(message)
-        reply_to = message.message_id
-    return sent
+        accepted.append(outcome.telegram_message)
+        if outcome.delivered:
+            reply_to = outcome.telegram_message.message_id
+    return accepted
 
 
 def _format_value(value) -> str:
@@ -296,18 +312,23 @@ def render_confirmation(tool_calls: list[dict], tool_descriptions: dict[str, str
     return "\n\n".join(blocks)
 
 
-def send_confirmation(tenant, chat_id, reply_to_message_id, pending_id: int, text: str):
-    """Сообщение с кнопками «Подтвердить»/«Отменить»."""
+def send_confirmation(tenant, chat_id, reply_to_message_id, pending_id: int, text: str) -> DeliveryOutcome:
+    """Сообщение с кнопками «Подтвердить»/«Отменить»; привязывает его bind_confirmation."""
     buttons = [
         [
             {"label": "✅ Подтвердить", "value": f"{CALLBACK_PREFIX}{pending_id}:y"},
             {"label": "❌ Отменить", "value": f"{CALLBACK_PREFIX}{pending_id}:n"},
         ]
     ]
-    return TelegramDispatcher(tenant).send(
+    return TelegramDispatcher(tenant).deliver(
         action="send_interactive",
         recipient_id=chat_id,
         text=text,
+        idempotency_key=make_delivery_key(tenant.pk, CONFIRMATION_KIND, pending_id),
+        kind=CONFIRMATION_KIND,
         buttons=buttons,
+        # Журналу доставки нужен только тип и pk записи.
+        link=PendingConfirmation(pk=pending_id),
+        binder=CONFIRMATION_BINDER,
         reply_to_message_id=reply_to_message_id,
     )

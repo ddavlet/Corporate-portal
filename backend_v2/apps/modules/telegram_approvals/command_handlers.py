@@ -13,6 +13,7 @@ from decimal import Decimal, InvalidOperation
 from django.contrib.auth import get_user_model
 from django.db.models import Q
 
+from apps.modules.telegram_approvals.delivery_keys import make_delivery_key, new_event_nonce
 from apps.modules.telegram_approvals.services import TelegramDispatcher
 from apps.modules.wallets.models import Wallet
 from apps.modules.wallets.services import balances_for_tenant_channel
@@ -106,10 +107,13 @@ def resolve_user_by_telegram_id(telegram_user_id: str | int | None):
 
 
 def _reply(*, tenant: Tenant, recipient_id: str, text: str, external_user_id: int | None) -> None:
-    TelegramDispatcher(tenant).send(
+    # The gateway does not forward update_id with a command, so every handled command is an event of its own.
+    TelegramDispatcher(tenant).deliver(
         action="send",
         recipient_id=str(recipient_id),
         text=text,
+        idempotency_key=make_delivery_key(tenant.pk, "cmd-reply", new_event_nonce()),
+        kind="cmd-reply",
         buttons=None,
         external_user_id=external_user_id,
     )

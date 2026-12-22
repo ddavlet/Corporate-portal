@@ -9,6 +9,15 @@ from apps.modules.requests.models import Request
 logger = logging.getLogger(__name__)
 
 
+def _start_sender(target) -> None:
+    """Send in a thread, so a web request does not wait for n8n.
+
+    Not a daemon: a cron command (delivery reconcile, card re-send) may be what closed the last
+    step, and its process must not exit before the event is sent (10 s to connect and 10 s to read at most).
+    """
+    threading.Thread(target=target, daemon=False).start()
+
+
 def notify_request_payed(*, request_obj: Request) -> None:
     from django.conf import settings
     from apps.modules.n8n_integration.views import _build_n8n_url, _n8n_session
@@ -78,7 +87,7 @@ def notify_request_payed(*, request_obj: Request) -> None:
 
     # The PAYED status is saved inside the approval transaction; n8n may call
     # back right away (e.g. intercompany cash receipt), so send only after commit.
-    transaction.on_commit(lambda: threading.Thread(target=_send, daemon=True).start())
+    transaction.on_commit(lambda: _start_sender(_send))
 
 
 def notify_cash_withdrawal_received(*, receipt) -> None:
@@ -165,7 +174,7 @@ def notify_cash_withdrawal_received(*, receipt) -> None:
                 subdomain, receipt_id, exc,
             )
 
-    threading.Thread(target=_send, daemon=True).start()
+    _start_sender(_send)
 
 
 def notify_invest_return_confirmed(*, invest_return) -> None:
@@ -243,4 +252,4 @@ def notify_invest_return_confirmed(*, invest_return) -> None:
                 subdomain, invest_return_id, exc,
             )
 
-    threading.Thread(target=_send, daemon=True).start()
+    _start_sender(_send)

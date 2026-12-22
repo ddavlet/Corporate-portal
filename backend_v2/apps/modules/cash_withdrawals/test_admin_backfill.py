@@ -1,16 +1,16 @@
 from io import StringIO
-from unittest.mock import patch
 
 from django.contrib.admin.sites import site
 from django.core.management import call_command
 from django.test import RequestFactory, TestCase, override_settings
 
 from apps.modules.cash_withdrawals.admin import CashWithdrawalReceiptAdmin
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, CashWithdrawalFixtures, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import CashWithdrawalFixtures, gateway_ok
 from apps.modules.cash_withdrawals.models import CashWithdrawalMessage, CashWithdrawalReceipt
 from apps.modules.cash_withdrawals.services import close_receipt, confirm_receipt
 from apps.modules.cashier.models import CashRevenue
 from apps.modules.requests.models import RequestComment
+from apps.modules.telegram_approvals.fixtures import patch_gateway
 
 
 @override_settings(BASE_DOMAIN="example.com")
@@ -18,7 +18,7 @@ class CloseReceiptTests(CashWithdrawalFixtures, TestCase):
     def setUp(self):
         self.make_fixtures()
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_close_sets_status_and_system_comment(self, gw):
         gw.side_effect = gateway_ok()
         receipt = self.make_receipt()
@@ -36,7 +36,7 @@ class CloseReceiptTests(CashWithdrawalFixtures, TestCase):
         self.assertFalse(close_receipt(receipt_id=receipt.pk, actor=self.admin, comment="x"))
         self.assertFalse(RequestComment.objects.exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_admin_action_skips_receipts_without_comment(self, gw):
         gw.side_effect = gateway_ok()
         with_comment = self.make_receipt(closed_comment="деньги не пришли")
@@ -52,7 +52,7 @@ class CloseReceiptTests(CashWithdrawalFixtures, TestCase):
         self.assertEqual(with_comment.status, CashWithdrawalReceipt.Status.CLOSED)
         self.assertEqual(without_comment.status, CashWithdrawalReceipt.Status.PENDING)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_resend_card_action_sends_pending_and_skips_confirmed(self, gw):
         gw.side_effect = gateway_ok()
         pending = self.make_receipt()
@@ -89,7 +89,7 @@ class BackfillTests(CashWithdrawalFixtures, TestCase):
         )
         self.other_purpose = self.make_request(payed_at=20260912, payment_purpose="Аренда")
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_dry_run_creates_nothing(self, gw):
         out = StringIO()
         call_command("backfill_cash_withdrawal_receipts", "--tenant=lemonaqua", "--since=2026-09-01", stdout=out)
@@ -98,7 +98,7 @@ class BackfillTests(CashWithdrawalFixtures, TestCase):
         self.assertNotIn(f"#{self.had_n8n_revenue.pk}", out.getvalue())
         gw.assert_not_called()
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_apply_creates_only_missing(self, gw):
         gw.side_effect = gateway_ok()
         with self.captureOnCommitCallbacks(execute=True):
@@ -111,7 +111,7 @@ class BackfillTests(CashWithdrawalFixtures, TestCase):
         )
         self.assertEqual(gw.call_count, 1)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_apply_no_send(self, gw):
         call_command(
             "backfill_cash_withdrawal_receipts", "--tenant=lemonaqua", "--since=2026-09-01", "--apply", "--no-send",

@@ -19,6 +19,7 @@ from apps.modules.investments.models import (
 )
 from apps.modules.requests.models import Request
 from apps.modules.requests.status_events import dispatch_request_payed_event_handlers
+from apps.modules.telegram_approvals.fixtures import fake_deliver
 from apps.tenants.models import Tenant, TenantMembership
 
 User = get_user_model()
@@ -72,9 +73,9 @@ class DividendPayedHandlerTests(DividendPayoutFixtures, TestCase):
         route_approvals.assert_not_called()
         self.assertEqual(len(callbacks), 1)
 
-    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.send")
-    def test_launches_configured_approval_chain(self, tg_send):
-        tg_send.return_value = None
+    @patch("apps.modules.telegram_approvals.services.TelegramDispatcher.deliver")
+    def test_launches_configured_approval_chain(self, tg_deliver):
+        tg_deliver.side_effect = fake_deliver(self.tenant)
         approver = User.objects.create_user(
             username="dp-approver", password="x", telegram_chat_id=93001, telegram_from_id=93002
         )
@@ -93,6 +94,8 @@ class DividendPayedHandlerTests(DividendPayoutFixtures, TestCase):
         approvals = InvestmentReturnApproval.objects.filter(invest_return=ir)
         self.assertEqual(approvals.count(), 1)
         self.assertEqual(approvals.first().decision, InvestmentReturnApproval.DECISION_PENDING)
+        tg_deliver.assert_called_once()
+        self.assertIsNotNone(approvals.first().telegram_message_id)
 
     @patch(f"{SERVICES}.route_invest_return_approvals")
     def test_uzs_and_case_insensitive_purpose(self, _route):

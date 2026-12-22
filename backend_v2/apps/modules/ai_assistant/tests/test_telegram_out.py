@@ -10,6 +10,7 @@ from apps.modules.ai_assistant.telegram_out import (
     split_message,
     to_telegram_html,
 )
+from apps.modules.telegram_approvals.fixtures import delivered, refused
 from apps.modules.telegram_approvals.services import build_gateway_payload
 
 
@@ -102,7 +103,7 @@ class ConfirmationTests(SimpleTestCase):
     def test_confirmation_buttons_values(self):
         with mock.patch.object(telegram_out, "TelegramDispatcher") as dispatcher:
             send_confirmation(mock.Mock(), "5", 9, 42, "t")
-        kwargs = dispatcher.return_value.send.call_args.kwargs
+        kwargs = dispatcher.return_value.deliver.call_args.kwargs
         self.assertEqual(kwargs["action"], "send_interactive")
         self.assertEqual(kwargs["reply_to_message_id"], 9)
         self.assertEqual(
@@ -118,23 +119,23 @@ class SendAnswerTests(SimpleTestCase):
     def test_parts_reply_to_previous_part(self):
         sent = [mock.Mock(message_id=101), mock.Mock(message_id=102), mock.Mock(message_id=103)]
         with mock.patch.object(telegram_out, "TelegramDispatcher") as dispatcher:
-            dispatcher.return_value.send.side_effect = sent
+            dispatcher.return_value.deliver.side_effect = [delivered(message) for message in sent]
             result = send_answer(mock.Mock(), "5", 100, "x" * 9000)
         self.assertEqual(result, sent)
-        replies = [c.kwargs["reply_to_message_id"] for c in dispatcher.return_value.send.call_args_list]
+        replies = [c.kwargs["reply_to_message_id"] for c in dispatcher.return_value.deliver.call_args_list]
         self.assertEqual(replies, [100, 101, 102])
 
     def test_failure_stops_and_returns_sent(self):
         first = mock.Mock(message_id=101)
         with mock.patch.object(telegram_out, "TelegramDispatcher") as dispatcher:
-            dispatcher.return_value.send.side_effect = [first, RuntimeError("boom")]
+            dispatcher.return_value.deliver.side_effect = [delivered(first), RuntimeError("boom")]
             result = send_answer(mock.Mock(), "5", 100, "x" * 9000)
         self.assertEqual(result, [first])
 
-    def test_none_result_stops_sending(self):
+    def test_refusal_stops_sending(self):
         first = mock.Mock(message_id=101)
         with mock.patch.object(telegram_out, "TelegramDispatcher") as dispatcher:
-            dispatcher.return_value.send.side_effect = [first, None, mock.Mock(message_id=103)]
+            dispatcher.return_value.deliver.side_effect = [delivered(first), refused(), delivered(mock.Mock(message_id=103))]
             result = send_answer(mock.Mock(), "5", 100, "x" * 9000)
         self.assertEqual(result, [first])
-        self.assertEqual(dispatcher.return_value.send.call_count, 2)
+        self.assertEqual(dispatcher.return_value.deliver.call_count, 2)

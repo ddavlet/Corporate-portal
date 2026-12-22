@@ -1,10 +1,20 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import TestCase
 
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import gateway_ok
+from apps.modules.telegram_approvals.fixtures import (
+    CONNECTION_LOST,
+    QUEUED,
+    answers,
+    delivered,
+    patch_gateway,
+    run_reconcile,
+    sent_keys,
+)
 
 from .alerts import (
     format_amount,
@@ -54,7 +64,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertEqual(format_amount(Decimal("-361569643.41")), "-361 569 643,41")
         self.assertEqual(format_amount(Decimal("5")), "5,00")
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_mismatch_sent_once_then_daily(self, gw):
         gw.side_effect = gateway_ok()
         kw = dict(bank=Decimal("1000.00"), portal=Decimal("-361568643.41"))
@@ -68,7 +78,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertIn("Kolberg Plus", payload["text"])
         self.assertIn("…3001", payload["text"])
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_resolved_sent_once_after_mismatch(self, gw):
         gw.side_effect = gateway_ok()
         self.assertFalse(notify_resolved(self.link, now=utc(1, 9, 0)))
@@ -80,7 +90,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertIsNone(state.mismatch_since)
         self.assertIsNone(state.mismatch_alerted_at)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_down_alert_at_most_daily(self, gw):
         gw.side_effect = gateway_ok()
         self.assertTrue(notify_down(self.link, code=401, message="Неверный <пароль>", now=utc(1, 10, 0)))
@@ -88,7 +98,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertTrue(notify_down(self.link, code=None, message="x", now=utc(2, 10, 1)))
         self.assertIn("&lt;пароль&gt;", gw.call_args_list[0].kwargs["payload"]["text"])
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_own_transfer_once_per_document(self, gw):
         gw.side_effect = gateway_ok()
         self.assertTrue(notify_own_transfer(self.link, self.doc(), target_account=ACCOUNT_2))
@@ -100,14 +110,14 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertIn("&lt;между&gt;", text)
         self.assertTrue(SyncEvent.objects.filter(dedup_key=f"own_transfer:{self.link.pk}:GEN1").exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_own_transfer_pending_target_says_not_decided(self, gw):
         gw.side_effect = gateway_ok()
         BankAccountLink.objects.create(tenant=self.tenant, account_no=ACCOUNT_2, branch=MFO)
         notify_own_transfer(self.link, self.doc(), target_account=ACCOUNT_2)
         self.assertIn("счёт не разобран", gw.call_args.kwargs["payload"]["text"])
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_missing_docs_once_per_day(self, gw):
         gw.side_effect = gateway_ok()
         day = date(2026, 10, 20)
@@ -116,7 +126,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertTrue(notify_missing_docs(self.link, day=day, external_ids=["A", "B"], now=utc(22, 8, 0)))
         self.assertEqual(gw.call_count, 2)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_failed_send_does_not_block_retry(self, gw):
         gw.return_value = None
         args = dict(tenant=self.tenant, link=self.link, kind=SyncEvent.ALERT_OWN_TRANSFER, dedup_key="k1")
@@ -126,7 +136,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertFalse(send_owner_alert("t", **args))
         self.assertEqual(SyncEvent.objects.filter(dedup_key="k1").count(), 1)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_mismatch_not_marked_alerted_when_send_fails(self, gw):
         gw.return_value = None
         kw = dict(bank=Decimal("1"), portal=Decimal("2"))
@@ -146,22 +156,22 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         with patch("apps.modules.kapitalbank.alerts.get_requests_messaging_gateway_settings") as gw_settings, patch(
             "apps.modules.kapitalbank.alerts.TelegramDispatcher"
         ) as dispatcher:
-            dispatcher.return_value.send.return_value = {"message_id": 1}
+            dispatcher.return_value.deliver.return_value = delivered(SimpleNamespace(message_id=1))
             self.assertTrue(notify_down(self.link, code=1, message="m", now=utc(1, 10, 0)))
             self.assertTrue(notify_down(other_link, code=1, message="m", now=utc(1, 10, 0)))
         self.assertEqual([c.args[0] for c in dispatcher.call_args_list], [self.tenant, other])
         self.assertEqual([c.kwargs["tenant"] for c in gw_settings.call_args_list], [self.tenant, other])
-        for call in dispatcher.return_value.send.call_args_list:
+        for call in dispatcher.return_value.deliver.call_args_list:
             self.assertEqual(call.kwargs["recipient_id"], "1387986")
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_no_settings_logs_and_returns_false(self, gw):
         KapitalbankAlertSettings.objects.filter(pk=1).update(recipient=None)
         with self.assertLogs("apps.modules.kapitalbank.alerts", level="ERROR"):
             self.assertFalse(notify_down(self.link, code=1, message="m", now=utc(1, 10, 0)))
         gw.assert_not_called()
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_no_password_in_alert_text(self, gw):
         gw.side_effect = gateway_ok()
         notify_mismatch(self.link, bank=Decimal("1"), portal=Decimal("2"), now=utc(1, 10, 0))
@@ -178,7 +188,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         for payload in SyncEvent.objects.values_list("payload", flat=True):
             self.assertNotIn(PASSWORD, str(payload))
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_times_and_dedup_day_are_local(self, gw):
         gw.side_effect = gateway_ok()
         now = utc(26, 20, 30)  # 2026-10-27 01:30 in Tashkent
@@ -191,7 +201,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
             SyncEvent.objects.filter(dedup_key=f"missing:{self.link.pk}:2026-10-26:2026-10-27").exists()
         )
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_ok_response_without_message_id_counts_as_sent(self, gw):
         gw.return_value = {"ok": True}
         with self.assertLogs("apps.modules.kapitalbank.alerts", level="WARNING") as logs:
@@ -203,7 +213,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         event = SyncEvent.objects.get(dedup_key="k-ok")
         self.assertNotIn("failed", event.payload)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_gateway_exception_or_non_ok_is_failed(self, gw):
         gw.side_effect = RuntimeError("gateway down")
         self.assertFalse(notify_down(self.link, code=500, message="err", now=utc(1, 10, 0)))
@@ -212,7 +222,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertFalse(notify_down(self.link, code=500, message="err", now=utc(1, 10, 5)))
         self.assertIsNone(AccountSyncState.objects.get(link=self.link).down_alerted_at)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_resolved_keeps_state_when_send_fails(self, gw):
         gw.side_effect = gateway_ok()
         notify_mismatch(self.link, bank=Decimal("1"), portal=Decimal("2"), now=utc(1, 10, 0))
@@ -232,14 +242,14 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertIsNone(state.mismatch_alerted_at)
         self.assertIsNone(state.mismatch_since)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_unalerted_mismatch_is_cleared_silently(self, gw):
         AccountSyncState.objects.create(link=self.link, mismatch_since=utc(1, 10, 0), mismatch_bank=Decimal("1"))
         self.assertFalse(notify_resolved(self.link, now=utc(1, 11, 0)))
         gw.assert_not_called()
         self.assertIsNone(AccountSyncState.objects.get(link=self.link).mismatch_since)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_new_account_alert_text(self, gw):
         gw.side_effect = gateway_ok()
         new_account = "20208840900000000001"  # placeholder
@@ -266,7 +276,7 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertEqual(event.link_id, link.pk)
         self.assertEqual(event.payload["account_kind"], KIND_INFORMATIONAL)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_new_account_alert_text_when_not_attached(self, gw):
         gw.side_effect = gateway_ok()
         link = BankAccountLink.objects.create(tenant=self.tenant, account_no="20208000900000000002", branch=MFO)
@@ -282,3 +292,42 @@ class AlertsTests(KapitalbankFixtures, TestCase):
         self.assertIn("Название в банке: —\n", text)
         self.assertIn("Валюта: UZS\n", text)
         self.assertIn("Остаток: —\n", text)
+
+    @patch_gateway()
+    def test_accepted_alert_is_not_sent_a_second_time(self, gw):
+        for number, answer in enumerate((QUEUED, CONNECTION_LOST)):
+            with self.subTest(outcome=answer.outcome):
+                gw.reset_mock()
+                gw.side_effect = answers(answer)
+                dedup_key = f"accepted-{number}"
+                args = dict(tenant=self.tenant, link=self.link, kind=SyncEvent.ALERT_OWN_TRANSFER, dedup_key=dedup_key)
+                self.assertTrue(send_owner_alert("t", **args))
+                self.assertFalse(send_owner_alert("t", **args))
+
+                run_reconcile()
+
+                event = SyncEvent.objects.get(dedup_key=dedup_key)
+                self.assertNotIn("failed", event.payload)
+                self.assertEqual(sent_keys(gw), [f"t{self.tenant.pk}:kb-alert:{event.pk}"] * 2)
+
+    @patch_gateway()
+    def test_alerts_without_dedup_key_have_their_own_keys(self, gw):
+        gw.side_effect = answers()
+        args = dict(tenant=self.tenant, link=self.link, kind=SyncEvent.ALERT_OWN_TRANSFER)
+
+        self.assertTrue(send_owner_alert("t", **args))
+        self.assertTrue(send_owner_alert("t", **args))
+
+        keys = sent_keys(gw)
+        self.assertEqual(len(set(keys)), 2)
+        self.assertTrue(all(key.startswith(f"t{self.tenant.pk}:kb-alert:") for key in keys), keys)
+
+    @patch_gateway()
+    def test_accepted_down_alert_moves_its_timestamp(self, gw):
+        gw.side_effect = answers(CONNECTION_LOST)
+
+        self.assertTrue(notify_down(self.link, code=500, message="err", now=utc(1, 10, 0)))
+        self.assertFalse(notify_down(self.link, code=500, message="err", now=utc(1, 10, 5)))
+
+        self.assertEqual(len(sent_keys(gw)), 1)
+        self.assertEqual(AccountSyncState.objects.get(link=self.link).down_alerted_at, utc(1, 10, 0))

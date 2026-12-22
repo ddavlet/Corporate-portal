@@ -22,7 +22,6 @@ from apps.modules.telegram_approvals.services import (
     TelegramDispatcher,
     _display_user_name,
     _format_amount_for_telegram,
-    get_tenant_bot_token,
 )
 
 _TG_CARD_SEP = "\u2500" * 17
@@ -199,31 +198,6 @@ def _build_buttons(*, approval: ProjectInvestmentApproval) -> list[list[dict]]:
     ]
 
 
-def _dispatch_approval_message(*, approval: ProjectInvestmentApproval, include_buttons: bool = True) -> bool:
-    if approval.approver_recipient_id is None:
-        return False
-    dispatcher = TelegramDispatcher(approval.tenant)
-    settings_obj = get_requests_messaging_gateway_settings(tenant=approval.tenant)
-    blocked, current_step = _project_investment_flow_flags(project_investment=approval.project_investment)
-    message_text = build_project_investment_approval_telegram_message(
-        project_investment=approval.project_investment,
-        approval=approval,
-        blocked_by_rejection=blocked,
-        current_pending_step=current_step,
-    )
-    message = dispatcher.send(
-        action=settings_obj.send_action,
-        recipient_id=approval.approver_recipient_id,
-        text=message_text,
-        buttons=_build_buttons(approval=approval) if include_buttons else [],
-        link=approval,
-        external_user_id=approval.approver_external_user_id,
-        approval_id=approval.id,
-        request_id=approval.project_investment_id,
-    )
-    return message is not None
-
-
 def refresh_project_investment_approval_messages(*, project_investment: ProjectInvestment) -> int:
     project_investment.refresh_from_db()
     blocked, current_step = _project_investment_flow_flags(project_investment=project_investment)
@@ -329,49 +303,25 @@ def create_approvals_for_project_investment(*, project_investment: ProjectInvest
 
 
 def dispatch_pending_project_investment_approvals(*, project_investment: ProjectInvestment) -> int:
-    pending_step = (
-        ProjectInvestmentApproval.objects.filter(
-            tenant=project_investment.tenant,
-            project_investment=project_investment,
-            decision=ProjectInvestmentApproval.DECISION_PENDING,
-        ).aggregate(value=Min("step"))["value"]
-    )
-    if pending_step is None:
-        return 0
-    rows = list(
-        ProjectInvestmentApproval.objects.filter(
-            tenant=project_investment.tenant,
-            project_investment=project_investment,
-            step=pending_step,
-            decision=ProjectInvestmentApproval.DECISION_PENDING,
-            # Уже отправленные карточки обновляет refresh_*; повторная отправка = дубль у согласующего.
-            telegram_message__isnull=True,
-        ).select_related("project_investment", "tenant")
-    )
-    any_notification_finalized = False
-    for row in rows:
-        if row.step_type == InvestmentProjectApprovalConfigStep.STEP_TYPE_NOTIFICATION:
-            ok = _dispatch_approval_message(approval=row, include_buttons=False)
-            if ok:
-                now = timezone.now()
-                updated = ProjectInvestmentApproval.objects.filter(
-                    pk=row.pk,
-                    decision=ProjectInvestmentApproval.DECISION_PENDING,
-                ).update(
-                    decision=ProjectInvestmentApproval.DECISION_APPROVED,
-                    decided_at=now,
-                )
-                if updated:
-                    any_notification_finalized = True
-        else:
-            _dispatch_approval_message(approval=row, include_buttons=True)
-    if any_notification_finalized:
-        return route_project_investment_approvals(project_investment=project_investment)
-    return len(rows)
+    """Send the unsent cards of the current step; returns how many went out at once.
+
+    Blocks on the gateway: never call it inside transaction.atomic(). The routing sends the cards
+    after commit (``route_project_investment_approvals``).
+    """
+    from apps.modules.investments.approval_card_flow import PROJECT_INVESTMENT_FLOW, dispatch_pending_cards
+
+    return dispatch_pending_cards(flow=PROJECT_INVESTMENT_FLOW, parent=project_investment)
 
 
 @notifies_approvals_changed(project_investment_ref)
 def route_project_investment_approvals(*, project_investment: ProjectInvestment) -> int:
+    """Refresh the sent cards and move the chain on: finish it, or send the cards of the current step.
+
+    The cards go out after commit, so a rolled-back decision sends nothing. Returns the number of
+    cards of the current step that wait to be sent.
+    """
+    from apps.modules.investments.approval_card_flow import PROJECT_INVESTMENT_FLOW, schedule_cards_dispatch
+
     refresh_project_investment_approval_messages(project_investment=project_investment)
     pending = ProjectInvestmentApproval.objects.filter(
         tenant=project_investment.tenant,
@@ -406,7 +356,7 @@ def route_project_investment_approvals(*, project_investment: ProjectInvestment)
                 project_investment.confirmed = False
                 raise
         return 0
-    return dispatch_pending_project_investment_approvals(project_investment=project_investment)
+    return schedule_cards_dispatch(flow=PROJECT_INVESTMENT_FLOW, parent=project_investment)
 
 
 def reject_remaining_pending_project_investment_approvals(*, project_investment: ProjectInvestment) -> int:
@@ -433,6 +383,10 @@ def confirm_project_investment_approval_by_id(
     comment: str = "",
 ) -> InvestmentProjectApprovalDecisionResult:
     with transaction.atomic():
+        # Parent first, then the approval: the lock order of the dispatch and the card binders.
+        ProjectInvestment.objects.select_for_update(of=("self",)).filter(
+            approvals__id=approval_id, tenant=tenant
+        ).first()
         approval = (
             ProjectInvestmentApproval.objects.select_for_update()
             .select_related("project_investment", "approver_user", "tenant")
@@ -476,8 +430,10 @@ def confirm_project_investment_approval_by_id(
             reject_remaining_pending_project_investment_approvals(project_investment=approval.project_investment)
 
         route_project_investment_approvals(project_investment=approval.project_investment)
-        approval.project_investment.refresh_from_db()
-        return InvestmentProjectApprovalDecisionResult(
-            approval=approval,
-            project_investment=approval.project_investment,
-        )
+
+    # After commit: a delivered notification step may have finished the chain in the on_commit hooks.
+    approval.project_investment.refresh_from_db()
+    return InvestmentProjectApprovalDecisionResult(
+        approval=approval,
+        project_investment=approval.project_investment,
+    )

@@ -7,9 +7,10 @@ from django.test import override_settings
 from rest_framework.test import APITestCase
 
 from apps.modules.cash_withdrawals import formatter
-from apps.modules.cash_withdrawals.fixtures import GATEWAY_PATH, CashWithdrawalFixtures, gateway_ok
+from apps.modules.cash_withdrawals.fixtures import CashWithdrawalFixtures, gateway_ok
 from apps.modules.cash_withdrawals.models import CashWithdrawalMessage, CashWithdrawalReceipt, CashWithdrawalRule
 from apps.modules.cashier.models import CashRevenue
+from apps.modules.telegram_approvals.fixtures import patch_gateway
 from apps.modules.telegram_approvals.models import TelegramMessage
 from apps.modules.wallets.models import CashRegister, Wallet
 from apps.tenants.models import TenantMembership
@@ -48,7 +49,7 @@ class ReceiptCallbackTests(CashWithdrawalFixtures, APITestCase):
             HTTP_HOST=self.host,
         )
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_confirmer_press_creates_revenue_and_updates_card(self, gw):
         gw.side_effect = gateway_ok()
         with self.captureOnCommitCallbacks(execute=True):
@@ -74,7 +75,7 @@ class ReceiptCallbackTests(CashWithdrawalFixtures, APITestCase):
         self.n8n_handler.assert_called_once()
         self.assertEqual(self.n8n_handler.call_args.kwargs["receipt"].pk, self.receipt.pk)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_revenue_source_year_is_tashkent_year(self, gw):
         # Production: cashier_cashrevenue.source_year is NOT NULL, so source_year=None made every
         # confirm fail with IntegrityError (receipt for request #8666 stayed pending).
@@ -87,7 +88,7 @@ class ReceiptCallbackTests(CashWithdrawalFixtures, APITestCase):
         self.receipt.refresh_from_db()
         self.assertEqual(self.receipt.cash_revenue.source_year, 2027)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_confirmer_matched_by_telegram_chat_id(self, gw):
         gw.side_effect = gateway_ok()
         self.cashier.telegram_from_id = None
@@ -100,7 +101,7 @@ class ReceiptCallbackTests(CashWithdrawalFixtures, APITestCase):
         self.assertEqual(self.receipt.confirmed_by_id, self.cashier.id)
         self.assertTrue(CashRevenue.objects.filter(pk=self.receipt.cash_revenue_id).exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_outsider_press_is_denied(self, gw):
         gw.side_effect = gateway_ok()
         with self.captureOnCommitCallbacks(execute=True):
@@ -110,7 +111,7 @@ class ReceiptCallbackTests(CashWithdrawalFixtures, APITestCase):
         self.assertEqual(gw.call_args.kwargs["payload"]["text"], "Нет прав на подтверждение.")
         self.n8n_handler.assert_not_called()
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_deactivated_member_is_denied(self, gw):
         gw.side_effect = gateway_ok()
         TenantMembership.objects.filter(tenant=self.tenant, user=self.cashier).update(is_active=False)
@@ -118,14 +119,14 @@ class ReceiptCallbackTests(CashWithdrawalFixtures, APITestCase):
         self.assertEqual(res.status_code, 403)
         self.assertFalse(CashRevenue.objects.exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_garbage_user_id_is_denied_not_500(self, gw):
         gw.side_effect = gateway_ok()
         self.assertEqual(self._press("abc").status_code, 403)
         self.assertEqual(self._press("").status_code, 400)  # MessagingGatewayCallbackSerializer: user_id required
         self.assertFalse(CashRevenue.objects.exists())
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_second_press_creates_no_second_revenue(self, gw):
         gw.side_effect = gateway_ok()
         with self.captureOnCommitCallbacks(execute=True):
@@ -138,7 +139,7 @@ class ReceiptCallbackTests(CashWithdrawalFixtures, APITestCase):
         self.assertEqual(self.receipt.confirmed_by_id, self.cashier.id)
         self.assertEqual(self.n8n_handler.call_count, 1)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_revenue_goes_to_receipt_wallet_even_if_rule_changed(self, gw):
         gw.side_effect = gateway_ok()
         other_reg = CashRegister.objects.create(tenant=self.tenant, currency="UZS", name="Сейф")
@@ -150,7 +151,7 @@ class ReceiptCallbackTests(CashWithdrawalFixtures, APITestCase):
             self._press(self.cashier.telegram_from_id)
         self.assertEqual(CashRevenue.objects.get().wallet_id, self.wallet.id)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_press_still_works_when_config_disabled(self, gw):
         gw.side_effect = gateway_ok()
         self.config.is_active = False
@@ -159,7 +160,7 @@ class ReceiptCallbackTests(CashWithdrawalFixtures, APITestCase):
             res = self._press(self.cashier.telegram_from_id)
         self.assertEqual(res.status_code, 201)
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_confirm_failure_replies_and_keeps_receipt_pending(self, gw):
         # Production: a lagging cashier id sequence made the CashRevenue insert hit a taken pk,
         # and the confirmer's press ended as a silent 500 — no reply, no income.
@@ -180,6 +181,6 @@ class ReceiptCallbackTests(CashWithdrawalFixtures, APITestCase):
         self.assertEqual(reply["recipient_id"], "-100500")
         self.n8n_handler.assert_not_called()
 
-    @patch(GATEWAY_PATH)
+    @patch_gateway()
     def test_unknown_receipt_is_404(self, gw):
         self.assertEqual(self._press(self.cashier.telegram_from_id, receipt_id=999999).status_code, 404)
