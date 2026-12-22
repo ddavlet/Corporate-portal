@@ -1,0 +1,33 @@
+name: Deploy Scripts Tests
+
+on:
+  pull_request:
+    branches:
+      - main
+      - "dev/**"
+      - "fix/**"
+    paths:
+      - "deploy.sh"
+      - "rollback.sh"
+      - "Makefile"
+      - "docker-compose.yml"
+      - "scripts/release_state.sh"
+      - "scripts/test_rollback.sh"
+      - ".github/workflows/deploy-scripts-tests.yml"
+  workflow_dispatch:
+
+jobs:
+  rollback:
+    name: deploy and rollback on stubs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Syntax
+        run: |
+          for f in deploy.sh rollback.sh scripts/release_state.sh scripts/test_rollback.sh; do bash -n "$f"; done
+
+      - name: Run tests
+        run: bash scripts/test_rollback.sh

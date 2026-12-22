@@ -230,7 +230,8 @@ Do not create new worktrees manually — use the existing slots only.
 | `make deploy DEPLOY_TEST_PATH=apps.modules.requests.tests` | Deploy with targeted tests |
 | `make makemigrations` | Generate migrations on the server, download locally |
 | `make showmigrations` | Show migration status on the server |
-| `make rollback` | Revert to the previous Docker image (~10 second recovery) |
+| `make rollback` | Return code and images to the previous release (the database is not rolled back) |
+| `make rollback ALLOW_MIGRATIONS=1` | Same, even if migrations were added after that release |
 | `make backup-db` | Create a gzipped database backup |
 | `make local-up` | Start the local Docker Compose stack |
 | `make local-down` | Stop the local stack |
@@ -273,16 +274,34 @@ make deploy
 
 The `deploy.sh` script on the server:
 1. Pulls latest `main` from GitHub
-2. Builds Docker images for `backend_v2`, `frontend_v2`, and `tg-gateway`
-3. Runs `python manage.py migrate`
-4. Restarts services with `docker compose up -d --no-deps`
-5. Runs post-deploy test suite against the live container
+2. Saves the running release as the rollback point (commit + images)
+3. Builds Docker images for `backend_v2`, `backend_cron`, `frontend_v2`, and `tg-gateway`
+4. Restarts `backend_v2` and runs `python manage.py migrate`
+5. Restarts the other services with `docker compose up -d --no-deps`
+6. Waits for `backend_v2` to answer, records the new release and removes the images it displaced; if there is no
+   answer, the release is not recorded, tests are skipped and the deploy exits with an error
+7. Runs post-deploy test suite against the live container
 
-**Emergency rollback** (reverts to previous Docker image in ~10 seconds):
+**Emergency rollback** (`rollback.sh` on the server, takes as long as a `backend_v2` restart):
 
 ```bash
 make rollback
 ```
+
+- Returns the commit and the images of `backend_v2`, `backend_cron` and `frontend_v2` together: backend code is
+  bind-mounted, so an image alone would not bring the old code back. `tg-gateway` is not touched.
+- Refuses, changing nothing, when there is no saved release, an image is missing, the server checkout has
+  uncommitted changes, or a deploy is running.
+- Refuses when migrations were added after the saved release and lists them: they may already be applied, and the
+  database is not rolled back. If the old code can work with it, run `make rollback ALLOW_MIGRATIONS=1`; otherwise fix forward.
+- Only one previous release is kept (`refs/deploy/previous` in the server's git, image tags `:previous`).
+  Redeploying the same commit does not replace it.
+- After a rollback the server is on a detached commit; the next `make deploy` returns it to `main` (until then
+  `make test` fails on `git pull`). Revert or fix the bad change in `main` first, otherwise that deploy brings it
+  back.
+- Changes to `deploy.sh` take effect from the deploy after the one that delivers them, so the first rollback point
+  appears on the next deploy that brings a new commit (a repeat of the same commit saves none). Do not run `make test` between those two: it pulls code on the server, and the
+  recorded commit would not match the running images.
 
 ### Production services
 

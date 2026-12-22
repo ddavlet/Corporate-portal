@@ -81,7 +81,8 @@ help:
 	@echo "  make local-down      — остановить локальный compose (без удаления volumes)"
 	@echo "  make local-logs      — логи локального compose"
 	@echo "  make test_local      — запустить комплексные тесты Telegram gateway локально"
-	@echo "  make rollback        — откатить production на предыдущий образ"
+	@echo "  make rollback        — вернуть production на предыдущий релиз (код + образы; база не откатывается)"
+	@echo "  make rollback ALLOW_MIGRATIONS=1 — то же самое, даже если после него были миграции"
 	@echo ""
 
 # ── 1. Отправить ветку в GitHub ───────────────────────────────────────────────
@@ -697,12 +698,13 @@ reconcile-telegram-deliveries:
 		$(if $(MAX_SECONDS),--max-seconds=$(MAX_SECONDS),)"
 
 # ── 8. Откат production ──────────────────────────────────────────────────────
+# Код + образы предыдущего деплоя (rollback.sh). ALLOW_MIGRATIONS=1 — откатить, даже если
+# после точки отката были миграции: база назад не возвращается.
 rollback:
-	@echo "⚠️  Откат production на предыдущий образ..."
+	@echo "⚠️  Откат production на предыдущий релиз..."
 	ssh $(SERVER) "cd $(REMOTE_DIR) && \
-		docker tag n8n-backend_v2:previous n8n-backend_v2:latest 2>/dev/null && \
-		docker tag n8n-frontend_v2:previous n8n-frontend_v2:latest 2>/dev/null && \
-		docker compose --env-file ./.env up -d --no-deps backend_v2 frontend_v2"
+		{ test -f rollback.sh || { echo '❌  На сервере ещё нет rollback.sh — он появится после make deploy, а точка отката — при следующем деплое с новым коммитом.' >&2; exit 1; }; } && \
+		ALLOW_MIGRATIONS=$(ALLOW_MIGRATIONS) bash rollback.sh"
 	@echo "✅  Откат выполнен."
 
 # ── 9. Локальный docker compose (docker-compose.local.yml) ────────────────
