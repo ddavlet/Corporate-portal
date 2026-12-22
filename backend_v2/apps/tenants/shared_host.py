@@ -33,7 +33,6 @@ SHARED_HOST_TENANTLESS_PREFIXES = (
     "/api/notifications/action-items/all",
     "/api/notifications/push",
     "/api/portal/config",
-    "/api/investments/public",
 )
 
 # Always reserved for tenant subdomains, in addition to the first label of PORTAL_SHARED_HOST.

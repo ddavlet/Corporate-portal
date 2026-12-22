@@ -13,7 +13,6 @@ from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.common.test_utils import list_results
-from apps.modules.investments.models import InvestPayoutScheduleShareLink
 from apps.modules.investments.views import InvestmentApprovalWebhookView
 from apps.modules.requests.models import Request
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
@@ -293,17 +292,8 @@ class SharedHostAnonymousPathsTests(SharedHostFixtureMixin, APITestCase):
             with self.subTest(header=header):
                 self.assertEqual(res.status_code, 400, res.content)
 
-    def test_public_payout_schedule_by_token(self):
-        link = InvestPayoutScheduleShareLink.objects.create(
-            tenant=self.delta, token="shared-host-public-token", created_by=self.outsider
-        )
-        for header, res in self._both("get", f"/api/investments/public/payout-schedule/{link.token}/"):
-            with self.subTest(header=header):
-                self.assertEqual(res.status_code, 200, res.content)
-                self.assertEqual(res.json()["filters"]["tenant_name"], "Delta")
-
-    def test_public_payout_schedule_unknown_token(self):
-        for header, res in self._both("get", "/api/investments/public/payout-schedule/nope/"):
+    def test_removed_public_payout_schedule_is_not_found(self):
+        for header, res in self._both("get", "/api/investments/public/payout-schedule/any-token/"):
             with self.subTest(header=header):
                 self.assertEqual(res.status_code, 404)
 

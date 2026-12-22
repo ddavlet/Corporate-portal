@@ -16,7 +16,6 @@ from apps.modules.investments.models import (
     InvestNotificationConfig,
     InvestPayoutNotificationLog,
     InvestPayoutSchedule,
-    InvestPayoutScheduleShareLink,
     InvestReportConfig,
     InvestReportDispatch,
     InvestReturn,
@@ -63,14 +62,6 @@ class ProjectInvestmentAdmin(admin.ModelAdmin):
     raw_id_fields = ("tenant", "created_by")
     exclude = _DEPRECATED_COMPANY_FIELDS
     date_hierarchy = "date"
-
-
-class InvestPayoutScheduleShareLinkAdmin(admin.ModelAdmin):
-    list_display = ("id", "tenant", "paid_filter", "is_active", "created_at")
-    list_filter = ("tenant", "is_active", "paid_filter")
-    raw_id_fields = ("tenant", "created_by")
-    exclude = _DEPRECATED_COMPANY_FIELDS
-    readonly_fields = ("token",)
 
 
 class InvestmentFormConfigAdmin(admin.ModelAdmin):
@@ -212,12 +203,6 @@ class InvestReportDispatchAdmin(admin.ModelAdmin):
 register_portal(InvestReturn, "Выплата", "Выплаты", InvestReturnAdmin)
 register_portal(InvestPayoutSchedule, "Расписание выплат", "Расписание выплат", InvestPayoutScheduleAdmin)
 register_portal(ProjectInvestment, "Заявка на вложение", "Заявки на вложение", ProjectInvestmentAdmin)
-register_portal(
-    InvestPayoutScheduleShareLink,
-    "Ссылка на график выплат",
-    "Ссылки на график выплат",
-    InvestPayoutScheduleShareLinkAdmin,
-)
 register_portal(InvestmentFormConfig, "Форма создания", "Форма создания", InvestmentFormConfigAdmin)
 register_portal(
     InvestmentFundingConfig,

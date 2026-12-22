@@ -7,6 +7,7 @@ _SKIP_UNREGISTERED = {
     "accounts.OtpChallenge",
     # DEPRECATED: invest companies are hidden from admin; the model is dropped at stage 2.
     "investments.InvestCompany",
+    "investments.InvestPayoutScheduleShareLink",  # DEPRECATED: public links removed, table kept
     "requests.UserRequestApproval",
     "tenants.TenantMembership",
     # Edited inline on the company card, like memberships.

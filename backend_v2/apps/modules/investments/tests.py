@@ -29,7 +29,6 @@ from apps.modules.investments.models import (
     InvestNotificationConfig,
     InvestPayoutNotificationLog,
     InvestPayoutSchedule,
-    InvestPayoutScheduleShareLink,
     InvestReturn,
     ProjectInvestment,
     ProjectInvestmentApproval,
@@ -40,7 +39,6 @@ from apps.modules.reports.pnl_builder import build_pnl_payload_from_db
 from apps.modules.reports.tests import full_backend_pnl_config
 from apps.modules.investments.serializers import (
     InvestPayoutScheduleSerializer,
-    InvestPayoutScheduleShareLinkSerializer,
     InvestReturnSerializer,
     ProjectInvestmentSerializer,
     ProjectInvestmentWithEquivalentsSerializer,
@@ -55,7 +53,6 @@ from apps.modules.investments.services import (
     usd_uzs_equivalents_or_none,
     usd_uzs_rate_and_date_on_or_before,
 )
-from apps.modules.investments.views import PublicInvestPayoutScheduleByTokenView
 from apps.tenants.models import Tenant
 from apps.modules.telegram_approvals.fixtures import (
     CONNECTION_LOST,
@@ -1029,99 +1026,6 @@ class ProjectInvestmentCompanyFieldIgnoredTests(TestCase):
         self.assertIsNone(obj.company_id)
 
 
-class InvestPayoutScheduleShareLinkTests(TestCase):
-    def setUp(self):
-        self.tenant = Tenant.objects.create(name="ShareTenant", subdomain="sharetenant", is_active=True)
-        self.user = User.objects.create_user(username="share-user", password="x")
-        self.paid_row = InvestPayoutSchedule.objects.create(
-            tenant=self.tenant,
-            payout_date=date(2026, 6, 6),
-            amount=Decimal("1500.00"),
-            currency="USD",
-            is_paid=True,
-            payment_amount=Decimal("1500.00"),
-            comment="Monthly 3%",
-            created_by=self.user,
-        )
-        InvestPayoutSchedule.objects.create(
-            tenant=self.tenant,
-            payout_date=date(2026, 7, 6),
-            amount=Decimal("1500.00"),
-            currency="USD",
-            is_paid=False,
-            payment_amount=Decimal("0.00"),
-            comment="Monthly 3%",
-            created_by=self.user,
-        )
-        InvestPayoutSchedule.objects.create(
-            tenant=self.tenant,
-            payout_date=date(2026, 8, 6),
-            amount=Decimal("1800.00"),
-            currency="USD",
-            is_paid=False,
-            payment_amount=Decimal("0.00"),
-            comment="Monthly 3%",
-            created_by=self.user,
-        )
-
-    def test_serializer_creates_token(self):
-        request = factory.post("/api/investments/payout-schedule-share-links/")
-        request.tenant = self.tenant
-        serializer = InvestPayoutScheduleShareLinkSerializer(
-            data={"company": 999999, "paid_filter": "paid"},
-            context={"request": request},
-        )
-        self.assertTrue(serializer.is_valid(), serializer.errors)
-        obj = serializer.save(tenant=self.tenant, created_by=self.user)
-        self.assertTrue(obj.token)
-        self.assertGreaterEqual(len(obj.token), 16)
-        self.assertIsNone(obj.company_id)
-        self.assertNotIn("company", InvestPayoutScheduleShareLinkSerializer(obj).data)
-
-    def test_public_token_view_applies_saved_filters(self):
-        link = InvestPayoutScheduleShareLink.objects.create(
-            tenant=self.tenant,
-            paid_filter=InvestPayoutScheduleShareLink.PaidFilter.PAID,
-            created_by=self.user,
-        )
-        view = PublicInvestPayoutScheduleByTokenView.as_view()
-        request = factory.get(f"/api/investments/public/payout-schedule/{link.token}/")
-        response = view(request, token=link.token)
-        self.assertEqual(response.status_code, 200)
-        rows = response.data["rows"]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["id"], self.paid_row.id)
-
-    def test_public_token_view_rejects_legacy_company_link(self):
-        # Legacy fixture (removed with the table at stage 2): a link limited to one company
-        # must not widen to the whole tenant schedule, so it answers 404 (fail-closed).
-        legacy_company = InvestCompany.objects.create(tenant=self.tenant, name="Syrop", created_by=self.user)
-        InvestPayoutSchedule.objects.filter(pk=self.paid_row.pk).update(company=legacy_company)
-        link = InvestPayoutScheduleShareLink.objects.create(
-            tenant=self.tenant,
-            company=legacy_company,
-            paid_filter=InvestPayoutScheduleShareLink.PaidFilter.ALL,
-            created_by=self.user,
-        )
-        view = PublicInvestPayoutScheduleByTokenView.as_view()
-        request = factory.get(f"/api/investments/public/payout-schedule/{link.token}/")
-        response = view(request, token=link.token)
-        self.assertEqual(response.status_code, 404)
-        self.assertNotIn("rows", response.data)
-
-    def test_public_token_view_rejects_inactive_link(self):
-        link = InvestPayoutScheduleShareLink.objects.create(
-            tenant=self.tenant,
-            paid_filter=InvestPayoutScheduleShareLink.PaidFilter.ALL,
-            is_active=False,
-            created_by=self.user,
-        )
-        view = PublicInvestPayoutScheduleByTokenView.as_view()
-        request = factory.get(f"/api/investments/public/payout-schedule/{link.token}/")
-        response = view(request, token=link.token)
-        self.assertEqual(response.status_code, 404)
-
-
 @override_settings(BASE_DOMAIN="example.com", ALLOWED_HOSTS=["*"])
 class InvestmentFormConfigApiTests(APITestCase):
     def setUp(self):
@@ -1292,16 +1196,13 @@ class InvestCompanyRemovalApiTests(APITestCase):
         self.assertNotIn("company", res.data)
         self.assertIsNone(ProjectInvestment.objects.get(pk=res.data["id"]).company_id)
 
-    def test_create_share_link_ignores_company(self):
-        res = self.client.post(
-            "/api/investments/payout-schedule-share-links/",
-            {"paid_filter": "all", "company": 5},
-            format="json",
-            HTTP_HOST=self.host,
-        )
-        self.assertEqual(res.status_code, 201, res.data)
-        self.assertNotIn("company", res.data)
-        self.assertIsNone(InvestPayoutScheduleShareLink.objects.get(pk=res.data["id"]).company_id)
+    def test_share_links_stub_is_empty_and_read_only(self):
+        url = "/api/investments/payout-schedule-share-links/"
+        res = self.client.get(url, HTTP_HOST=self.host)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), {"next": None, "previous": None, "results": []})
+        res = self.client.post(url, {"paid_filter": "all"}, format="json", HTTP_HOST=self.host)
+        self.assertEqual(res.status_code, 405)
 
     def test_companies_stub_returns_empty_cursor_page(self):
         res = self.client.get("/api/investments/companies/", HTTP_HOST=self.host)

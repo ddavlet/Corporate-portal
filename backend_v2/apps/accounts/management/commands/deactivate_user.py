@@ -7,8 +7,7 @@
   WebApp, OTP) ищет только активных участников компании;
 - telegram_chat_id / telegram_from_id очищаются — бот перестаёт узнавать человека
   (resolve_user_by_telegram_id не смотрит на is_active). Старые значения печатаются
-  в отчёте, чтобы при ошибке их можно было вернуть;
-- его публичные ссылки на график выплат инвестиций выключаются (is_active=False).
+  в отчёте, чтобы при ошибке их можно было вернуть.
 
 --apply отказывается что-либо менять, пока на человеке висят ожидающие согласования
 (заявки, выплаты инвестиций, вложения в проекты) или он ответственный за уведомления о
@@ -135,11 +134,6 @@ class Command(BaseCommand):
             self.stdout.write(f"    {m.tenant.subdomain}: {'активно' if m.is_active else 'неактивно'}")
         self.stdout.write(f"  роли ({len(roles)}): " + ", ".join(f"{r.tenant.subdomain}:{r.role}" for r in roles))
 
-        from apps.modules.investments.models import InvestPayoutScheduleShareLink
-
-        share_links = InvestPayoutScheduleShareLink.objects.filter(created_by=user, is_active=True)
-        self.stdout.write(f"Активных публичных ссылок на график выплат, созданных им: {share_links.count()}")
-
         blockers = apply_blockers(user)
         if blockers:
             self.stdout.write(
@@ -169,12 +163,10 @@ class Command(BaseCommand):
             locked.telegram_from_id = None
             locked.save(update_fields=["is_active", "telegram_chat_id", "telegram_from_id"])
             deactivated = TenantMembership.objects.filter(user=user, is_active=True).update(is_active=False)
-            links_off = share_links.update(is_active=False)
 
         self.stdout.write(
             self.style.SUCCESS(
                 f"Отключён: {user.username}. is_active=False, членств отключено: {deactivated}, "
-                f"ссылок на график выплат отключено: {links_off}, "
                 f"Telegram отвязан (был chat_id={old_chat_id}, from_id={old_from_id})."
             )
         )

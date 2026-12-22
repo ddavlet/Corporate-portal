@@ -11,7 +11,6 @@ vi.mock('../lib/api', () => ({
   getInvestmentFormConfig: () => Promise.resolve({ allowed_return_types: [], return_type_choices: [] }),
   getInvestNotificationConfig: () => Promise.resolve(null),
   getInvestPayoutSchedule: () => Promise.resolve([]),
-  getInvestPayoutScheduleShareLinks: () => Promise.resolve([]),
   getInvestReturns: () => getInvestReturnsMock(),
   getProjectInvestments: () => getProjectInvestmentsMock(),
 }))

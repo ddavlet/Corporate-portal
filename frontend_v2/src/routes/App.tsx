@@ -20,7 +20,6 @@ import {
   InvestmentsRoute,
   InvestReturnCreateRoute,
 } from '../ui/investments/InvestmentsRoute'
-import { PublicInvestmentsSchedulePage } from '../ui/PublicInvestmentsSchedulePage'
 import { ClientsDebtPage } from '../ui/ClientsDebtPage'
 import { BudgetsPage } from '../ui/BudgetsPage'
 import { ContractsPage } from '../ui/ContractsPage'
@@ -126,7 +125,6 @@ export function App() {
     <PwaUpdateBridge />
     <Routes>
       <Route path="/login" element={<LoginPage />} />
-      <Route path="/public/investments/schedule/:token" element={<PublicInvestmentsSchedulePage />} />
 
       <Route path="/tg/*" element={<TgWebAppLayout />}>
         <Route index element={<TgHomePage />} />
