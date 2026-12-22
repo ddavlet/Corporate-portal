@@ -581,7 +581,31 @@ class N8nApprovalImportSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         if self.instance is None and "approver_user" not in attrs:
             raise serializers.ValidationError({"approver_user": "This field is required."})
+        self._refuse_decision(attrs)
         return attrs
+
+    def _refuse_decision(self, attrs):
+        """A decision is made only by the approver (portal, Telegram) through confirm_approval_by_id.
+
+        The integration token names no approver, and a decision written here would skip the step
+        check, the payment guards and the request status. A decided row is a record of who decided
+        and at which step, so nothing in it changes. Repeating the stored values is allowed.
+        """
+        current_decision = self.instance.decision if self.instance else Approval.DECISION_PENDING
+        current_decided_at = self.instance.decided_at if self.instance else None
+        errors = {}
+        if attrs.get("decision", current_decision) != current_decision:
+            errors["decision"] = "Решение принимает согласующий в портале или Telegram, через интеграцию его изменить нельзя."
+        if attrs.get("decided_at", current_decided_at) != current_decided_at:
+            errors["decided_at"] = "Дату решения нельзя изменить через интеграцию."
+        if self.instance is not None and attrs.get("request", self.instance.request) != self.instance.request:
+            errors["request"] = "Согласование нельзя перенести в другую заявку."
+        if current_decision != Approval.DECISION_PENDING:
+            for name, value in attrs.items():
+                if name not in errors and value != getattr(self.instance, name):
+                    errors[name] = "Решение уже принято, согласование нельзя изменить."
+        if errors:
+            raise serializers.ValidationError(errors)
 
 
 TARGET_TO_MODULE = {

@@ -11,8 +11,9 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.modules.requests.models import Approval
+from apps.modules.requests.models import Approval, Request
 from apps.modules.requests.approval_workflow import ApprovalDecisionAlreadyMade, confirm_approval_by_id
+from apps.modules.telegram_approvals.binders import lock_request_and_approval
 from apps.modules.telegram_approvals.models import TelegramMessage, TelegramMessageHistory, TenantTelegramChat
 from apps.modules.telegram_approvals.serializers import MessagingGatewayCallbackSerializer, TenantTelegramChatSerializer
 from apps.modules.telegram_approvals.services import (
@@ -268,6 +269,75 @@ class TelegramApprovalWebhookView(APIView):
             return Response({"detail": result.get("detail") or "ignored"}, status=status.HTTP_202_ACCEPTED)
         return Response({"detail": "ok", "command": result.get("command")}, status=status.HTTP_200_OK)
 
+    @staticmethod
+    def _ensure_card_identity(*, approval: Approval, message_id: int | None, chat_id: str, from_id: int) -> None:
+        try:
+            ensure_callback_identity(
+                callback_message_id=message_id,
+                stored_message_id=approval.gateway_message_id,
+                callback_recipient_id=chat_id,
+                stored_recipient_id=approval.approver_recipient_id,
+                callback_external_user_id=from_id,
+                stored_external_user_id=approval.approver_external_user_id,
+                message_id_error="Callback message_id does not match stored approval message_id.",
+            )
+        except ValidationError:
+            logger.warning(
+                "messaging_gateway_webhook identity mismatch approval_id=%s callback_message_id=%s callback_recipient_id=%s callback_user_id=%s",
+                approval.id,
+                message_id,
+                chat_id,
+                from_id,
+            )
+            raise
+
+    def _lock_and_bind_pressed_card(
+        self, *, approval: Approval, message_id: int | None, chat_id: str, from_id: int
+    ) -> None:
+        """Lock the request, then the approval, and link the pressed card when no card is linked yet.
+
+        Runs in the caller's transaction. The card is read again under the lock: while this callback
+        waited, a binder could link this very message or a resend could replace it.
+        """
+        try:
+            _request_obj, locked = lock_request_and_approval(approval)
+        except (Request.DoesNotExist, Approval.DoesNotExist) as exc:
+            raise ValidationError({"approval_id": "Approval not found."}) from exc
+        self._ensure_card_identity(approval=locked, message_id=message_id, chat_id=chat_id, from_id=from_id)
+        if message_id is None or locked.telegram_message_id is not None:
+            return
+        locked.telegram_message = TelegramMessage.objects.create(
+            tenant=approval.request.tenant,
+            recipient_id=str(locked.approver_recipient_id or chat_id or ""),
+            external_user_id=locked.approver_external_user_id,
+            message_id=message_id,
+            sent_at=timezone.now(),
+        )
+        locked.save(update_fields=["telegram_message"])
+
+    def _drop_buttons_of_decided_card(
+        self, *, approval: Approval, message_id: int | None, chat_id: str, from_id: int
+    ) -> None:
+        """Remove the buttons of a card whose decision is already made.
+
+        Must be called outside a transaction: the gateway answers over HTTP. Errors are logged and
+        never raised, the caller still answers 409.
+        """
+        try:
+            with transaction.atomic():
+                # Fallback for rows where the approval message was not persisted.
+                self._lock_and_bind_pressed_card(
+                    approval=approval, message_id=message_id, chat_id=chat_id, from_id=from_id
+                )
+            approval.refresh_from_db()
+            approval.request.refresh_from_db()
+            deactivate_approval_message_buttons(approval=approval, request_context=approval.request)
+        except Exception:
+            logger.exception(
+                "messaging_gateway_webhook: buttons of a decided card were not removed approval_id=%s",
+                approval.id,
+            )
+
     def post(self, request):
         if request.data.get("event") == "message":
             from apps.modules.ai_assistant.events import handle_message_event
@@ -351,25 +421,7 @@ class TelegramApprovalWebhookView(APIView):
         if approval is None:
             logger.warning("messaging_gateway_webhook unknown approval_id=%s", approval_id)
             raise ValidationError({"approval_id": "Approval not found."})
-        try:
-            ensure_callback_identity(
-                callback_message_id=message_id,
-                stored_message_id=approval.gateway_message_id,
-                callback_recipient_id=chat_id,
-                stored_recipient_id=approval.approver_recipient_id,
-                callback_external_user_id=from_id,
-                stored_external_user_id=approval.approver_external_user_id,
-                message_id_error="Callback message_id does not match stored approval message_id.",
-            )
-        except ValidationError:
-            logger.warning(
-                "messaging_gateway_webhook identity mismatch approval_id=%s callback_message_id=%s callback_recipient_id=%s callback_user_id=%s",
-                approval_id,
-                message_id,
-                chat_id,
-                from_id,
-            )
-            raise
+        self._ensure_card_identity(approval=approval, message_id=message_id, chat_id=chat_id, from_id=from_id)
 
         tenant: Tenant = approval.request.tenant
         # Сохранённые в строке Telegram-ID остаются после отключения пользователя: проверяем
@@ -383,18 +435,11 @@ class TelegramApprovalWebhookView(APIView):
             )
             ensure_active_tenant_actor(user=approval.approver_user, tenant=tenant)
 
-        with transaction.atomic():
-            if message_id is not None and approval.telegram_message_id is None:
-                tg_message = TelegramMessage.objects.create(
-                    tenant=tenant,
-                    recipient_id=str(approval.approver_recipient_id or chat_id or ""),
-                    external_user_id=approval.approver_external_user_id,
-                    message_id=message_id,
-                    sent_at=timezone.now(),
+        try:
+            with transaction.atomic():
+                self._lock_and_bind_pressed_card(
+                    approval=approval, message_id=message_id, chat_id=chat_id, from_id=from_id
                 )
-                approval.telegram_message = tg_message
-                approval.save(update_fields=["telegram_message"])
-            try:
                 confirm_approval_by_id(
                     tenant=tenant,
                     approval_id=approval.id,
@@ -403,41 +448,27 @@ class TelegramApprovalWebhookView(APIView):
                     approver_external_user_id=from_id,
                     decision=decision,
                 )
-            except ApprovalDecisionAlreadyMade:
-                logger.info(
-                    "messaging_gateway_webhook duplicate decision approval_id=%s request_id=%s",
-                    approval.id,
-                    approval.request_id,
-                )
-                approval.refresh_from_db()
-                approval.request.refresh_from_db()
-                updated = deactivate_approval_message_buttons(
-                    approval=approval,
-                    request_context=approval.request,
-                )
-                if not updated and message_id and approval.telegram_message_id is None:
-                    # Fallback for legacy rows where the approval message was not persisted
-                    tg_message = TelegramMessage.objects.create(
-                        tenant=tenant,
-                        recipient_id=str(approval.approver_recipient_id or chat_id or ""),
-                        external_user_id=approval.approver_external_user_id,
-                        message_id=message_id,
-                        sent_at=timezone.now(),
-                    )
-                    approval.telegram_message = tg_message
-                    approval.save(update_fields=["telegram_message"])
-                    deactivate_approval_message_buttons(approval=approval, request_context=approval.request)
-                raise
-            except ValidationError as exc:
-                # Решение невозможно (этап не активен, выплату ведёт модуль, заявка собрана во вложение):
-                # ответ 400 с причиной, решение не сохранено.
-                logger.warning(
-                    "messaging_gateway_webhook decision not allowed approval_id=%s request_id=%s detail=%s",
-                    approval.id,
-                    approval.request_id,
-                    exc.detail,
-                )
-                raise
+        except ApprovalDecisionAlreadyMade:
+            logger.info(
+                "messaging_gateway_webhook duplicate decision approval_id=%s request_id=%s",
+                approval.id,
+                approval.request_id,
+            )
+            # The transaction above is rolled back and its locks are released: gateway HTTP is safe here.
+            self._drop_buttons_of_decided_card(
+                approval=approval, message_id=message_id, chat_id=chat_id, from_id=from_id
+            )
+            raise
+        except ValidationError as exc:
+            # Решение невозможно (этап не активен, выплату ведёт модуль, заявка собрана во вложение):
+            # ответ 400 с причиной, решение не сохранено.
+            logger.warning(
+                "messaging_gateway_webhook decision not allowed approval_id=%s request_id=%s detail=%s",
+                approval.id,
+                approval.request_id,
+                exc.detail,
+            )
+            raise
 
         logger.info(
             "messaging_gateway_webhook processed approval_id=%s request_id=%s tenant_id=%s decision=%s",
