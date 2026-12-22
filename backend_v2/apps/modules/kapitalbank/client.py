@@ -9,7 +9,8 @@ expires, so the bank checks the password about once a day per login instead of i
 
 Login is fail-closed, so one bad password never turns into a series of attempts (16.12.2026 the bank
 locked all logins after 5 wrong attempts sent within a second):
-- any refusal of the login (an error code or HTTP 4xx from APILogin; AUTH_ERROR_CODES anywhere) raises
+- any refusal of the login (an error code or HTTP 4xx from APILogin; AUTH_ERROR_CODES anywhere, but a
+  60600 on a request with a sid only when its text names the login or password) raises
   KapitalbankAuthError: the callers pause the connection;
 - a login that failed without the bank's verdict (network, HTTP 5xx, no sid) raises KapitalbankLoginError;
 - either kills the client: every later call raises the same error without a request; a client never
@@ -45,6 +46,10 @@ MAX_LOGINS = 2  # per client (one run): the first login and one renewal after 60
 # заблокирована" (seen in production, not in the docs); 61002 IP not in the bank's white list,
 # 61004 SMS code required (each such call sends an SMS to the owner's phone).
 AUTH_ERROR_CODES = frozenset({60600, 61003, 60103, 61002, 61004})
+# 60600 is also the bank's catch-all "Что-то пошло не так": on a request with a sid (no password in
+# it) only a text about the login or password is a refusal, anything else is a failure of that request.
+_AMBIGUOUS_CODE = 60600
+_CREDENTIAL_WORDS = ("логин", "парол")
 _LOGIN_METHOD = "APILogin"
 # HTTP answers of APILogin that say nothing about the credentials (no such path, timeout, rate limit):
 # the client is dead for the run, but the connection is not paused.
@@ -69,7 +74,7 @@ class KapitalbankStop(KapitalbankError):
 
 
 class KapitalbankAuthError(KapitalbankStop):
-    """The bank refused the login (AUTH_ERROR_CODES anywhere, any error code or HTTP 4xx of APILogin):
+    """The bank refused the login (see _is_login_refusal; any error code or HTTP 4xx of APILogin):
     stop every request of this login until the owner checks the password and lifts the pause."""
 
 
@@ -222,6 +227,14 @@ def _result_list(payload: dict) -> list[dict]:
     return [row for row in result if isinstance(row, dict)] if isinstance(result, list) else []
 
 
+def _is_login_refusal(method: str, code: object, message: str) -> bool:
+    if code not in AUTH_ERROR_CODES:
+        return False
+    if method == _LOGIN_METHOD or code != _AMBIGUOUS_CODE:
+        return True
+    return any(word in message.lower() for word in _CREDENTIAL_WORDS)
+
+
 class KapitalbankClient:
     def __init__(
         self,
@@ -281,9 +294,10 @@ class KapitalbankClient:
                 code = error.get("code")
                 if code != 0:
                     logger.warning("kapitalbank %s %s error code %s", method, log_ctx, code)
-                    if code in AUTH_ERROR_CODES:
-                        raise self._dead(KapitalbankAuthError(code, _s(error.get("message"))))
-                    raise KapitalbankError(code, _s(error.get("message")))
+                    message = _s(error.get("message"))
+                    if _is_login_refusal(method, code, message):
+                        raise self._dead(KapitalbankAuthError(code, message))
+                    raise KapitalbankError(code, message)
             return payload
         assert last is not None
         raise last

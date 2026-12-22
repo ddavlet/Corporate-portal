@@ -228,6 +228,38 @@ class KapitalbankClientTests(SimpleTestCase):
                 self.assertNotIn("p:a@ss", str(ctx.exception))
                 self.assertNotIn("IB#user", str(ctx.exception))
 
+    def test_general_failure_60600_of_a_request_is_not_a_login_refusal(self):
+        # 22.12.2026: one such answer to GetDoc1C on a live session paused a working connection.
+        general = {"error": {"code": 60600, "message": "[8DF605DD63325CC-00000-2C73] Что-то пошло не так."}}
+        session = _BankSession([_resp(general), STATEMENT_JSON])
+        client = _client(session)
+        with self.assertRaises(KapitalbankError) as ctx:
+            client.get_statement(account_no=ACCOUNT_1, branch=MFO, day=date(2026, 2, 24))
+        self.assertNotIsInstance(ctx.exception, KapitalbankAuthError)
+        self.assertEqual(ctx.exception.code, 60600)
+        self.assertIsNone(client.stopped)
+        st = client.get_statement(account_no=ACCOUNT_2, branch=MFO, day=date(2026, 2, 24))
+        self.assertEqual(len(st.docs), 2)
+        self.assertEqual(session.methods(), ["APILogin", "GetDoc1C", "GetDoc1C"])
+
+    def test_wrong_password_60600_of_a_request_is_a_refusal(self):
+        # The text of 16.12.2026: the same code, but it names the login and password.
+        session = _BankSession({"error": {"code": 60600, "message": "Не верный логин или пароль"}})
+        client = _client(session)
+        for _ in range(3):
+            with self.assertRaises(KapitalbankAuthError):
+                client.get_statement(account_no=ACCOUNT_1, branch=MFO, day=date(2026, 2, 24))
+        self.assertEqual(session.methods(), ["APILogin", "GetDoc1C"])
+
+    def test_general_failure_60600_of_the_login_is_a_refusal(self):
+        general = {"error": {"code": 60600, "message": "Что-то пошло не так."}, "result": None}
+        session = _BankSession(STATEMENT_JSON, login=general)
+        client = _client(session)
+        for _ in range(3):
+            with self.assertRaises(KapitalbankAuthError):
+                client.get_statement(account_no=ACCOUNT_1, branch=MFO, day=date(2026, 2, 24))
+        self.assertEqual(session.methods(), ["APILogin"])
+
     def test_refused_apilogin_is_sent_once(self):
         # Fail-closed: any error code or HTTP 4xx of the login is a refusal, known code or not
         # (404, 408 and 429 say nothing about the password: see the next test).
