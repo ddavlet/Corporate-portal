@@ -11,6 +11,9 @@ import logging
 from collections.abc import Callable, Coroutine
 from typing import Any
 
+from ..actions.callbacks import CardButtons
+from ..actions.cards import CALLBACK
+from ..actions.catalog import title_of
 from ..agent.budget import Budget, dollars
 from ..agent.queue import TurnQueue
 from ..portal.oauth import LoginError, PortalAuth
@@ -69,6 +72,7 @@ class Dispatcher:
         budget: Budget,
         auth: PortalAuth,
         login_returns: LoginReturns,
+        cards: CardButtons,
     ) -> None:
         self._db = db
         self._api = api
@@ -79,6 +83,7 @@ class Dispatcher:
         self._budget = budget
         self._auth = auth
         self._login_returns = login_returns
+        self._cards = cards
         self._wake = asyncio.Event()
         self._tasks: set[asyncio.Task[None]] = set()
         self._commands: dict[str, Callable[[int, int | None], list[After]]] = {
@@ -204,6 +209,10 @@ class Dispatcher:
             answer = self._raise_budget(argument)
         elif action == "login":
             after.extend(self._on_login(update_id, topic_id))
+        elif action == CALLBACK:
+            answer, job = self._cards.handle(query, argument)
+            if job is not None:
+                after.append(lambda: self._spawn(job()))
         else:
             answer = "Кнопка устарела"
         after.append(lambda: self._spawn(self._answer_button(str(query["id"]), answer)))
@@ -234,15 +243,25 @@ class Dispatcher:
         return []
 
     def _on_news(self, update_id: int, topic_id: int | None) -> list[After]:
-        actions = self._db.all("SELECT company, tool, state FROM actions ORDER BY id DESC LIMIT 5")
-        states = {"done": "выполнено", "failed": "не выполнено", "cancelled": "отменено", "unknown": "итог неизвестен"}
+        actions = self._db.all(
+            "SELECT company, tool, state FROM actions WHERE id IN (SELECT MAX(id) FROM actions "
+            "WHERE COALESCE(outcome, '') NOT IN ('other_variant', 'stale_variant') GROUP BY variant_group) "
+            "ORDER BY id DESC LIMIT 5"
+        )
+        states = {
+            "executing": "выполняется",
+            "done": "выполнено",
+            "failed": "не выполнено",
+            "cancelled": "отменено",
+            "unknown": "итог неизвестен",
+        }
         lines = [f"**Что нового**\nПунктов на решение: {len(self._open_decisions())}."]
         waiting = self._db.one("SELECT count(*) AS n FROM turns WHERE state IN ('queued', 'running', 'paused')")
         if waiting and waiting["n"]:
             lines.append(f"Вопросов без ответа: {waiting['n']}.")
         if actions:
             lines.append("Последние действия:")
-            lines += [f"• {row['company']}: {row['tool']}, {states.get(row['state'], 'ждёт решения')}" for row in actions]
+            lines += [f"• {row['company']}: {title_of(row['tool'])}, {states.get(row['state'], 'ждёт решения')}" for row in actions]
         else:
             lines.append("Действий в портале ещё не было.")
         self._reply(update_id, topic_id, note("\n".join(lines)))
@@ -261,11 +280,11 @@ class Dispatcher:
 
     def _open_decisions(self) -> list[str]:
         rows = self._db.all(
-            "SELECT company || ': ' || title AS title FROM decision_items WHERE closed_at IS NULL "
-            "UNION ALL SELECT a.company || ': ' || a.tool FROM cards c JOIN actions a ON a.id = c.action_id "
+            "SELECT company, title, NULL AS tool FROM decision_items WHERE closed_at IS NULL "
+            "UNION ALL SELECT a.company, NULL, a.tool FROM cards c JOIN actions a ON a.id = c.action_id "
             "WHERE c.closed_at IS NULL"
         )
-        return [row["title"] for row in rows]
+        return [f"{row['company']}: {row['title'] or title_of(row['tool'])}" for row in rows]
 
     def _on_settings(self, update_id: int, topic_id: int | None) -> list[After]:
         spending = self._budget.spending()

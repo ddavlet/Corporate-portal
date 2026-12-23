@@ -273,6 +273,19 @@ def _size(text: str) -> int:
     return max(text_length(text), text_length(_plain_inline(text)))
 
 
+def size_of(blocks: Iterable[Block]) -> int:
+    """Length of the blocks in one message, in the longest form."""
+    return sum(_size(_flat(block)) + 2 for block in blocks)
+
+
+def clip(text: str, limit: int) -> str:
+    """The beginning of a marked text that fits into `limit` in every form."""
+    if _size(text) <= limit:
+        return text
+    head = _cut(text, max(limit - 1, 1))[0]
+    return f"{head if _size(head) < limit else _cut(head, max(limit // 2, 1))[0]}…"
+
+
 def _pieces(block: Block, limit: int) -> list[Block]:
     if _size(_flat(block)) <= limit:
         return [block]

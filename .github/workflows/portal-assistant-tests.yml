@@ -12,7 +12,8 @@ on:
       # Read by the tests of the compose contract and of the portal action names.
       - "Makefile"
       - ".env.example"
-      - "backend_v2/apps/mcp_server/models.py"
+      - "backend_v2/apps/mcp_server/**"
+      - "backend_v2/apps/modules/requests/admin_*.py"
   workflow_dispatch:
 
 jobs:

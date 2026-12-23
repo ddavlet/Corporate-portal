@@ -1,14 +1,17 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import httpx2
 import pytest
+from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS
 
 from fakes import FakeTools, reading, writing
 from portal_assistant.portal import mcp_client
-from portal_assistant.portal.mcp_client import RESULT_LIMIT, RemoteTools, ToolsUnavailable
-from portal_assistant.portal.oauth import LoginRequired
+from portal_assistant.portal.mcp_client import RESULT_LIMIT, RemoteTools, ToolResult, ToolSpec, ToolsUnavailable
+from portal_assistant.portal.oauth import LoginRequired, PortalUnreachable
 from portal_assistant.portal.tool_registry import ToolRegistry
 
 
@@ -17,12 +20,27 @@ def names(snapshot):
 
 
 async def test_only_reading_tools_are_offered(db):
-    portal = FakeTools(writing("reject_request"), reading("list_requests"), reading("notify_me"), reading("get_request"))
+    portal = FakeTools(writing("drop_company"), reading("list_requests"), reading("notify_me"), reading("get_request"))
     # postgres-mcp gives no hints at all.
     sql = FakeTools(writing("execute_sql"), writing("list_schemas"), writing("analyze_db_health"), writing("new_tool"))
     snapshot = await ToolRegistry(db, portal, {"portal_db": sql}).snapshot()
     assert names(snapshot) == ["get_request", "list_requests", "portal_db__execute_sql", "portal_db__list_schemas"]
     assert snapshot.missing == ()
+
+
+async def test_saved_lists_answer_after_a_restart(db):
+    """An old epoch goes on before the first snapshot of the new process."""
+    required = ToolSpec("add_request_comment", "writes", {"type": "object", "required": ["body"]})
+    portal = FakeTools(reading("list_requests"), writing("drop_company"), required)
+    sql = FakeTools(writing("list_schemas"))
+    await ToolRegistry(db, portal, {"portal_db": sql}).snapshot()
+    registry = ToolRegistry(db, FakeTools(), {"portal_db": FakeTools()})
+    offered = {"list_requests", "drop_company", "portal_db__list_schemas", "gone"}
+    assert registry.is_allowed("list_requests", offered)
+    assert registry.is_allowed("portal_db__list_schemas", offered)
+    assert not registry.is_allowed("drop_company", offered)
+    assert not registry.is_allowed("gone", offered)
+    assert registry.required("add_request_comment") == ["body"]
 
 
 async def test_call_is_allowed_only_for_offered_reading_tools(db):
@@ -33,6 +51,10 @@ async def test_call_is_allowed_only_for_offered_reading_tools(db):
     assert not registry.is_allowed("reject_request", offered)
     assert not registry.is_allowed("notify_me", offered)
     assert not registry.is_allowed("invented", offered)
+    # A writing tool of the table only makes a card.
+    assert registry.is_action("reject_request", offered)
+    assert not registry.is_action("delete_request", offered)
+    assert not registry.is_action("list_requests", offered)
     # The tool has become a writing one since the epoch was opened.
     portal.specs = [writing("list_requests")]
     await registry.snapshot()
@@ -135,6 +157,59 @@ async def test_unavailable_server_is_a_result_not_a_crash(error, expected):
     assert "password" not in result.text
     with pytest.raises(ToolsUnavailable):
         await remote(error=error).list_tools()
+
+
+def failing(error):
+    async def call_tool(name, arguments):
+        raise error
+
+    return SimpleNamespace(call_tool=call_tool)
+
+
+def http_status(code):
+    request = httpx2.Request("POST", "https://app.kolberg.uz/mcp")
+    return httpx2.HTTPStatusError("refused", request=request, response=httpx2.Response(code, request=request))
+
+
+@pytest.mark.parametrize("error", [LoginRequired(), PortalUnreachable(), httpx2.ConnectError("no route")])
+async def test_failure_before_sending_has_a_known_outcome(error):
+    result = await remote(error=error).call_tool("t", {})
+    assert (result.is_outage, result.is_unknown) == (True, False)
+
+
+@pytest.mark.parametrize(
+    ("error", "is_unknown"),
+    [
+        (httpx2.ReadTimeout("silence"), True),
+        (ExceptionGroup("group", [httpx2.RemoteProtocolError("closed")]), True),
+        (MCPError(code=INTERNAL_ERROR, message="broken"), True),
+        (MCPError(code=INVALID_PARAMS, message="bad"), False),
+        (http_status(401), False),
+        (http_status(502), True),
+    ],
+)
+async def test_failure_after_sending(error, is_unknown):
+    result = await remote(failing(error)).call_tool("t", {})
+    assert result.is_error
+    assert (result.is_outage, result.is_unknown) == (is_unknown, is_unknown)
+
+
+async def test_values_are_read_before_the_cut():
+    long = {"text": "x" * RESULT_LIMIT, "confirm_token": "last"}
+    result = await remote(FakeClient(result=text_result(json.dumps(long)))).call_tool("t", {})
+    assert result.values == [long]
+    assert (await remote(FakeClient(result=text_result('{"id": 1}', '{"id": 2}'))).call_tool("t", {})).values == [
+        {"id": 1},
+        {"id": 2},
+    ]
+
+
+def test_refusals_of_the_portal():
+    assert ToolResult('{"error": "no"}').error == "no"
+    assert ToolResult('[{"error": "no"}]').error == "no"
+    assert ToolResult("no", True).error == "no"
+    assert ToolResult('{"id": 1, "error": ""}').error is None
+    assert ToolResult("[]").values == []
 
 
 async def test_received_result_survives_a_failure_on_close():

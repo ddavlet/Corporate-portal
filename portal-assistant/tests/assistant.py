@@ -2,6 +2,9 @@
 import httpx2
 
 from fakes import OWNER, FakeModel, FakeTelegram, FakeTools
+from portal_assistant.actions.callbacks import CardButtons
+from portal_assistant.actions.cards import Cards
+from portal_assistant.actions.service import Actions
 from portal_assistant.agent.budget import Budget
 from portal_assistant.agent.epochs import Epochs
 from portal_assistant.agent.loop import AgentLoop
@@ -54,13 +57,22 @@ class Assistant:
         self.outbox = Outbox(db, api, OWNER, self.topics)
         self.budget = Budget(db)
         self.registry = ToolRegistry(db, self.portal, sql or {})
+        self.actions = Actions(db, self.registry, Cards(db, self.outbox))
         self.epochs = Epochs(db, self.registry, self.topics, MODEL)
 
         async def sleep(seconds):
             clock.advance(seconds=seconds)
 
         self.loop = AgentLoop(
-            db, self.model, self.registry, self.epochs, self.budget, self.topics, effort="medium", sleep=sleep
+            db,
+            self.model,
+            self.registry,
+            self.epochs,
+            self.budget,
+            self.topics,
+            self.actions,
+            effort="medium",
+            sleep=sleep,
         )
         self.queue = TurnQueue(db, self.loop, self.outbox, self.topics, self.budget, api, OWNER)
         returns = LoginReturns()
@@ -74,6 +86,7 @@ class Assistant:
             budget=self.budget,
             auth=self.auth,
             login_returns=returns,
+            cards=CardButtons(self.actions, OWNER),
         )
         self.poller = Poller(db, api, OWNER, returns, on_updates=self.dispatcher.wake)
 

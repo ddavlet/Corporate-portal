@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from assistant import Assistant
+from portal_actions import Desk
 from portal_assistant.storage.db import Database
 
 
@@ -34,3 +35,8 @@ def db(tmp_path, clock):
 @pytest.fixture
 def assistant(db, clock, tmp_path):
     return Assistant(db, clock, tmp_path)
+
+
+@pytest.fixture
+def desk(db, clock, tmp_path):
+    return Desk(db, clock, tmp_path)

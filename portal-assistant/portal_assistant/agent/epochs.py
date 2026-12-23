@@ -51,12 +51,12 @@ class Epochs:
         reason = self._outdated(current) if current else None
         snapshot: Snapshot | None = None
         if current and reason is None and current["tools_incomplete"]:
-            snapshot = await self._registry.snapshot()
+            snapshot = await self._registry.snapshot(with_actions=kind != "digest")
             if not snapshot.missing:
                 reason = "tools"
         if current and reason is None:
             return current
-        snapshot = snapshot or await self._registry.snapshot()
+        snapshot = snapshot or await self._registry.snapshot(with_actions=kind != "digest")
         with self._db.transaction():
             if current:
                 self.close(current["id"], reason or "")
