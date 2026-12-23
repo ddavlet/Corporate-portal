@@ -21,8 +21,8 @@ async def topics(db, telegram):
 
 
 @pytest.fixture
-def outbox(db, telegram, topics):
-    return Outbox(db, telegram.api, OWNER, topics)
+def outbox(db, telegram, topics, files):
+    return Outbox(db, telegram.api, OWNER, topics, files)
 
 
 def row(db, key):
@@ -120,13 +120,13 @@ async def test_edit_of_a_deleted_message_becomes_a_new_one(telegram, outbox):
     assert telegram.of("sendMessage")[-1]["text"] == "два"
 
 
-async def test_restart_in_the_middle_of_a_request(db, telegram, topics, clock):
-    first = Outbox(db, telegram.api, OWNER, topics)
+async def test_restart_in_the_middle_of_a_request(db, telegram, topics, files, clock):
+    first = Outbox(db, telegram.api, OWNER, topics, files)
     first.put("answer", note("ответ"))
     first.put("placeholder", note("Смотрю…"), resend_ambiguous=False)
     db.execute("UPDATE outbox SET state = 'sending', attempts = 1")
 
-    second = Outbox(db, telegram.api, OWNER, topics)
+    second = Outbox(db, telegram.api, OWNER, topics, files)
     second.recover()
     clock.advance(minutes=1)
     await second.flush()

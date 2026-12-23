@@ -26,6 +26,7 @@ from ..digest.runner import MAX_CALLS as MAX_DIGEST_STEPS
 from ..digest.runner import Digests
 from ..log_redaction import redact
 from ..portal.tool_registry import REFUSED, ToolRegistry
+from ..sandbox.tools import SandboxTools
 from ..storage.db import Database
 from ..telegram.topics import Topics
 from .budget import Budget
@@ -55,6 +56,7 @@ _DISCARDED = ("refusal", "schema_enforcement_failed")
 STOPPED = "Stopped by the owner before a result was received."
 CUT_OFF = "The answer was cut off by the output limit, the call was not executed. Repeat it with shorter arguments."
 UNKNOWN = "The service restarted during this call. It is unknown whether it was executed; it was not repeated."
+INTERRUPTED = "The service restarted during this command. It was not repeated: run it again if you still need it."
 
 OnText = Callable[[str], None]
 
@@ -94,6 +96,7 @@ class AgentLoop:
         topics: Topics,
         actions: Actions,
         digests: Digests,
+        sandbox: SandboxTools,
         *,
         effort: str,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
@@ -106,6 +109,7 @@ class AgentLoop:
         self._topics = topics
         self._actions = actions
         self._digests = digests
+        self._sandbox = sandbox
         self._effort = effort
         self._sleep = sleep
         self._zone = ZoneInfo(TIMEZONE)
@@ -387,9 +391,10 @@ class AgentLoop:
         is_action = self._registry.is_action(call["name"], offered)
         is_local = self._registry.is_local(call["name"], offered)
         # An action is safe to repeat: the call only makes a card, and the card is found by the call's id.
-        # So is the memory: what a call has written is found the same way.
-        if call["state"] == "running" and not call["read_only"] and not is_action and not is_local:
-            self._finish_call(call["id"], "unknown", UNKNOWN)
+        # So is the memory: what a call has written is found the same way. A command of the shell is not.
+        is_repeatable = call["read_only"] or is_action or (is_local and self._registry.is_repeatable(call["name"]))
+        if call["state"] == "running" and not is_repeatable:
+            self._finish_call(call["id"], "unknown", INTERRUPTED if is_local else UNKNOWN)
             return
         if not is_local and self._digests.is_wrapping_up(call["turn_id"]):
             self._finish_call(call["id"], "rejected", WRAP_UP)
@@ -402,7 +407,7 @@ class AgentLoop:
         self._db.execute("UPDATE tool_calls SET state = 'running' WHERE id = ?", (call["id"],))
         try:
             if is_local:
-                result = self._registry.call_local(
+                result = await self._registry.call_local(
                     call["name"], arguments, key=call["tool_use_id"], turn_id=call["turn_id"]
                 )
             elif is_action:
@@ -411,6 +416,7 @@ class AgentLoop:
                 )
             else:
                 result = await self._registry.call(call["name"], arguments)
+                result = await self._sandbox.keep_whole(result, call["id"])
         except Exception as error:
             logger.exception("tool call raised: %s", call["name"])
             self._finish_call(call["id"], "failed", f"The call failed: {type(error).__name__}")

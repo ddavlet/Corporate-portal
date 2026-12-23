@@ -239,6 +239,7 @@ Do not create new worktrees manually — use the existing slots only.
 | `make local-down` | Stop the local stack |
 | `make local-logs` | Tail logs from the local stack |
 | `make assistant-deploy` | Release `portal-assistant/` from `origin/main` (the portal is not touched) |
+| `make assistant-refresh-code` | Update the assistant's read-only copy of the portal code to the version on the server |
 | `make assistant-logs` / `assistant-status` / `assistant-stop` | Logs, state, stop of the assistant |
 | `make assistant-rollback` | Return the assistant to its previous release |
 | `make assistant-memory-import` | Copy the journal, digests and reference files into the assistant's memory (run from the main project folder) |

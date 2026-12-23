@@ -4,6 +4,7 @@ import pytest
 
 from assistant import Assistant
 from portal_actions import Desk
+from portal_assistant.sandbox.files import Files
 from portal_assistant.storage.db import Database
 
 
@@ -30,6 +31,11 @@ def db(tmp_path, clock):
     database = Database(tmp_path / "assistant.db", now=clock)
     yield database
     database.close()
+
+
+@pytest.fixture
+def files(db, tmp_path):
+    return Files(db, tmp_path / "files")
 
 
 @pytest.fixture

@@ -107,7 +107,7 @@ async def test_local_tools_do_not_depend_on_the_servers(db):
     assert registry.is_local("save_note", {"save_note"})
     assert not registry.is_local("save_note", {"list_requests"})
     assert not registry.is_allowed("save_note", {"save_note"})
-    assert registry.call_local("save_note", {"text": "x"}, key="t1", turn_id=1).text == "saved"
+    assert (await registry.call_local("save_note", {"text": "x"}, key="t1", turn_id=1)).text == "saved"
     assert calls == [("save_note", {"text": "x"}, "t1", 1)]
     assert portal.calls == []
 

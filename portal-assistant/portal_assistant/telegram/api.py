@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -19,6 +20,7 @@ Outcome = Literal["permanent", "temporary", "ambiguous"]
 POLL_SECONDS = 50
 _TIMEOUT = httpx2.Timeout(20.0, connect=10.0)
 _FILE_TIMEOUT = httpx2.Timeout(30.0, connect=10.0)
+_UPLOAD_TIMEOUT = httpx2.Timeout(120.0, connect=10.0)
 _POLL_TIMEOUT = httpx2.Timeout(20.0, connect=10.0, read=POLL_SECONDS + 15.0)
 
 # A refused call of the background upkeep: repeated rarely, the reason may go away.
@@ -96,8 +98,19 @@ class TelegramApi:
 
     async def call(self, method: str, *, _timeout: httpx2.Timeout = _TIMEOUT, **params: Any) -> Any:
         body = {key: value for key, value in params.items() if value is not None}
+        return await self._post(method, json=body, timeout=_timeout)
+
+    async def send_document(self, name: str, content: bytes, **params: Any) -> Any:
+        """A new file goes as a form, where every value is a text."""
+        fields = {
+            key: value if isinstance(value, str) else json.dumps(value) for key, value in params.items() if value is not None
+        }
+        files = {"document": (name, content, "application/octet-stream")}
+        return await self._post("sendDocument", data=fields, files=files, timeout=_UPLOAD_TIMEOUT)
+
+    async def _post(self, method: str, **request: Any) -> Any:
         try:
-            response = await self._http.post(f"{self._base}/{method}", json=body, timeout=_timeout)
+            response = await self._http.post(f"{self._base}/{method}", **request)
         except httpx2.RequestError as error:
             outcome: Outcome = "temporary" if isinstance(error, _CONNECT_ERRORS) else "ambiguous"
             # `from None`: the original exception holds the request URL with the token.

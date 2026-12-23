@@ -1,5 +1,6 @@
 """Replacements of the network: Telegram answers over a mock transport, the model and MCP as objects."""
 import json
+import re
 from types import SimpleNamespace
 
 import httpx2
@@ -7,6 +8,7 @@ from anthropic.types import Message
 
 from portal_assistant.http_client import build_http_client
 from portal_assistant.portal.mcp_client import ToolResult, ToolSpec, ToolsUnavailable
+from portal_assistant.sandbox.shell_client import CommandResult, ShellError, ShellUnavailable
 from portal_assistant.telegram.api import TelegramApi
 from portal_assistant.voice.elevenlabs import ElevenLabs
 
@@ -19,6 +21,22 @@ def refusal(code, description, **parameters):
     if parameters:
         body["parameters"] = parameters
     return httpx2.Response(code, json=body)
+
+
+def _params_of(request):
+    """Parameters of a call; a form with a file gives (name, content) for the file."""
+    boundary = re.search(r"boundary=(.+)", request.headers["content-type"])
+    if boundary is None:
+        return json.loads(request.content)
+    params = {}
+    for part in request.content.split(b"--" + boundary[1].encode())[1:-1]:
+        head, _, body = part.partition(b"\r\n\r\n")
+        body = body.removesuffix(b"\r\n")
+        file = re.search(rb'filename="([^"]*)"', head)
+        text = body if file else body.decode()
+        name = re.search(rb'name="([^"]*)"', head)[1].decode()
+        params[name] = (file[1].decode(), text) if file else int(text) if text.isdigit() else text
+    return params
 
 
 class FakeTelegram:
@@ -39,7 +57,7 @@ class FakeTelegram:
     def _handle(self, request):
         is_file = request.url.path.startswith("/file/")
         method = "download" if is_file else request.url.path.rsplit("/", 1)[1]
-        params = {} if is_file else json.loads(request.content)
+        params = {} if is_file else _params_of(request)
         self.calls.append((method, params))
         prepared = self.answers.get(method)
         if prepared:
@@ -57,6 +75,7 @@ class FakeTelegram:
         results = {
             "sendMessage": {"message_id": self._next_id},
             "sendRichMessage": {"message_id": self._next_id},
+            "sendDocument": {"message_id": self._next_id},
             "createForumTopic": {"message_thread_id": self._next_id},
             "getUpdates": [],
             "getFile": {"file_path": "voice/file_1.oga"},
@@ -213,6 +232,39 @@ class FakeModel:
     def stream(self, **request):
         self.requests.append(json.loads(json.dumps(request)))
         return _Stream(self.outcomes.pop(0))
+
+
+# -- Shell --
+
+
+class FakeShell:
+    """`results`: a queue of results or async functions; without one a command prints «ok»."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.commands = []
+        self.files = {}
+        self.is_down = False
+
+    async def run(self, command):
+        self._check()
+        self.commands.append(command)
+        result = self.results.pop(0) if self.results else CommandResult("ok", 0)
+        return await result() if callable(result) else result
+
+    async def put_file(self, name, data):
+        self._check()
+        self.files[name] = data
+
+    async def get_file(self, path):
+        self._check()
+        if path not in self.files:
+            raise ShellError("The shell refused: no such file")
+        return self.files[path]
+
+    def _check(self):
+        if self.is_down:
+            raise ShellUnavailable
 
 
 # -- MCP --

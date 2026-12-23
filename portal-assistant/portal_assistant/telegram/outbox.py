@@ -16,9 +16,10 @@ import sqlite3
 from datetime import datetime, timedelta
 from typing import Any
 
+from ..sandbox.files import Files
 from ..storage.db import Database, from_iso, to_iso
 from .api import TelegramApi, TelegramError
-from .render import FORM_HTML, FORM_PLAIN, FORM_RICH, Outgoing, request_params
+from .render import FORM_HTML, FORM_PLAIN, FORM_RICH, Outgoing, note, request_params
 from .topics import Topics
 
 logger = logging.getLogger(__name__)
@@ -29,11 +30,12 @@ MAX_THREAD_ATTEMPTS = 3
 
 
 class Outbox:
-    def __init__(self, db: Database, api: TelegramApi, chat_id: int, topics: Topics) -> None:
+    def __init__(self, db: Database, api: TelegramApi, chat_id: int, topics: Topics, files: Files) -> None:
         self._db = db
         self._api = api
         self._chat_id = chat_id
         self._topics = topics
+        self._files = files
         self._wake = asyncio.Event()
         self._paused_until: datetime | None = None
 
@@ -142,7 +144,12 @@ class Outbox:
             else:
                 label, thread_id = self._topics.address(row["topic_id"])
                 method, params = request_params(message, row["form"], label=label)
-                result = await self._api.call(method, chat_id=self._chat_id, message_thread_id=thread_id, **params)
+                address = {"chat_id": self._chat_id, "message_thread_id": thread_id}
+                if message.document:
+                    content = self._files.read(message.document["stored_as"])
+                    result = await self._api.send_document(message.document["name"], content, **address, **params)
+                else:
+                    result = await self._api.call(method, **address, **params)
                 self._finish(row, "sent", tg_message_id=(result or {}).get("message_id"))
         except TelegramError as error:
             return await self._handle_error(row, error, editing=target is not None)
@@ -218,3 +225,8 @@ class Outbox:
             "UPDATE outbox SET state = ?, tg_message_id = ?, error = ?, finished_at = ? WHERE id = ?",
             (state, tg_message_id, error, self._db.now_iso(), row["id"]),
         )
+        file = json.loads(row["payload"]).get("document")
+        if file and state == "failed":
+            # The model has already said that the file is on its way.
+            text = f"Файл «{file['name']}» не отправился. Попросите прислать его ещё раз."
+            self.put(f"{row['dedupe_key']}:failed", note(text), topic_id=row["topic_id"])

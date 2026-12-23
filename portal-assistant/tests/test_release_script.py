@@ -1,5 +1,7 @@
 """release.sh run for real against a fake docker: the rollback point is an image tag, not a line of text."""
+import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,6 +12,7 @@ import pytest
 
 SCRIPT = Path(__file__).parents[1] / "release.sh"
 A, B = "a" * 40, "b" * 40
+SHELL = "portal-assistant-shell"
 
 # Tags are files with an image id, images are files named by id. A release directory says
 # what its build gives (file `image`) and whether the build or the start fails.
@@ -46,10 +49,14 @@ elif args[0] == "tag":
         sys.exit(1)
     (state / "tags" / args[2]).write_text(found)
 elif args[0] == "build":
-    release = Path(args[-1]).parent
-    if (release / "build-fails").exists():
+    context = Path(args[-1])
+    is_shell = context.name == "shell"
+    release = context.parents[1] if is_shell else context.parent
+    if (release / ("shell-build-fails" if is_shell else "build-fails")).exists():
         sys.exit(1)
     image = "sha256:" + (release / "image").read_text()
+    if is_shell:
+        image += "-shell-" + (context / "code" / "GIT_SHA").read_text()
     (state / "images" / image).write_text("uz.kolberg.service=portal-assistant")
     (state / "tags" / args[2]).write_text(image)
 elif args[0] == "inspect":
@@ -61,9 +68,21 @@ elif args[0] == "exec":
     print("from the container")
 elif args[0] == "compose" and "up" in args:
     compose_file = Path(args[args.index("-f") + 1])
-    if (compose_file.parent.parent / "start-fails").exists():
+    is_shell = args[-1] == "portal_assistant_shell"
+    if (compose_file.parent.parent / ("shell-start-fails" if is_shell else "start-fails")).exists():
         sys.exit(1)
 """
+
+
+def code_archive(version, *files):
+    """The copy of the portal code as the make target sends it."""
+    content = io.BytesIO()
+    with tarfile.open(fileobj=content, mode="w") as archive:
+        for name in ("GIT_SHA", "GIT_LOG", *files):
+            info = tarfile.TarInfo(name)
+            info.size = len(version)
+            archive.addfile(info, io.BytesIO(version.encode()))
+    return content.getvalue()
 
 
 class Server:
@@ -89,9 +108,10 @@ class Server:
         path.write_text(text)
         path.chmod(0o755)
 
-    def upload(self, sha, image, *flags, mtime=1000):
+    def upload(self, sha, image, *flags, mtime=1000, server="server"):
         release = self.base / "releases" / sha
-        (release / "portal-assistant").mkdir(parents=True, exist_ok=True)
+        (release / "portal-assistant" / "shell").mkdir(parents=True, exist_ok=True)
+        (release / "portal-assistant" / "shell" / "server.py").write_text(server)
         shutil.copy(SCRIPT, release / "portal-assistant" / "release.sh")
         (release / "image").write_text(image)
         for flag in flags:
@@ -106,15 +126,25 @@ class Server:
             "FREE_MB": str(self.free_mb),
         }
         script = self.base / "releases" / sha / "portal-assistant" / "release.sh"
-        return subprocess.run(
-            ["bash", str(script), *command], env=env, input=stdin, capture_output=True, text=True, timeout=60, check=False
+        result = subprocess.run(
+            ["bash", str(script), *command],
+            env=env,
+            input=stdin if isinstance(stdin, bytes) else stdin.encode(),
+            capture_output=True,
+            timeout=60,
+            check=False,
         )
+        result.stdout, result.stderr = result.stdout.decode(), result.stderr.decode()
+        return result
 
-    def deploy(self, sha):
-        return self.run(sha, "deploy", sha)
+    def deploy(self, sha, code="v1"):
+        return self.run(sha, "deploy", sha, stdin=code_archive(code))
 
-    def tag(self, name):
-        path = self.docker / "tags" / f"portal-assistant:{name}"
+    def refresh(self, sha, code):
+        return self.run(sha, "refresh-code", stdin=code_archive(code))
+
+    def tag(self, name, image="portal-assistant"):
+        path = self.docker / "tags" / f"{image}:{name}"
         return path.read_text() if path.exists() else None
 
     def state(self, name):
@@ -147,7 +177,7 @@ def two_releases(server):
 def test_first_release_has_no_rollback_point(server):
     server.upload(A, "one")
     succeeded(server.deploy(A))
-    assert server.state("current") == [A, "sha256:one"]
+    assert server.state("current") == [A, "sha256:one", "sha256:one-shell-v1"]
     assert server.tag("previous") is None
 
     result = server.run(A, "rollback")
@@ -159,14 +189,16 @@ def test_previous_image_is_tagged(server):
     two_releases(server)
     assert server.tag("latest") == "sha256:two"
     assert server.tag("previous") == "sha256:one"
-    assert server.state("previous") == [A, "sha256:one"]
+    assert server.tag("previous", SHELL) == "sha256:one-shell-v1"
+    assert server.state("previous") == [A, "sha256:one", "sha256:one-shell-v1"]
 
 
 def test_rollback_returns_the_previous_release_once(server):
     two_releases(server)
     succeeded(server.run(B, "rollback"))
     assert server.tag("latest") == "sha256:one"
-    assert server.state("current") == [A, "sha256:one"]
+    assert server.tag("latest", SHELL) == "sha256:one-shell-v1"
+    assert server.state("current") == [A, "sha256:one", "sha256:one-shell-v1"]
 
     result = server.run(B, "rollback")
     assert result.returncode != 0
@@ -178,7 +210,7 @@ def test_release_that_did_not_start_is_not_kept_as_good(server):
     succeeded(server.deploy(A))
     server.upload(B, "broken", "start-fails")
     assert server.deploy(B).returncode != 0
-    assert server.state("current") == [A, "sha256:one"]
+    assert server.state("current") == [A, "sha256:one", "sha256:one-shell-v1"]
     assert server.tag("previous") == "sha256:one"
 
     succeeded(server.run(B, "rollback"))
@@ -190,11 +222,11 @@ def test_rollback_that_did_not_start_can_be_repeated(server):
     flag = server.base / "releases" / A / "start-fails"
     flag.touch()
     assert server.run(B, "rollback").returncode != 0
-    assert server.state("current") == [B, "sha256:two"]
+    assert server.state("current") == [B, "sha256:two", "sha256:two-shell-v1"]
 
     flag.unlink()
     succeeded(server.run(B, "rollback"))
-    assert server.state("current") == [A, "sha256:one"]
+    assert server.state("current") == [A, "sha256:one", "sha256:one-shell-v1"]
     assert "уже на предыдущем" in server.run(B, "rollback").stderr
 
 
@@ -218,24 +250,125 @@ def test_old_images_are_removed_but_only_own(server):
     newest = "c" * 40
     server.upload(newest, "three")
     succeeded(server.deploy(newest))
-    assert server.images() == {"sha256:portal", "sha256:two", "sha256:three"}
+    assert server.images() == {
+        "sha256:portal",
+        "sha256:two",
+        "sha256:two-shell-v1",
+        "sha256:three",
+        "sha256:three-shell-v1",
+    }
     succeeded(server.run(newest, "rollback"))
     assert server.tag("latest") == "sha256:two"
 
 
-def test_failed_build_leaves_the_running_image(server):
+@pytest.mark.parametrize("failure", ["build-fails", "shell-build-fails"])
+def test_failed_build_leaves_the_running_images(server, failure):
     server.upload(A, "one")
     succeeded(server.deploy(A))
-    server.upload(B, "two", "build-fails")
+    server.upload(B, "two", failure)
     assert server.deploy(B).returncode != 0
     assert server.tag("latest") == "sha256:one"
-    assert server.state("current") == [A, "sha256:one"]
+    assert server.tag("latest", SHELL) == "sha256:one-shell-v1"
+    assert server.state("current") == [A, "sha256:one", "sha256:one-shell-v1"]
 
 
-def test_same_image_keeps_the_rollback_point(server):
+@pytest.mark.parametrize("code", ["v1", "v2"])
+def test_same_release_keeps_the_rollback_point(server, code):
+    """Also with a newer copy of the portal code: it is not a release of the assistant."""
     two_releases(server)
-    succeeded(server.deploy(B))
+    succeeded(server.deploy(B, code))
+    assert server.tag("latest", SHELL) == f"sha256:two-shell-{code}"
+    assert server.state("previous") == [A, "sha256:one", "sha256:one-shell-v1"]
     assert server.tag("previous") == "sha256:one"
+
+
+def test_release_of_the_shell_alone_can_be_rolled_back(server):
+    server.upload(A, "one")
+    succeeded(server.deploy(A))
+    server.upload(B, "one", server="new server")
+    succeeded(server.deploy(B, "v2"))
+    succeeded(server.run(B, "rollback"))
+    assert server.tag("latest", SHELL) == "sha256:one-shell-v1"
+    assert server.state("current")[0] == A
+
+
+@pytest.mark.parametrize("archive", [b"", b"not an archive", code_archive("")])
+def test_release_without_the_code_is_refused(server, archive):
+    two_releases(server)
+    result = server.run(B, "deploy", B, stdin=archive)
+    assert result.returncode != 0
+    assert "Копия кода портала" in result.stderr
+    code = server.base / "releases" / B / "portal-assistant" / "shell" / "code"
+    assert (code / "GIT_SHA").read_text() == "v1"
+
+
+def test_refresh_changes_only_the_shell(server):
+    two_releases(server)
+    calls = server.docker / "calls"
+    calls.write_text("")
+    succeeded(server.refresh(B, "v2"))
+    assert server.tag("latest") == "sha256:two"
+    assert server.tag("latest", SHELL) == "sha256:two-shell-v2"
+    assert server.state("current") == [B, "sha256:two", "sha256:two-shell-v2"]
+    assert server.state("previous") == [A, "sha256:one", "sha256:one-shell-v1"]
+    starts = [line for line in calls.read_text().splitlines() if " up " in line]
+    assert len(starts) == 1
+    assert " --no-deps " in starts[0]
+    assert starts[0].endswith(" portal_assistant_shell")
+    # The copy it has replaced is not kept.
+    assert "sha256:two-shell-v1" not in server.images()
+
+    succeeded(server.run(B, "rollback"))
+    assert (server.tag("latest"), server.tag("latest", SHELL)) == ("sha256:one", "sha256:one-shell-v1")
+
+
+def test_refreshed_copy_belongs_to_the_rollback_point_of_the_next_release(server):
+    server.upload(A, "one")
+    succeeded(server.deploy(A))
+    succeeded(server.refresh(A, "v2"))
+    server.upload(B, "two")
+    succeeded(server.deploy(B, "v2"))
+    assert server.state("previous") == [A, "sha256:one", "sha256:one-shell-v2"]
+
+
+def test_failed_refresh_returns_the_previous_copy(server):
+    two_releases(server)
+    release = server.base / "releases" / B
+    (release / "shell-build-fails").touch()
+    assert server.refresh(B, "v2").returncode != 0
+    assert server.tag("latest", SHELL) == "sha256:two-shell-v1"
+
+    (release / "shell-build-fails").unlink()
+    (release / "shell-start-fails").touch()
+    result = server.refresh(B, "v2")
+    assert result.returncode != 0
+    assert "возвращена прежняя" in result.stderr
+    assert server.tag("latest", SHELL) == "sha256:two-shell-v1"
+    assert server.state("current") == [B, "sha256:two", "sha256:two-shell-v1"]
+
+
+def test_refresh_needs_a_finished_release(server):
+    server.upload(A, "one")
+    assert "ещё нет" in server.refresh(A, "v2").stderr
+    succeeded(server.deploy(A))
+    server.upload(B, "broken", "start-fails")
+    assert server.deploy(B).returncode != 0
+    assert "не завершён" in server.refresh(B, "v2").stderr
+    assert server.state("current") == [A, "sha256:one", "sha256:one-shell-v1"]
+
+
+def test_status_shows_both_containers_and_the_version_of_the_code(server):
+    server.upload(A, "one")
+    succeeded(server.deploy(A))
+    result = server.run(A, "status")
+    succeeded(result)
+    assert "Копия кода портала: from the container" in result.stdout
+    calls = (server.docker / "calls").read_text().splitlines()
+    assert "exec portal_assistant_shell cat /code/GIT_SHA" in calls
+    assert [line.split()[-1] for line in calls if line.startswith("stats ")] == [
+        "portal_assistant",
+        "portal_assistant_shell",
+    ]
 
 
 def test_nothing_is_built_without_free_space(server):
@@ -273,6 +406,113 @@ def test_memory_goes_through_the_running_container(server, command):
     assert (server.docker / "stdin").read_text() == "archive"
     last = (server.docker / "calls").read_text().splitlines()[-1]
     assert last == f"exec -i portal_assistant python -m portal_assistant.memory.transfer {command}"
+
+
+# -- Copy of the portal code, with ssh replaced --
+
+
+class Clone:
+    """A repository of the portal. `ssh` answers with the version on the server and keeps the sent archive."""
+
+    FILES = (
+        "backend_v2/apps/requests.py",
+        "backend_v2/apps/seed_test_data.py",
+        "backend_v2/config/settings.py",
+        "backend_v2/config/.env.local",
+        "backend_v2/cron/crontab",
+        "backend_v2/requirements.txt",
+        "frontend_v2/src/main.tsx",
+        "docs/ARCHITECTURE.md",
+        "docs/superpowers/plans/plan.md",
+        "Makefile",
+        "docker-compose.yml",
+        ".env.example",
+        "portal-assistant/release.sh",
+    )
+
+    def __init__(self, root):
+        self.root = root / "clone"
+        self.received = root / "code.tar"
+        self.calls = root / "calls"
+        self.server_sha = root / "server_sha"
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        for path in self.FILES:
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("text")
+        self.git("init", "-q", "-b", "main")
+        self.git("remote", "add", "origin", str(self.root))
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "feat: первый (#1)")
+        self.server_sha.write_text(self.git("rev-parse", "HEAD"))
+        (self.root / "backend_v2/apps/untracked.py").write_text("text")
+        ssh = self.bin / "ssh"
+        ssh.write_text(
+            f'#!/bin/sh\necho "$2" >> "{self.calls}"\ncase "$2" in\n'
+            f'*rev-parse*) cat "{self.server_sha}" ;;\n'
+            f'*refresh-code|*"release.sh deploy "*) cat > "{self.received}" ;;\n'
+            "*) cat > /dev/null ;;\nesac\n"
+        )
+        ssh.chmod(0o755)
+
+    def git(self, *args):
+        author = ("-c", "user.name=Secret Author", "-c", "user.email=author@example.com")
+        return subprocess.run(
+            ["git", *author, *args], cwd=self.root, capture_output=True, text=True, timeout=60, check=True
+        ).stdout
+
+    def make(self, target):
+        return subprocess.run(
+            ["make", "-f", str(SCRIPT.parents[1] / "Makefile"), target],
+            cwd=self.root,
+            env={**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+
+@pytest.fixture
+def clone(tmp_path):
+    return Clone(tmp_path)
+
+
+@pytest.mark.parametrize("target", ["assistant-deploy", "assistant-refresh-code"])
+def test_code_of_the_server_version_is_sent(clone, target):
+    sha = clone.git("rev-parse", "HEAD")
+    (clone.root / "backend_v2/apps/later.py").write_text("text")
+    clone.git("add", "backend_v2/apps/later.py")
+    clone.git("commit", "-q", "-m", "feat: позже")
+    succeeded(clone.make(target))
+    with tarfile.open(clone.received) as archive:
+        files = {member.name for member in archive if member.isfile()}
+        version = archive.extractfile("GIT_SHA").read().decode()
+        log = archive.extractfile("GIT_LOG").read().decode()
+    assert files == {
+        "backend_v2/apps/requests.py",
+        "backend_v2/config/settings.py",
+        "backend_v2/cron/crontab",
+        "frontend_v2/src/main.tsx",
+        "docs/ARCHITECTURE.md",
+        "Makefile",
+        "docker-compose.yml",
+        "GIT_SHA",
+        "GIT_LOG",
+    }
+    assert version == sha
+    assert re.fullmatch(r"[0-9a-f]+ \d{4}-\d\d-\d\d feat: первый \(#1\)\n", log)
+
+
+@pytest.mark.parametrize("target", ["assistant-deploy", "assistant-refresh-code"])
+def test_unknown_version_is_refused_before_sending(clone, target):
+    clone.server_sha.write_text("f" * 40)
+    result = clone.make(target)
+    assert result.returncode != 0
+    assert "Ничего не отправлено" in result.stderr
+    assert len(clone.calls.read_text().splitlines()) == 1
+    assert not clone.received.exists()
 
 
 # -- Make targets of the memory, with ssh replaced --

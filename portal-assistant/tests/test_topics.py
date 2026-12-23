@@ -18,8 +18,8 @@ def topics(db, telegram):
 
 
 @pytest.fixture
-def outbox(db, telegram, topics):
-    return Outbox(db, telegram.api, OWNER, topics)
+def outbox(db, telegram, topics, files):
+    return Outbox(db, telegram.api, OWNER, topics, files)
 
 
 async def test_main_topics_are_created_once(telegram, topics):

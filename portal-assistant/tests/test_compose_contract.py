@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from portal_assistant.sandbox import shell_client
+
 ROOT = Path(__file__).parents[2]
 SERVICE_DIR = ROOT / "portal-assistant"
 COMPOSE = yaml.safe_load((SERVICE_DIR / "docker-compose.yml").read_text("utf-8"))
@@ -16,15 +18,18 @@ MAKEFILE = (ROOT / "Makefile").read_text("utf-8")
 RELEASE = (SERVICE_DIR / "release.sh").read_text("utf-8")
 
 BRAIN = "portal_assistant"
+SHELL = "portal_assistant_shell"
+SOCKET_DIR = "/run/portal-assistant-shell"
 # Memory, CPU, pids of the plan; a new container has to be added here.
 LIMITS = {
     BRAIN: ("384m", 0.5, 128),
-    "portal_assistant_shell": ("448m", 0.5, 128),
+    SHELL: ("448m", 0.5, 128),
     "portal_assistant_fetch": ("128m", 0.25, 64),
 }
 SECRET_RE = re.compile(r"TOKEN|KEY|PASSWORD|SECRET|USER|_ID$")
 TARGETS = (
     "assistant-deploy",
+    "assistant-refresh-code",
     "assistant-logs",
     "assistant-status",
     "assistant-stop",
@@ -103,16 +108,70 @@ def test_variables_are_documented():
             assert re.search(rf"^{variable}=", example, re.MULTILINE), variable
 
 
+def test_shell_has_no_network_and_no_variables():
+    service = SERVICES[SHELL]
+    assert service["network_mode"] == "none"
+    assert not {"networks", "environment", "env_file", "ports"} & set(service)
+    assert service["user"] != SERVICES[BRAIN]["user"]
+    work = next(mount for mount in service["tmpfs"] if mount.startswith("/work:"))
+    assert "size=200m" in work
+
+
+def test_server_of_the_shell_is_the_first_process():
+    """Commands have its uid: any other process they could stop and take its place."""
+    assert not SERVICES[SHELL].get("init")
+    dockerfile = (SERVICE_DIR / "shell" / "Dockerfile").read_text("utf-8")
+    # Not the shell form: PID 1 would be sh.
+    assert re.search(r'^CMD \["python", "/app/server\.py"\]$', dockerfile, re.MULTILINE)
+    assert "ENTRYPOINT" not in dockerfile
+
+
+def test_shell_restarts_and_checks_its_own_health():
+    service = SERVICES[SHELL]
+    assert service["restart"] == "unless-stopped"
+    assert service["healthcheck"]["test"] == ["CMD", "python", "/app/server.py", "--healthcheck"]
+    dockerfile = (SERVICE_DIR / "shell" / "Dockerfile").read_text("utf-8")
+    assert re.search(r"^COPY server\.py /app/server\.py$", dockerfile, re.MULTILINE)
+
+
+def test_containers_share_only_the_socket():
+    assert SERVICES[SHELL]["volumes"] == [f"portal_assistant_shell_socket:{SOCKET_DIR}"]
+    shared = [volume for volume in SERVICES[BRAIN]["volumes"] if "shell" in volume]
+    assert shared == [f"portal_assistant_shell_socket:{SOCKET_DIR}:ro"]
+    options = COMPOSE["volumes"]["portal_assistant_shell_socket"]["driver_opts"]
+    assert options["type"] == "tmpfs"
+    assert "size=1m" in options["o"].split(",")
+    server = (SERVICE_DIR / "shell" / "server.py").read_text("utf-8")
+    assert f'SOCKET = "{SOCKET_DIR}/shell.sock"' in server
+    assert str(shell_client.SOCKET) == f"{SOCKET_DIR}/shell.sock"
+
+
+def test_brain_does_not_wait_for_the_shell():
+    assert all("depends_on" not in service for service in SERVICES.values())
+
+
+def test_shell_image():
+    dockerfile = (SERVICE_DIR / "shell" / "Dockerfile").read_text("utf-8")
+    assert re.search(r"^USER 10002:10002$", dockerfile, re.MULTILINE)
+    ignored = (SERVICE_DIR / "shell" / "Dockerfile.dockerignore").read_text("utf-8").split()
+    assert ignored == ["*", "!server.py", "!code"]
+
+
+def test_portal_directory_is_only_asked_for_its_version():
+    pack = re.search(r"^ASSISTANT_PACK_CODE +=((?:.*\\\n)*.*)", MAKEFILE, re.MULTILINE).group(1)
+    assert re.findall(r"ssh .*", pack) == ['ssh $(SERVER) "git -C $(REMOTE_DIR) rev-parse HEAD" </dev/null); \\']
+
+
 def test_image_runs_without_root_and_copies_only_code():
     dockerfile = (SERVICE_DIR / "Dockerfile").read_text("utf-8")
     assert re.search(r"^USER 10001:10001$", dockerfile, re.MULTILINE)
     assert (SERVICE_DIR / ".dockerignore").read_text("utf-8").splitlines()[0] == "*"
 
 
-def test_image_has_the_label_its_removal_looks_for():
+@pytest.mark.parametrize("dockerfile", ["Dockerfile", "shell/Dockerfile"])
+def test_image_has_the_label_its_removal_looks_for(dockerfile):
     label = re.search(r"^IMAGE_LABEL=(\S+)$", RELEASE, re.MULTILINE).group(1)
-    dockerfile = (SERVICE_DIR / "Dockerfile").read_text("utf-8")
-    assert re.search(rf"^LABEL {re.escape(label)}$", dockerfile, re.MULTILINE)
+    assert re.search(rf"^LABEL {re.escape(label)}$", (SERVICE_DIR / dockerfile).read_text("utf-8"), re.MULTILINE)
 
 
 def test_image_has_no_test_packages():
