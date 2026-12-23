@@ -5,14 +5,14 @@ actions/catalog.py, and their calls go to actions/service.py, which prepares a c
 A name the model was not offered, or a tool that has become a writing one since, is refused by code
 whatever the prompt says.
 
-Local tools, the memory, belong to the service itself: always offered, run at once, and safe to repeat.
+Local tools, the memory and the shell, belong to the service itself: always offered and run at once.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-from collections.abc import Collection, Sequence
+from collections.abc import Awaitable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 SQL_READ_TOOLS = frozenset({"execute_sql", "list_schemas", "list_objects", "get_object_details"})
 # Writes to the owner's Telegram through a company bot; the service has its own chat.
 HIDDEN_PORTAL_TOOLS = frozenset({"notify_me"})
+# Local tools that write to the owner: not for a digest, which works alone.
+DIALOG_TOOLS = frozenset({"send_file"})
+# Local tools a restart must not repeat; the others find or replace what the same call has made.
+RUN_ONCE_TOOLS = frozenset({"run_shell"})
 _SEPARATOR = "__"
 
 REFUSED = "This tool is not available: it changes data or was not offered. Nothing was executed."
@@ -43,20 +47,20 @@ class LocalTools(Protocol):
     @property
     def offers(self) -> Sequence[dict[str, Any]]: ...
 
-    def call(self, name: str, arguments: dict[str, Any], *, key: str, turn_id: int) -> ToolResult: ...
+    def call(
+        self, name: str, arguments: dict[str, Any], *, key: str, turn_id: int
+    ) -> ToolResult | Awaitable[ToolResult]: ...
 
 
 class ToolRegistry:
     """`sql` tools get a prefix, so the same tool of three databases has three names."""
 
-    def __init__(
-        self, db: Database, portal: ToolClient, sql: dict[str, ToolClient], local: LocalTools | None = None
-    ) -> None:
+    def __init__(self, db: Database, portal: ToolClient, sql: dict[str, ToolClient], *local: LocalTools) -> None:
         self._db = db
         self._portal = portal
         self._sql = sql
-        self._local = local
-        self._local_offers = {offer["name"]: offer for offer in local.offers} if local else {}
+        self._local = {offer["name"]: tools for tools in local for offer in tools.offers}
+        self._local_offers = {offer["name"]: offer for tools in local for offer in tools.offers}
         self._live: dict[str, ToolSpec] = {}
 
     async def snapshot(self, *, with_actions: bool = True) -> Snapshot:
@@ -71,7 +75,9 @@ class ToolRegistry:
             if (with_actions if spec.name in CATALOG else spec.read_only)
         }
         # A tool of a server cannot take the name of a local one.
-        offers |= self._local_offers
+        offers |= {
+            name: offer for name, offer in self._local_offers.items() if with_actions or name not in DIALOG_TOOLS
+        }
         return Snapshot([offers[name] for name in sorted(offers)], missing)
 
     async def _specs(self, source: str, client: ToolClient) -> list[ToolSpec] | None:
@@ -98,6 +104,11 @@ class ToolRegistry:
 
     def is_local(self, name: str, offered: Collection[str]) -> bool:
         return name in offered and name in self._local_offers
+
+    @staticmethod
+    def is_repeatable(name: str) -> bool:
+        """Whether a local call interrupted by a restart may run again."""
+        return name not in RUN_ONCE_TOOLS
 
     def is_allowed(self, name: str, offered: Collection[str]) -> bool:
         """Whether the call may go to its server at once. `offered`: names from the snapshot of the epoch."""
@@ -126,9 +137,9 @@ class ToolRegistry:
                     return ToolSpec(**item)
         return None
 
-    def call_local(self, name: str, arguments: dict[str, Any], *, key: str, turn_id: int) -> ToolResult:
-        assert self._local is not None
-        return self._local.call(name, arguments, key=key, turn_id=turn_id)
+    async def call_local(self, name: str, arguments: dict[str, Any], *, key: str, turn_id: int) -> ToolResult:
+        result = self._local[name].call(name, arguments, key=key, turn_id=turn_id)
+        return result if isinstance(result, ToolResult) else await result
 
     async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         """Send a call to its server. The model gets here through is_allowed() or is_action() only."""

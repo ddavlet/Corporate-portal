@@ -20,6 +20,8 @@ services:
     volumes:
       - portal_assistant_data:/data
       - portal_assistant_auth:/auth
+      # Read-only is enough to connect.
+      - portal_assistant_shell_socket:/run/portal-assistant-shell:ro
     networks:
       - brain
     user: "10001:10001"
@@ -47,6 +49,41 @@ services:
       retries: 3
       start_period: 30s
 
+  # Commands of the model. No network, no variables, no files of the host; the brain works without it too.
+  portal_assistant_shell:
+    image: portal-assistant-shell:latest
+    container_name: portal_assistant_shell
+    restart: unless-stopped
+    # No `init`: the server has to be PID 1, commands cannot stop or kill it then.
+    network_mode: none
+    volumes:
+      - portal_assistant_shell_socket:/run/portal-assistant-shell
+    user: "10002:10002"
+    read_only: true
+    tmpfs:
+      - /work:size=200m,mode=0700,uid=10002,gid=10002
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Files in /work count here too.
+    mem_limit: 448m
+    memswap_limit: 448m
+    cpus: 0.5
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "/app/server.py", "--healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
 networks:
   brain:
     ipam:
@@ -58,3 +95,10 @@ volumes:
     name: portal_assistant_data
   portal_assistant_auth:
     name: portal_assistant_auth
+  portal_assistant_shell_socket:
+    name: portal_assistant_shell_socket
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,mode=0755,uid=10002,gid=10002

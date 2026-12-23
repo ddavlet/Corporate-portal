@@ -9,7 +9,7 @@ from __future__ import annotations
 import html
 import re
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from itertools import pairwise
 from typing import Any
 
@@ -20,6 +20,8 @@ CHUNK_LIMIT = 3900
 # Limits of the button that copies a text and of the hint in the input field.
 COPY_LIMIT = 256
 _PLACEHOLDER_LIMIT = 64
+# Telegram takes 1024 units under a document; the rest is left for a topic label.
+CAPTION_LIMIT = 800
 
 FORM_RICH, FORM_HTML, FORM_PLAIN = 0, 1, 2
 
@@ -81,6 +83,8 @@ class Outgoing:
     buttons: list[list[Button]] = field(default_factory=list)
     # Hint of the input field: the client opens a reply to this message. Telegram takes it instead of buttons.
     ask: str | None = None
+    # A file under the text: its name on the disk and the name for the owner, see sandbox/files.py.
+    document: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -88,7 +92,14 @@ class Outgoing:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Outgoing:
         buttons = [[Button(**button) for button in row] for row in data["buttons"]]
-        return cls(html=data["html"], plain=data["plain"], rich=data["rich"], buttons=buttons, ask=data.get("ask"))
+        return cls(
+            html=data["html"],
+            plain=data["plain"],
+            rich=data["rich"],
+            buttons=buttons,
+            ask=data.get("ask"),
+            document=data.get("document"),
+        )
 
 
 def text_length(text: str) -> int:
@@ -213,6 +224,12 @@ def compose(blocks: Sequence[Block], buttons: Iterable[Iterable[Button]] = ()) -
 def note(text: str, buttons: Iterable[Iterable[Button]] = ()) -> Outgoing:
     """A short message of the service itself."""
     return compose([Paragraph(text)], buttons)
+
+
+def document(stored_as: str, name: str, caption: str) -> Outgoing:
+    """A file with a short text under it."""
+    message = compose([Paragraph(clip(caption, CAPTION_LIMIT))])
+    return replace(message, document={"stored_as": stored_as, "name": name})
 
 
 # -- Answers of the model --
@@ -372,7 +389,8 @@ def _keyboard(buttons: list[list[Button]], *, simple: bool) -> dict[str, Any] | 
 def request_params(
     message: Outgoing, form: int, *, label: str | None = None, edit: bool = False
 ) -> tuple[str, dict[str, Any]]:
-    """Method and parameters without the address. `label` names the topic a message could not get into."""
+    """Method and parameters without the address. `label` names the topic a message could not get into.
+    The content of a document is not among them."""
     keyboard = _keyboard(message.buttons, simple=form == FORM_PLAIN)
     if message.ask and not edit:
         keyboard = {"force_reply": True, "input_field_placeholder": message.ask[:_PLACEHOLDER_LIMIT]}
@@ -387,4 +405,6 @@ def request_params(
     else:
         params["text"] = f"<b>{_escape(label)}</b>\n{message.html}" if label else message.html
         params["parse_mode"] = "HTML"
+    if message.document:
+        return "sendDocument", {"caption": params["text"], "parse_mode": params.get("parse_mode")}
     return "editMessageText" if edit else "sendMessage", params

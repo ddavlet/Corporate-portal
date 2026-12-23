@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs portal-apply-env postgres-mcp-apply-auth rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards retry-failed-invest-cards reconcile-telegram-deliveries backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local assistant-deploy assistant-logs assistant-status assistant-stop assistant-rollback assistant-memory-import assistant-memory-export
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs portal-apply-env postgres-mcp-apply-auth rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards retry-failed-invest-cards reconcile-telegram-deliveries backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local assistant-deploy assistant-refresh-code assistant-logs assistant-status assistant-stop assistant-rollback assistant-memory-import assistant-memory-export
 
 help:
 	@echo ""
@@ -86,6 +86,7 @@ help:
 	@echo "  make portal-apply-env — применить изменения .env к backend_v2 без деплоя (портал недоступен несколько секунд)"
 	@echo "  make postgres-mcp-apply-auth — применить список логинов POSTGRES_MCP_HTPASSWD к трём postgres-mcp"
 	@echo "  make assistant-deploy — выпустить помощника владельца (portal-assistant) из origin/main; портал не затрагивается"
+	@echo "  make assistant-refresh-code — обновить у помощника копию кода портала до версии на сервере (после деплоя портала)"
 	@echo "  make assistant-logs [ASSISTANT_LOGS_TAIL=200] — логи помощника"
 	@echo "  make assistant-status — выпуск, состояние и память помощника"
 	@echo "  make assistant-stop  — остановить помощника (данные и вход в портал остаются)"
@@ -753,13 +754,34 @@ ASSISTANT_LOGS_TAIL ?= 200
 ASSISTANT_RELEASE    = cd $(ASSISTANT_DIR)/releases 2>/dev/null || { echo '❌  Помощник ещё не выпущен.' >&2; exit 1; }; \
 	bash \"\$$(ls -1td */ | head -1)portal-assistant/release.sh\"
 
+# Копия кода портала для shell помощника: версия с сервера, только из git и только по списку.
+ASSISTANT_CODE_PATHS := backend_v2/apps backend_v2/config backend_v2/cron frontend_v2/src docs Makefile docker-compose.yml \
+	':(exclude,glob)**/seed_test_data.py' ':(exclude,glob)**/.env*' ':(exclude)docs/superpowers'
+# Готовит $$pack/code.tar; ничего не отправляет.
+ASSISTANT_PACK_CODE   = pack=$$(mktemp -d); trap 'rm -rf "$$pack"' EXIT; \
+	portal_sha=$$(ssh $(SERVER) "git -C $(REMOTE_DIR) rev-parse HEAD" </dev/null); \
+	git cat-file -e "$$portal_sha^{commit}" 2>/dev/null || git fetch --quiet origin || true; \
+	if ! git cat-file -e "$$portal_sha^{commit}" 2>/dev/null; then \
+		echo "❌  Версии портала с сервера нет в этом репозитории: '$$portal_sha'. Ничего не отправлено." >&2; \
+		exit 1; \
+	fi; \
+	echo "Копия кода портала $$portal_sha"; \
+	printf '%s\n' "$$portal_sha" >"$$pack/GIT_SHA"; \
+	git log -200 --date=short --format='%h %ad %s' "$$portal_sha" >"$$pack/GIT_LOG"; \
+	git archive --add-file="$$pack/GIT_SHA" --add-file="$$pack/GIT_LOG" -o "$$pack/code.tar" "$$portal_sha" -- $(ASSISTANT_CODE_PATHS)
+
 assistant-deploy:
 	git fetch origin main
-	@set -e; sha=$$(git rev-parse origin/main); \
+	@set -e; $(ASSISTANT_PACK_CODE); \
+	sha=$$(git rev-parse origin/main); \
 	echo "Выпуск помощника $$sha"; \
 	git archive "$$sha" portal-assistant | \
 		ssh $(SERVER) "mkdir -p $(ASSISTANT_DIR)/releases/$$sha && tar -x -C $(ASSISTANT_DIR)/releases/$$sha"; \
-	ssh $(SERVER) "bash $(ASSISTANT_DIR)/releases/$$sha/portal-assistant/release.sh deploy $$sha"
+	ssh $(SERVER) "bash $(ASSISTANT_DIR)/releases/$$sha/portal-assistant/release.sh deploy $$sha" <"$$pack/code.tar"
+
+assistant-refresh-code:
+	@set -e; $(ASSISTANT_PACK_CODE); \
+	ssh $(SERVER) "$(ASSISTANT_RELEASE) refresh-code" <"$$pack/code.tar"
 
 assistant-logs:
 	@ssh $(SERVER) "$(ASSISTANT_RELEASE) logs $(ASSISTANT_LOGS_TAIL)"

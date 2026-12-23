@@ -39,6 +39,9 @@ from .portal.mcp_client import portal_tools
 from .portal.oauth import LoginRequired, PortalAuth, PortalUnreachable
 from .portal.sql_client import sql_tools
 from .portal.tool_registry import ToolRegistry
+from .sandbox.files import Files
+from .sandbox.shell_client import ShellClient
+from .sandbox.tools import SandboxTools
 from .storage.db import Database, StorageError
 from .telegram.api import TelegramApi
 from .telegram.commands import LOGIN_BUTTON, Dispatcher
@@ -84,9 +87,11 @@ class Service:
         self._api = TelegramApi(config.telegram_token, http)
         self._auth = PortalAuth(PORTAL_MCP_URL, http, config.auth_dir)
         self._topics = Topics(db, self._api, config.owner_id)
-        self._outbox = Outbox(db, self._api, config.owner_id, self._topics)
+        files = Files(db, config.data_dir / "files")
+        self._outbox = Outbox(db, self._api, config.owner_id, self._topics, files)
         self._counter = DecisionCounter(db, self._api, self._outbox, self._topics, config.owner_id)
         memory = Memory(db)
+        sandbox = SandboxTools(db, ShellClient(), files, self._outbox)
         registry = ToolRegistry(
             db,
             portal_tools(PORTAL_MCP_URL, self._auth, ALLOWED_HOSTS),
@@ -95,6 +100,7 @@ class Service:
                 for name, url in SQL_MCP_URLS.items()
             },
             MemoryTools(memory),
+            sandbox,
         )
         budget = Budget(db)
         digests = Digests(db, budget, memory)
@@ -116,6 +122,7 @@ class Service:
             self._topics,
             self._actions,
             digests,
+            sandbox,
             effort=config.effort,
         )
         self._queue = TurnQueue(db, loop, self._outbox, self._topics, budget, digests, self._api, config.owner_id)

@@ -1,7 +1,7 @@
 """The whole service on fakes: real database, dispatcher, queue, loop and outbox."""
 import httpx2
 
-from fakes import OWNER, FakeModel, FakeSpeech, FakeTelegram, FakeTools
+from fakes import OWNER, FakeModel, FakeShell, FakeSpeech, FakeTelegram, FakeTools
 from portal_assistant.actions.callbacks import CardButtons
 from portal_assistant.actions.cards import Cards
 from portal_assistant.actions.service import Actions
@@ -17,6 +17,8 @@ from portal_assistant.memory.tools import MemoryTools
 from portal_assistant.memory.transfer import Transfers
 from portal_assistant.portal.oauth import PortalAuth
 from portal_assistant.portal.tool_registry import ToolRegistry
+from portal_assistant.sandbox.files import Files
+from portal_assistant.sandbox.tools import SandboxTools
 from portal_assistant.telegram.commands import Dispatcher
 from portal_assistant.telegram.outbox import Outbox
 from portal_assistant.telegram.poller import LoginReturns, Poller
@@ -25,7 +27,7 @@ from portal_assistant.voice.keyterms import Keyterms
 from portal_assistant.voice.service import Cleanup, Voice
 
 MODEL = "claude-opus-5-6"
-MEMORY_TOOLS = sorted(offer["name"] for offer in MemoryTools.offers)
+LOCAL_TOOLS = sorted(offer["name"] for offer in [*MemoryTools.offers, *SandboxTools.offers])
 
 
 class FakePortal:
@@ -52,23 +54,26 @@ class FakePortal:
 class Assistant:
     """Creating a second one over the same database is a restart of the service."""
 
-    def __init__(self, db, clock, auth_dir, *, model=None, portal=None, sql=None, telegram=None, speech=None, has_speech=True):
+    def __init__(self, db, clock, auth_dir, *, model=None, portal=None, sql=None, telegram=None, speech=None, has_speech=True, shell=None):
         self.db = db
         self.clock = clock
         self.model = model or FakeModel()
         self.portal = portal or FakeTools()
         self.telegram = telegram or FakeTelegram()
         self.speech = speech or FakeSpeech()
+        self.shell = shell or FakeShell()
         self.oauth = FakePortal()
         self.auth = PortalAuth("https://app.kolberg.uz/mcp", self.oauth.client(), auth_dir, now=clock)
         api = self.telegram.api
         self.topics = Topics(db, api, OWNER)
-        self.outbox = Outbox(db, api, OWNER, self.topics)
+        files = Files(db, auth_dir / "files")
+        self.outbox = Outbox(db, api, OWNER, self.topics, files)
+        self.sandbox = SandboxTools(db, self.shell, files, self.outbox)
         self.budget = Budget(db)
         self.memory = Memory(db)
         self.memory_tools = MemoryTools(self.memory)
         self.digests = Digests(db, self.budget, self.memory)
-        self.registry = ToolRegistry(db, self.portal, sql or {}, self.memory_tools)
+        self.registry = ToolRegistry(db, self.portal, sql or {}, self.memory_tools, self.sandbox)
         self.actions = Actions(db, self.registry, Cards(db, self.outbox))
         self.epochs = Epochs(db, self.registry, self.topics, self.memory, MODEL)
 
@@ -84,6 +89,7 @@ class Assistant:
             self.topics,
             self.actions,
             self.digests,
+            self.sandbox,
             effort="medium",
             sleep=sleep,
         )
