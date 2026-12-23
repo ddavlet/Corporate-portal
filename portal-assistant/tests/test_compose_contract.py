@@ -158,7 +158,7 @@ def test_shell_image():
 
 
 def test_portal_directory_is_only_asked_for_its_version():
-    pack = re.search(r"^ASSISTANT_PACK_CODE +=(.*(?:\\\n.*)*)", MAKEFILE, re.MULTILINE).group(1)
+    pack = re.search(r"^ASSISTANT_PACK_CODE +=((?:.*\\\n)*.*)", MAKEFILE, re.MULTILINE).group(1)
     assert re.findall(r"ssh .*", pack) == ['ssh $(SERVER) "git -C $(REMOTE_DIR) rev-parse HEAD" </dev/null); \\']
 
 
