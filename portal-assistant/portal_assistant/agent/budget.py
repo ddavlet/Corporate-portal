@@ -93,8 +93,8 @@ class Budget:
         cost = cost_micros(model, tokens)
         self._db.execute(
             "INSERT INTO usage (day, kind, turn_id, epoch_id, model, input_tokens, output_tokens, cache_read_tokens, "
-            "cache_write_5m_tokens, cache_write_1h_tokens, cost_micros, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "cache_write_5m_tokens, cache_write_1h_tokens, web_searches, cost_micros, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 self.today(),
                 kind,
@@ -106,6 +106,7 @@ class Budget:
                 tokens.cache_read,
                 tokens.cache_write_5m,
                 tokens.cache_write_1h,
+                tokens.web_searches,
                 cost,
                 self._db.now_iso(),
             ),

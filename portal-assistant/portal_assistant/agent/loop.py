@@ -26,12 +26,14 @@ from ..digest.runner import MAX_CALLS as MAX_DIGEST_STEPS
 from ..digest.runner import Digests
 from ..log_redaction import redact
 from ..portal.tool_registry import REFUSED, ToolRegistry
+from ..sandbox import web_search
 from ..sandbox.tools import SandboxTools
+from ..sandbox.url_policy import OWNER, UrlPolicy, addresses_in
 from ..storage.db import Database
 from ..telegram.topics import Topics
 from .budget import Budget
 from .epochs import Epochs, cache_control
-from .pricing import tokens_of
+from .pricing import Tokens, last_pass_of, tokens_of
 from .prompts import WRAP_UP, action_results, digest_task, format_request, forwarded, service_note, user_content
 
 logger = logging.getLogger(__name__)
@@ -97,6 +99,7 @@ class AgentLoop:
         actions: Actions,
         digests: Digests,
         sandbox: SandboxTools,
+        urls: UrlPolicy,
         *,
         effort: str,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
@@ -110,6 +113,8 @@ class AgentLoop:
         self._actions = actions
         self._digests = digests
         self._sandbox = sandbox
+        self._urls = urls
+        self._searches = web_search.SearchJournal(db, urls)
         self._effort = effort
         self._sleep = sleep
         self._zone = ZoneInfo(TIMEZONE)
@@ -210,7 +215,7 @@ class AgentLoop:
             "WHERE r.turn_id = ? AND s.kind = 'assistant' ORDER BY s.seq DESC LIMIT 1",
             (turn_id,),
         )
-        return _text_of(step["content"]) if step else ""
+        return _text_of(json.loads(step["content"])) if step else ""
 
     # -- Steps --
 
@@ -286,6 +291,9 @@ class AgentLoop:
             if reports:
                 content.insert(0, {"type": "text", "text": action_results(reports)})
             self._add_step(turn["id"], epoch["id"], "user", content)
+            if message["kind"] == "text" and not message["is_forwarded"]:
+                # Only what he typed: a quotation, a forwarded text and recognized speech are not his words.
+                self._urls.remember(addresses_in(message["text"]), OWNER)
             self._touch(epoch["id"])
 
     def _replaced_text(self, message_id: int | None) -> str:
@@ -316,6 +324,7 @@ class AgentLoop:
         content = [block.to_dict(mode="json") for block in response.content]
         kept = bool(content) and response.stop_reason not in _DISCARDED
         tokens = tokens_of(response.usage)
+        context = self._context_after(epoch, response.usage, tokens, content)
         offered = {tool["name"] for tool in json.loads(epoch["tools"])}
         with self._db.transaction():
             step_id = self._add_step(
@@ -336,12 +345,32 @@ class AgentLoop:
                             self._db.now_iso(),
                         ),
                     )
+            self._searches.record(turn["id"], content)
             self._budget.record(
                 kind=turn["kind"], model=response.model, tokens=tokens, turn_id=turn["id"], epoch_id=epoch["id"]
             )
-            self._db.execute("UPDATE epochs SET context_tokens = ? WHERE id = ?", (tokens.context, epoch["id"]))
+            self._db.execute("UPDATE epochs SET context_tokens = ? WHERE id = ?", (context, epoch["id"]))
             self._touch(epoch["id"])
-        logger.info("turn %s: stop_reason=%s context=%s", turn["id"], response.stop_reason, tokens.context)
+        logger.info("turn %s: stop_reason=%s context=%s", turn["id"], response.stop_reason, context)
+
+    def _context_after(self, epoch: sqlite3.Row, usage: Any, tokens: Tokens, content: list[dict[str, Any]]) -> int:
+        """Size of the conversation with a new answer that is not saved yet."""
+        if not web_search.is_used(content):
+            return tokens.context
+        last_pass = last_pass_of(usage)
+        if last_pass is not None:
+            return last_pass.context
+        # Estimated from above: the size before and what has come since then.
+        known = self._epochs.get(epoch["id"])["context_tokens"]
+        row = self._db.one(
+            "SELECT COALESCE(SUM(LENGTH(content)), 0) AS n FROM steps WHERE epoch_id = ? AND kind <> 'discarded' "
+            "AND id > (SELECT COALESCE(MAX(id), 0) FROM steps WHERE epoch_id = ? AND kind = 'assistant')",
+            (epoch["id"], epoch["id"]),
+        )
+        chars = (row["n"] if row else 0) + len(json.dumps(content, ensure_ascii=False))
+        if not known:
+            chars += len(epoch["system_prompt"]) + len(epoch["tools"]) + len(epoch["context"] or "")
+        return min(tokens.context, known + chars // _CHARS_PER_TOKEN)
 
     async def _after_answer(self, turn: sqlite3.Row, epoch: sqlite3.Row, step: sqlite3.Row) -> Outcome | None:
         """What follows a saved answer. None: the model has to be asked again."""
@@ -366,14 +395,29 @@ class AgentLoop:
             return None
         if stop_reason == "model_context_window_exceeded":
             self._epochs.close(epoch["id"], "overflow")
-        text = _text_of(step["content"])
+        blocks = self._answer_of(step)
+        text = _text_of(blocks)
         if not text:
             logger.warning("turn %s: no text, stop_reason=%s", turn["id"], stop_reason)
             return Outcome("failed", reason="empty")
         if stop_reason not in ("end_turn", "stop_sequence"):
             logger.warning("turn %s: the answer is incomplete, stop_reason=%s", turn["id"], stop_reason)
             text += "\n\nОтвет обрезан: он не поместился целиком."
+        sources = web_search.sources_of(blocks)
+        if sources:
+            text += "\n\nИсточники:\n" + "\n".join(f"- {url}" for url in sources)
         return Outcome("answer", text)
+
+    def _answer_of(self, step: sqlite3.Row) -> list[dict[str, Any]]:
+        """Blocks of the answer. What follows a `pause_turn` is only the continuation of the paused part."""
+        blocks = json.loads(step["content"])
+        for earlier in self._db.all(
+            "SELECT * FROM steps WHERE turn_id = ? AND seq < ? ORDER BY seq DESC", (step["turn_id"], step["seq"])
+        ):
+            if earlier["kind"] != "assistant" or earlier["stop_reason"] != "pause_turn":
+                break
+            blocks = json.loads(earlier["content"]) + blocks
+        return blocks
 
     # -- Tools --
 
@@ -456,7 +500,7 @@ class AgentLoop:
             # The breakpoint moves with the end of the conversation.
             "cache_control": cache,
         }
-        tools = json.loads(epoch["tools"])
+        tools = self._searches.limit(json.loads(epoch["tools"]), turn["id"])
         if tools:
             request["tools"] = tools
             if self._digests.is_wrapping_up(turn["id"]) and self._digests.final_calls_left(turn["id"]) == 1:
@@ -505,11 +549,17 @@ class AgentLoop:
             started_at = self._db.now()
             try:
                 text = ""
+                passes = None
                 async for event in stream:
                     if event.type == "text":
                         text += event.text
                         on_text(text)
-                return await stream.get_final_message()
+                    elif event.type == "message_delta":
+                        passes = getattr(event.usage, "iterations", None)
+                message = await stream.get_final_message()
+                # The SDK does not carry them over to the message.
+                message.usage.iterations = passes
+                return message
             except BaseException:
                 self._record_unfinished(turn, epoch, stream, started_at)
                 raise
@@ -522,20 +572,34 @@ class AgentLoop:
         except AssertionError:
             return
         tokens = tokens_of(message.usage)
+        blocks = [block.to_dict(mode="json") for block in message.content]
         if message.stop_reason is None:
-            written = json.dumps([block.to_dict(mode="json") for block in message.content], ensure_ascii=False)
+            written = json.dumps(blocks, ensure_ascii=False)
             seconds = (self._db.now() - started_at).total_seconds()
             estimate = max(len(written) // _CHARS_PER_TOKEN, int(seconds * _OUTPUT_TOKENS_PER_SECOND))
-            tokens = replace(tokens, output=max(tokens.output, min(estimate, MAX_TOKENS)))
-        self._budget.record(
-            kind=turn["kind"], model=message.model, tokens=tokens, turn_id=turn["id"], epoch_id=epoch["id"]
-        )
+            tokens = replace(
+                tokens,
+                output=max(tokens.output, min(estimate, MAX_TOKENS)),
+                web_searches=max(tokens.web_searches, web_search.count(blocks)),
+            )
+        with self._db.transaction():
+            # The queries have left already, whatever becomes of the answer.
+            self._searches.record(turn["id"], blocks)
+            self._budget.record(
+                kind=turn["kind"], model=message.model, tokens=tokens, turn_id=turn["id"], epoch_id=epoch["id"]
+            )
 
 
-def _text_of(content: str) -> str:
-    """The text of a saved answer."""
-    blocks = [block["text"].strip() for block in json.loads(content) if block["type"] == "text"]
-    return "\n\n".join(text for text in blocks if text)
+def _text_of(blocks: list[dict[str, Any]]) -> str:
+    """The text of an answer. One with sources comes in pieces, cut in the middle of a sentence: neighbours
+    are joined as they are, and only something else between them, such as a search, starts a new paragraph."""
+    parts = [""]
+    for block in blocks:
+        if block["type"] == "text":
+            parts[-1] += block["text"]
+        elif parts[-1]:
+            parts.append("")
+    return "\n\n".join(part.strip() for part in parts if part.strip())
 
 
 def _retry_after(error: anthropic.APIStatusError) -> float | None:

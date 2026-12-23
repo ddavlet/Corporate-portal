@@ -8,16 +8,18 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 from ..config import TIMEZONE
 from ..storage.db import Database, from_iso
 from ..telegram.outbox import Outbox
 from ..telegram.render import CHUNK_LIMIT, Block, Button, Details, Outgoing, Paragraph, clip, compose, size_of
-from .catalog import CATALOG, request_id_of, title_of
+from .catalog import CATALOG, OPEN_PAGE, request_id_of, title_of
 from .previews import PAYMENT_WITHOUT_EXPENSE, STEP_UNKNOWN, blocked_reason
 from .texts import (
     DECISIONS,
@@ -391,6 +393,28 @@ def _open_buttons(group: Sequence[sqlite3.Row], *, is_blocked: bool, can_refresh
     return rows
 
 
+def _render_page(action: sqlite3.Row) -> Outgoing:
+    """A web address the owner is asked about. It is shown in full: data could be hidden in any part of it."""
+    url = json.loads(action["arguments"])["url"]
+    states = {
+        "pending": "Этого адреса не было в ваших сообщениях, в поиске и на открытых страницах. Проверьте, нет ли в нём лишнего.",
+        "done": "✅ Адрес разрешён. Напишите «продолжай», и я открою страницу.",
+        "cancelled": "Не открываю.",
+    }
+    # Normalized: no backticks or spaces, so nothing gets out of the code.
+    blocks = [Paragraph(f"**{title_of(OPEN_PAGE)}** · `{urlsplit(url).hostname}`"), Paragraph(f"`{url}`")]
+    # Invisible characters and those that turn the text around are shown as a mark: something is hidden there.
+    readable = "".join("\ufffd" if unicodedata.category(char).startswith("C") else char for char in plain(unquote(url)))
+    if "%" in url and readable != url:
+        blocks.append(Paragraph(clip(f"Читается так: {readable}", CHUNK_LIMIT - size_of(blocks) - _RESERVE)))
+    blocks.append(Paragraph(states[action["state"]]))
+    buttons = [
+        [Button("Открыть", data=button_data(EXECUTE, action), style="primary")],
+        [Button("Не открывать", data=button_data(CANCEL, action))],
+    ]
+    return compose(blocks, buttons if action["state"] == "pending" else [])
+
+
 def main_of(group: Sequence[sqlite3.Row]) -> sqlite3.Row:
     """The variant the owner has chosen, or the first one."""
     return next((action for action in group if action["outcome"] not in NOT_CHOSEN), group[0])
@@ -405,6 +429,8 @@ def render(
     is_undone: bool = False,
 ) -> Outgoing:
     action = main_of(group)
+    if action["tool"] == OPEN_PAGE:
+        return _render_page(action)
     arguments = json.loads(action["arguments"])
     url = request_url(action["company"], request_id_of(arguments))
     link = [[Button("Открыть заявку", url=url)]] if url else []

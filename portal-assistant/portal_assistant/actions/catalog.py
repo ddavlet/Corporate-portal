@@ -13,6 +13,8 @@ from typing import Any, Literal
 PreviewKind = Literal["token", "dry_run", "service"]
 
 COMPANY = "company"
+# A tool of the service with a card of its own, see pages.py. It is not in the table: the portal has no part in it.
+OPEN_PAGE = "open_page"
 _PREVIEW_PARAMS = frozenset({"dry_run", "confirm_token"})
 
 
@@ -189,6 +191,8 @@ CARD_NOTE = (
 
 
 def title_of(tool: str) -> str:
+    if tool == OPEN_PAGE:
+        return "Открыть страницу"
     known = CATALOG.get(tool)
     return known.title if known else tool
 

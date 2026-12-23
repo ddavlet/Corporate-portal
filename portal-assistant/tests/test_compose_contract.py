@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from portal_assistant.sandbox import shell_client
+from portal_assistant.sandbox import fetch_client, shell_client
 
 ROOT = Path(__file__).parents[2]
 SERVICE_DIR = ROOT / "portal-assistant"
@@ -19,12 +19,13 @@ RELEASE = (SERVICE_DIR / "release.sh").read_text("utf-8")
 
 BRAIN = "portal_assistant"
 SHELL = "portal_assistant_shell"
+FETCH = "portal_assistant_fetch"
 SOCKET_DIR = "/run/portal-assistant-shell"
 # Memory, CPU, pids of the plan; a new container has to be added here.
 LIMITS = {
     BRAIN: ("384m", 0.5, 128),
     SHELL: ("448m", 0.5, 128),
-    "portal_assistant_fetch": ("128m", 0.25, 64),
+    FETCH: ("128m", 0.25, 64),
 }
 SECRET_RE = re.compile(r"TOKEN|KEY|PASSWORD|SECRET|USER|_ID$")
 TARGETS = (
@@ -34,6 +35,7 @@ TARGETS = (
     "assistant-status",
     "assistant-stop",
     "assistant-rollback",
+    "assistant-check",
     "assistant-memory-import",
     "assistant-memory-export",
 )
@@ -146,6 +148,58 @@ def test_containers_share_only_the_socket():
     assert str(shell_client.SOCKET) == f"{SOCKET_DIR}/shell.sock"
 
 
+def test_every_container_of_the_plan_is_here():
+    assert set(SERVICES) == set(LIMITS)
+
+
+def test_fetch_has_its_own_network_and_no_variables():
+    service = SERVICES[FETCH]
+    assert service["networks"] == ["fetch"]
+    assert SERVICES[BRAIN]["networks"] == ["brain"]
+    assert not {"network_mode", "environment", "env_file", "tmpfs"} & set(service)
+    assert len({service["user"] for service in SERVICES.values()}) == len(SERVICES)
+    # The rules of the firewall name these subnets.
+    subnets = {name: network["ipam"]["config"][0]["subnet"] for name, network in COMPOSE["networks"].items()}
+    assert subnets == {"brain": "10.213.10.0/28", "fetch": "10.213.20.0/28"}
+
+
+def test_names_are_not_resolved_by_the_host():
+    for name in (BRAIN, FETCH):
+        assert SERVICES[name]["dns"] == ["1.1.1.1", "8.8.8.8"]
+
+
+def test_fetch_shares_only_its_socket():
+    directory = "/run/portal-assistant-fetch"
+    assert SERVICES[FETCH]["volumes"] == [f"portal_assistant_fetch_socket:{directory}"]
+    assert [volume for volume in SERVICES[BRAIN]["volumes"] if "fetch" in volume] == [
+        f"portal_assistant_fetch_socket:{directory}:ro"
+    ]
+    options = COMPOSE["volumes"]["portal_assistant_fetch_socket"]["driver_opts"]
+    assert options["type"] == "tmpfs"
+    assert {"size=1m", "uid=10003", "gid=10003"} <= set(options["o"].split(","))
+    assert str(fetch_client.SOCKET) == f"{directory}/fetch.sock"
+
+
+def test_fetch_image():
+    dockerfile = (SERVICE_DIR / "fetch" / "Dockerfile").read_text("utf-8")
+    assert re.search(r"^USER 10003:10003$", dockerfile, re.MULTILINE)
+    assert re.search(r'^CMD \["python", "/app/server\.py"\]$', dockerfile, re.MULTILINE)
+    copied = re.search(r"^COPY (.+) /app/$", dockerfile, re.MULTILINE).group(1).split()
+    ignored = (SERVICE_DIR / "fetch" / "Dockerfile.dockerignore").read_text("utf-8").split()
+    assert ignored == ["*", *(f"!{name}" for name in copied)]
+    assert all((SERVICE_DIR / "fetch" / name).is_file() for name in copied)
+    service = SERVICES[FETCH]
+    assert service["restart"] == "unless-stopped"
+    assert service["healthcheck"]["test"] == ["CMD", "python", "/app/server.py", "--healthcheck"]
+
+
+def test_address_of_the_server_is_not_in_the_repository():
+    known = {"1.1.1.1", "8.8.8.8", "127.0.0.1"}
+    for name in ("docker-compose.yml", "release.sh", "portal_assistant/selfcheck.py"):
+        found = set(re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", (SERVICE_DIR / name).read_text("utf-8")))
+        assert {address for address in found if not address.startswith("10.213.")} <= known
+
+
 def test_brain_does_not_wait_for_the_shell():
     assert all("depends_on" not in service for service in SERVICES.values())
 
@@ -168,7 +222,7 @@ def test_image_runs_without_root_and_copies_only_code():
     assert (SERVICE_DIR / ".dockerignore").read_text("utf-8").splitlines()[0] == "*"
 
 
-@pytest.mark.parametrize("dockerfile", ["Dockerfile", "shell/Dockerfile"])
+@pytest.mark.parametrize("dockerfile", ["Dockerfile", "shell/Dockerfile", "fetch/Dockerfile"])
 def test_image_has_the_label_its_removal_looks_for(dockerfile):
     label = re.search(r"^IMAGE_LABEL=(\S+)$", RELEASE, re.MULTILINE).group(1)
     assert re.search(rf"^LABEL {re.escape(label)}$", (SERVICE_DIR / dockerfile).read_text("utf-8"), re.MULTILINE)
@@ -213,6 +267,14 @@ def test_previous_image_is_made_and_checked_before_the_start():
     save = RELEASE.split("\nsave_previous() {", 1)[1].split("\n}", 1)[0]
     assert 'docker tag "$current_id" "$IMAGE:previous"' in save
     assert '[ "$(image_id "$IMAGE:previous")" = "$current_id" ] || fail' in save
+
+
+@pytest.mark.parametrize("function", ["deploy", "refresh_code", "rollback"])
+def test_release_is_recorded_only_after_the_check(function):
+    body = RELEASE.split(f"\n{function}() {{", 1)[1].split("\n}", 1)[0]
+    order = [body.index(step) for step in ("stop_unless_checked", "check_or_fail", '>"$BASE/current"')]
+    assert order == sorted(order)
+    assert body.count("check_or_fail") >= 1
 
 
 def test_rollback_refuses_without_the_previous_image():

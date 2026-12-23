@@ -22,8 +22,11 @@ services:
       - portal_assistant_auth:/auth
       # Read-only is enough to connect.
       - portal_assistant_shell_socket:/run/portal-assistant-shell:ro
+      - portal_assistant_fetch_socket:/run/portal-assistant-fetch:ro
     networks:
       - brain
+    # Not the resolver of the host: the firewall closes the host to the container.
+    dns: [1.1.1.1, 8.8.8.8]
     user: "10001:10001"
     read_only: true
     tmpfs:
@@ -84,11 +87,49 @@ services:
       retries: 3
       start_period: 10s
 
+  # Web pages. Reaches only the public internet, has no variables; the brain works without it too.
+  portal_assistant_fetch:
+    image: portal-assistant-fetch:latest
+    container_name: portal_assistant_fetch
+    restart: unless-stopped
+    init: true
+    networks:
+      - fetch
+    dns: [1.1.1.1, 8.8.8.8]
+    volumes:
+      - portal_assistant_fetch_socket:/run/portal-assistant-fetch
+    user: "10003:10003"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.25
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "/app/server.py", "--healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+# The firewall of the server knows these subnets.
 networks:
   brain:
     ipam:
       config:
         - subnet: 10.213.10.0/28
+  fetch:
+    ipam:
+      config:
+        - subnet: 10.213.20.0/28
 
 volumes:
   portal_assistant_data:
@@ -102,3 +143,10 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: size=1m,mode=0755,uid=10002,gid=10002
+  portal_assistant_fetch_socket:
+    name: portal_assistant_fetch_socket
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,mode=0755,uid=10003,gid=10003

@@ -5,7 +5,8 @@ actions/catalog.py, and their calls go to actions/service.py, which prepares a c
 A name the model was not offered, or a tool that has become a writing one since, is refused by code
 whatever the prompt says.
 
-Local tools, the memory and the shell, belong to the service itself: always offered and run at once.
+Local tools, the memory and the sandbox, belong to the service itself: always offered and run at once.
+The web search is offered with them, but Anthropic runs it: a call of it never comes here.
 """
 from __future__ import annotations
 
@@ -26,8 +27,8 @@ logger = logging.getLogger(__name__)
 SQL_READ_TOOLS = frozenset({"execute_sql", "list_schemas", "list_objects", "get_object_details"})
 # Writes to the owner's Telegram through a company bot; the service has its own chat.
 HIDDEN_PORTAL_TOOLS = frozenset({"notify_me"})
-# Local tools that write to the owner: not for a digest, which works alone.
-DIALOG_TOOLS = frozenset({"send_file"})
+# Local tools not for a digest, which works alone: they write to the owner or reach the internet.
+DIALOG_TOOLS = frozenset({"send_file", "open_page", "web_search"})
 # Local tools a restart must not repeat; the others find or replace what the same call has made.
 RUN_ONCE_TOOLS = frozenset({"run_shell"})
 _SEPARATOR = "__"
@@ -59,7 +60,8 @@ class ToolRegistry:
         self._db = db
         self._portal = portal
         self._sql = sql
-        self._local = {offer["name"]: tools for tools in local for offer in tools.offers}
+        # A tool of the API has a type of its own instead of a schema.
+        self._local = {offer["name"]: tools for tools in local for offer in tools.offers if "type" not in offer}
         self._local_offers = {offer["name"]: offer for tools in local for offer in tools.offers}
         self._live: dict[str, ToolSpec] = {}
 
@@ -103,7 +105,7 @@ class ToolRegistry:
         )
 
     def is_local(self, name: str, offered: Collection[str]) -> bool:
-        return name in offered and name in self._local_offers
+        return name in offered and name in self._local
 
     @staticmethod
     def is_repeatable(name: str) -> bool:

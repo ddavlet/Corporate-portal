@@ -242,6 +242,7 @@ Do not create new worktrees manually — use the existing slots only.
 | `make assistant-refresh-code` | Update the assistant's read-only copy of the portal code to the version on the server |
 | `make assistant-logs` / `assistant-status` / `assistant-stop` | Logs, state, stop of the assistant |
 | `make assistant-rollback` | Return the assistant to its previous release |
+| `make assistant-check` | Check the isolation of the assistant's containers (also runs on deploy, rollback and code refresh) |
 | `make assistant-memory-import` | Copy the journal, digests and reference files into the assistant's memory (run from the main project folder) |
 | `make assistant-memory-export` | Export the journal and digests to a new folder in `docs/superpowers/assistant/` |
 

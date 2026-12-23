@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from ..config import TIMEZONE
 from ..memory.service import Memory
 from ..portal.tool_registry import Snapshot, ToolRegistry
+from ..sandbox import web_search
 from ..storage.db import Database, from_iso, to_iso
 from ..telegram.topics import CASE, Topics
 from .prompts import SYSTEM_PROMPT, remembered
@@ -79,15 +80,25 @@ class Epochs:
         )
 
     def messages(self, epoch: sqlite3.Row) -> list[dict[str, Any]]:
-        """The whole history as the model saw it, from the stored JSON."""
+        """The whole history as the model saw it, from the stored JSON.
+
+        Only a search that has not run is left out once a message follows it: the API would refuse the request.
+        """
         history: list[dict[str, Any]] = []
         if epoch["context"]:
             history.append({"role": "user", "content": [{"type": "text", "text": epoch["context"]}]})
-        for step in self._db.all(
+        rows = self._db.all(
             "SELECT kind, content FROM steps WHERE epoch_id = ? AND kind <> 'discarded' ORDER BY id", (epoch["id"],)
-        ):
-            role = "assistant" if step["kind"] == "assistant" else "user"
-            history.append({"role": role, "content": json.loads(step["content"])})
+        )
+        steps = [(row["kind"], json.loads(row["content"])) for row in rows]
+        dropped = web_search.open_calls([block for kind, content in steps if kind == "assistant" for block in content])
+        last_message = max((number for number, (kind, _) in enumerate(steps) if kind == "user"), default=0)
+        for number, (kind, content) in enumerate(steps):
+            if kind == "assistant" and number < last_message and web_search.open_calls(content) & dropped:
+                content = [block for block in content if block.get("id") not in dropped]
+                if all(block["type"] in ("thinking", "redacted_thinking") for block in content):
+                    continue
+            history.append({"role": "assistant" if kind == "assistant" else "user", "content": content})
         return history
 
     def _place(self, turn: sqlite3.Row) -> tuple[str, int | None]:
@@ -106,10 +117,21 @@ class Epochs:
             return "size"
         if epoch["model"] != self._model or epoch["system_prompt"] != SYSTEM_PROMPT:
             return "release"
+        if self._has_open_search(epoch):
+            return "search"
         digest = self._db.one(
             "SELECT 1 FROM turns WHERE kind = 'digest' AND state = 'done' AND finished_at > ?", (epoch["opened_at"],)
         )
         return "digest" if digest else None
+
+    def _has_open_search(self, epoch: sqlite3.Row) -> bool:
+        """A turn was stopped or paused before its search has run. The API would refuse a new message there;
+        the turn itself, if it goes on, does so in its own epoch."""
+        steps = self._db.all(
+            "SELECT content FROM steps WHERE epoch_id = ? AND kind = 'assistant' AND content LIKE '%web_search%'",
+            (epoch["id"],),
+        )
+        return bool(web_search.open_calls([block for step in steps for block in json.loads(step["content"])]))
 
     def _open(self, kind: str, topic_id: int | None, snapshot: Snapshot, context: str) -> int:
         now = self._db.now_iso()

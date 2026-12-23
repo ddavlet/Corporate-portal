@@ -10,7 +10,7 @@ TABLES = {
     "schema_migrations", "settings", "updates", "topics", "messages", "messages_fts", "epochs", "turns",
     "steps", "tool_calls", "actions", "cards", "decision_items", "outbox", "memory_docs", "memory_notes",
     "memory_notes_fts", "digest_runs", "usage", "budget_days", "keyterms", "provider_cleanup", "seen_urls", "files",
-    "voice_jobs", "voice_corrections",
+    "voice_jobs", "voice_corrections", "web_searches",
 }  # fmt: skip
 
 
