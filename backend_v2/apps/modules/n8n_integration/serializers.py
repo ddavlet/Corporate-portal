@@ -383,6 +383,11 @@ class N8nRequestImportSerializer(serializers.ModelSerializer):
     # without a second request. Same rule as the portal's `payed_missing_expense` filter.
     is_missing_expense = serializers.SerializerMethodField()
 
+    # Still open once the request is paid: its expense may arrive later than the payment.
+    EXPENSE_FIELDS = ("expense_id", "expense_year", "expense_month", "expense_day")
+    # What `resolve_request_expense_ref` looks at.
+    EXPENSE_REF_INPUTS = ("expense_id", "expense_year", "amount", "payment_type", "category")
+
     class Meta:
         model = Request
         fields = [
@@ -459,7 +464,79 @@ class N8nRequestImportSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Vendor must belong to this tenant.")
         return value
 
+    def _is_closed(self):
+        """Approvers have seen the request, or it stands for a payroll accrual: its content is fixed."""
+        req = self.instance
+        if req is None:
+            return False
+        return (
+            req.status != Request.STATUS_DRAFT
+            or req.expense_ref_target == Request.EXPENSE_REF_TARGET_PAYROLL
+            or req.approvals.exists()
+        )
+
+    def _awaits_expense(self):
+        """Paid, but the expense is not linked or has been deleted: the rule of `requests/missing-expense/`.
+
+        An approved request is not included: with a link its payment would skip the write-off.
+        """
+        return request_is_payed_missing_portal_expense(self.instance, tenant=self.instance.tenant)
+
+    def _differs(self, name, value):
+        stored = getattr(self.instance, name)
+        if isinstance(stored, str):
+            stored = stored.strip()  # incoming strings are trimmed by the field
+        return (None if value == "" else value) != (None if stored == "" else stored)
+
+    def _refuse_approval_bypass(self, attrs, *, closed):
+        """The status is moved only by the approval workflow (portal, Telegram, bank reconciliation).
+
+        A status written here would skip the approvals and everything that follows a payment. Any
+        change is refused, not only APPROVED / PAYED: a progress status without approval rows is
+        routed on to APPROVED, and a step back to DRAFT would unlock the content. A closed request
+        accepts only its missing expense. Repeating the stored values is allowed.
+        """
+        current_status = self.instance.status if self.instance else Request.STATUS_DRAFT
+        current_payed_at = self.instance.payed_at if self.instance else None
+        errors = {}
+        if attrs.get("status", current_status) != current_status:
+            errors["status"] = (
+                "Статус заявки меняется только через согласование, через интеграцию его изменить нельзя. "
+                "Новая заявка создаётся черновиком."
+            )
+        if attrs.get("payed_at", current_payed_at) != current_payed_at:
+            errors["payed_at"] = "Дату оплаты нельзя изменить через интеграцию."
+        if closed:
+            # The title is always rewritten by the model.
+            skipped = {"status", "payed_at", "title"}
+            if self._awaits_expense():
+                skipped.update(self.EXPENSE_FIELDS)
+            for name, value in attrs.items():
+                if name not in skipped and self._differs(name, value):
+                    errors[name] = (
+                        "Заявка уже на согласовании, согласована или создана по начислению ЗП: "
+                        "изменить это поле через интеграцию нельзя."
+                    )
+        if errors:
+            raise serializers.ValidationError(errors)
+
+    def _should_resolve_expense_ref(self, attrs, *, closed):
+        """An existing link is kept unless an open draft changes what it was resolved from.
+
+        Payroll accruals and reconciliations set the link without `expense_id`, so resolving it
+        again on every edit would drop it.
+        """
+        if self.instance is None:
+            return True
+        if closed:
+            return self._awaits_expense()
+        return self.instance.expense_ref_id is None or any(
+            name in attrs and self._differs(name, attrs[name]) for name in self.EXPENSE_REF_INPUTS
+        )
+
     def validate(self, attrs):
+        closed = self._is_closed()
+        self._refuse_approval_bypass(attrs, closed=closed)
         tenant = getattr(self.context.get("request"), "tenant", None)
         vendor_ref = attrs.get("vendor_ref")
         payment_type = attrs.get("payment_type")
@@ -468,7 +545,8 @@ class N8nRequestImportSerializer(serializers.ModelSerializer):
                 vendor_ref = self.instance.vendor_ref
             if payment_type is None:
                 payment_type = self.instance.payment_type
-        if vendor_ref and payment_type:
+        # A vendor renamed later must not rewrite a closed request.
+        if vendor_ref and payment_type and not closed:
             expected_kind = Vendor.KIND_CASH if canonical_payment_type(payment_type) == Request.PAYMENT_TYPE_CASH else Vendor.KIND_TRANSFER
             if vendor_ref.kind != expected_kind:
                 raise serializers.ValidationError(
@@ -479,6 +557,8 @@ class N8nRequestImportSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"billing_date": "This field is required."})
         if self.instance is None and "requester" not in attrs:
             raise serializers.ValidationError({"requester": "This field is required."})
+        if not self._should_resolve_expense_ref(attrs, closed=closed):
+            return attrs
         effective_payment_type = attrs.get("payment_type")
         if effective_payment_type is None and self.instance is not None:
             effective_payment_type = self.instance.payment_type
@@ -496,8 +576,9 @@ class N8nRequestImportSerializer(serializers.ModelSerializer):
             effective_amount = self.instance.amount
         eid = str(expense_id_val or "").strip()
         if not eid:
-            attrs["expense_ref_id"] = None
-            attrs["expense_ref_target"] = None
+            if not closed:
+                attrs["expense_ref_id"] = None
+                attrs["expense_ref_target"] = None
         else:
             ref, normalized_expense_id = resolve_request_expense_ref(
                 tenant=tenant,
@@ -507,6 +588,8 @@ class N8nRequestImportSerializer(serializers.ModelSerializer):
                 expense_year=effective_expense_year,
                 amount=effective_amount,
             )
+            if ref is None and closed:
+                return attrs
             tgt = expense_ref_target_for(payment_type=effective_payment_type, category=effective_category) if ref else None
             attrs["expense_ref_id"] = ref
             attrs["expense_ref_target"] = tgt

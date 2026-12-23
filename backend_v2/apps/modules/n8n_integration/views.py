@@ -805,11 +805,15 @@ class N8nVendorUpsertView(_N8nBaseView):
 
 
 class N8nRequestUpsertView(_N8nBaseView):
+    """Create drafts and edit requests. The status is not accepted here (see the serializer)."""
+
     def post(self, request):
         tenant = request.tenant
 
         def get_instance(pk):
-            return Request.objects.filter(pk=pk, tenant=tenant).first()
+            # The row is saved whole: read under the lock of every decision path (request first), it
+            # cannot bring back the status that a parallel approval or payment has just changed.
+            return Request.objects.select_for_update(of=("self",)).filter(pk=pk, tenant=tenant).first()
 
         def other_tenant_conflict(pk):
             o = Request.objects.filter(pk=pk).first()
@@ -818,13 +822,14 @@ class N8nRequestUpsertView(_N8nBaseView):
         def build_create_kwargs(req, su):
             return {"tenant": req.tenant, "created_by": su}
 
-        return _n8n_upsert(
-            request,
-            serializer_class=N8nRequestImportSerializer,
-            get_instance=get_instance,
-            other_tenant_conflict=other_tenant_conflict,
-            build_create_kwargs=build_create_kwargs,
-        )
+        with transaction.atomic():
+            return _n8n_upsert(
+                request,
+                serializer_class=N8nRequestImportSerializer,
+                get_instance=get_instance,
+                other_tenant_conflict=other_tenant_conflict,
+                build_create_kwargs=build_create_kwargs,
+            )
 
 
 class N8nRequestsMissingExpenseView(_N8nBaseView):

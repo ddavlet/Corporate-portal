@@ -1491,7 +1491,7 @@ class N8nIntegrationAuthTests(APITestCase):
             "payment_type": Request.PAYMENT_TYPE_CARD,
             "urgency": "Обычно",
             "requester": self.requester.id,
-            "status": Request.STATUS_PAYED,
+            "status": Request.STATUS_DRAFT,
             "billing_date": "2026-07-20",
             "expense_id": "6282688315",
         }
@@ -1526,7 +1526,7 @@ class N8nIntegrationAuthTests(APITestCase):
             "payment_type": Request.PAYMENT_TYPE_CARD,
             "urgency": "Обычно",
             "requester": self.requester.id,
-            "status": Request.STATUS_PAYED,
+            "status": Request.STATUS_DRAFT,
             "billing_date": "2026-07-20",
             "expense_id": str(card_expense.id),
         }
@@ -1560,7 +1560,7 @@ class N8nIntegrationAuthTests(APITestCase):
             "payment_type": Request.PAYMENT_TYPE_CARD,
             "urgency": "Обычно",
             "requester": self.requester.id,
-            "status": Request.STATUS_PAYED,
+            "status": Request.STATUS_DRAFT,
             "billing_date": "2026-07-20",
             "expense_id": "CARD-AMT-MIS",
         }
