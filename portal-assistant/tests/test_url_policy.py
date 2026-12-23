@@ -108,7 +108,7 @@ def test_portal_is_never_opened():
 
 async def test_address_of_the_owner_opens_at_once(make):
     fetch = FakeFetch(**{URL: web_page(URL, title="Новости", links=("https://site.example/next",))})
-    assistant = make(opens(URL), opens("https://site.example/next"), answer("Прочитал."), fetch=fetch)
+    assistant = make(opens(URL), opens("https://site.example/next", "t2"), answer("Прочитал."), fetch=fetch)
     await assistant.talk(message_update(1, f"Что здесь: {URL}?"))
     # The second one is a link of the first page.
     assert fetch.opened == [URL, "https://site.example/next"]
