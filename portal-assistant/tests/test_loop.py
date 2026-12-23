@@ -22,7 +22,7 @@ def api_error(status, kind, headers=None):
 @pytest.fixture
 def make(db, clock, tmp_path):
     def make(*outcomes, tools=None, telegram=None):
-        portal = tools or FakeTools(reading("list_requests"), reading("get_request"), writing("reject_request"))
+        portal = tools or FakeTools(reading("list_requests"), reading("get_request"), writing("drop_company"))
         return Assistant(db, clock, tmp_path, model=FakeModel(*outcomes), portal=portal, telegram=telegram)
 
     return make
@@ -63,7 +63,7 @@ async def test_thinking_blocks_return_unchanged(make):
     assert assistant.model.requests[1]["messages"][1]["content"][0] == thinking
 
 
-@pytest.mark.parametrize("name", ["reject_request", "notify_me", "invented"])
+@pytest.mark.parametrize("name", ["drop_company", "notify_me", "invented"])
 async def test_writing_tool_is_refused_by_code(db, make, name):
     assistant = make(answer(tool_use("t1", name), stop_reason="tool_use"), answer("Не могу."))
     await assistant.talk(message_update(1, "Отклони заявку"))

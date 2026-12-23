@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 import anthropic
 import httpx2
 
+from ..actions.service import Actions
 from ..config import TIMEZONE
 from ..log_redaction import redact
 from ..portal.tool_registry import REFUSED, ToolRegistry
@@ -27,7 +28,7 @@ from ..telegram.topics import Topics
 from .budget import Budget
 from .epochs import Epochs, cache_control
 from .pricing import tokens_of
-from .prompts import forwarded, user_content
+from .prompts import action_results, forwarded, user_content
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,7 @@ class AgentLoop:
         epochs: Epochs,
         budget: Budget,
         topics: Topics,
+        actions: Actions,
         *,
         effort: str,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
@@ -97,6 +99,7 @@ class AgentLoop:
         self._epochs = epochs
         self._budget = budget
         self._topics = topics
+        self._actions = actions
         self._effort = effort
         self._sleep = sleep
         self._zone = ZoneInfo(TIMEZONE)
@@ -200,6 +203,9 @@ class AgentLoop:
         )
         with self._db.transaction():
             self._db.execute("UPDATE turns SET epoch_id = ? WHERE id = ?", (epoch["id"], turn["id"]))
+            reports = self._actions.take_reports(epoch["id"])
+            if reports:
+                content.insert(0, {"type": "text", "text": action_results(reports)})
             self._add_step(turn["id"], epoch["id"], "user", content)
             self._touch(epoch["id"])
 
@@ -300,17 +306,24 @@ class AgentLoop:
         await asyncio.gather(*(run(call) for call in calls if call["state"] in ("pending", "running")))
 
     async def _run_call(self, call: sqlite3.Row, offered: set[str]) -> None:
-        if call["state"] == "running" and not call["read_only"]:
+        is_action = self._registry.is_action(call["name"], offered)
+        # An action is safe to repeat: the call only makes a card, and the card is found by the call's id.
+        if call["state"] == "running" and not call["read_only"] and not is_action:
             self._finish_call(call["id"], "unknown", UNKNOWN)
             return
         arguments = json.loads(call["arguments"])
-        if not self._registry.is_allowed(call["name"], offered) or not isinstance(arguments, dict):
+        if not (is_action or self._registry.is_allowed(call["name"], offered)) or not isinstance(arguments, dict):
             logger.warning("tool call refused: %s", call["name"])
             self._finish_call(call["id"], "rejected", REFUSED)
             return
         self._db.execute("UPDATE tool_calls SET state = 'running' WHERE id = ?", (call["id"],))
         try:
-            result = await self._registry.call(call["name"], arguments)
+            if is_action:
+                result = await self._actions.prepare(
+                    turn_id=call["turn_id"], key=call["tool_use_id"], tool=call["name"], arguments=arguments
+                )
+            else:
+                result = await self._registry.call(call["name"], arguments)
         except Exception as error:
             logger.exception("tool call raised: %s", call["name"])
             self._finish_call(call["id"], "failed", f"The call failed: {type(error).__name__}")

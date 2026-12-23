@@ -11,6 +11,9 @@ import anthropic
 import httpx2
 
 from . import healthcheck
+from .actions.callbacks import CardButtons
+from .actions.cards import Cards
+from .actions.service import Actions
 from .agent.budget import Budget
 from .agent.epochs import Epochs
 from .agent.loop import AgentLoop
@@ -76,6 +79,7 @@ class Service:
             # The loop repeats by itself: it saves the cost and tells the owner.
             max_retries=0,
         )
+        self._actions = Actions(db, registry, Cards(db, self._outbox))
         loop = AgentLoop(
             db,
             client,
@@ -83,6 +87,7 @@ class Service:
             Epochs(db, registry, self._topics, config.model),
             budget,
             self._topics,
+            self._actions,
             effort=config.effort,
         )
         self._queue = TurnQueue(db, loop, self._outbox, self._topics, budget, self._api, config.owner_id)
@@ -97,6 +102,7 @@ class Service:
             budget=budget,
             auth=self._auth,
             login_returns=login_returns,
+            cards=CardButtons(self._actions, config.owner_id),
         )
         self._poller = Poller(
             db,
@@ -113,6 +119,7 @@ class Service:
                 "upkeep": self._upkeep,
                 "outbox": self._outbox.run,
                 "queue": self._queue.run,
+                "actions": self._actions.run,
                 "dispatcher": self._dispatcher.run,
                 "poller": self._poller.run,
             }.items():

@@ -14,6 +14,7 @@ import pytest
 
 from assistant import FakePortal
 from fakes import OWNER, TOKEN, message_update
+from portal_actions import UPDATE, category
 from portal_assistant import __main__ as main_module
 from portal_assistant import healthcheck
 from portal_assistant.config import PORTAL_MCP_URL, Config
@@ -68,6 +69,34 @@ async def test_command_goes_through_the_running_service(db, tmp_path, heartbeat)
         with suppress(asyncio.CancelledError):
             await task
     assert heartbeat.exists()
+
+
+async def test_running_service_returns_a_card_left_by_a_restart(db, desk, tmp_path, heartbeat):
+    desk.portal.previews["update_request"] = [category(desk.clock)]
+    await desk.ask("update_request", **UPDATE)
+    # The process died after the press and before the request to the portal.
+    with db.transaction():
+        assert desk.assistant.actions.press(desk.action())
+    returned = asyncio.Event()
+    ids = count(1000)
+
+    async def handler(request):
+        if request.url.path.endswith("/getUpdates"):
+            await asyncio.Event().wait()
+        if "До портала запрос не дошёл" in json.dumps(json.loads(request.content), ensure_ascii=False):
+            returned.set()
+        number = next(ids)
+        return httpx2.Response(200, json={"ok": True, "result": {"message_id": number, "message_thread_id": number}})
+
+    task = asyncio.create_task(service_of(db, tmp_path, handler).run())
+    try:
+        await asyncio.wait_for(returned.wait(), 5)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    assert desk.states() == ["pending"]
+    assert desk.portal.executed == []
 
 
 async def test_login_reminder_is_queued_once(db, clock, tmp_path):

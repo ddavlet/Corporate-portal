@@ -22,6 +22,8 @@ _SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk_[0-9a-fA-F]{32,}"), f"sk_{MASK}"),
     # JWT: the portal's access and refresh tokens.
     (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"), MASK),
+    # Confirmation token of a portal preview: payload and three sha256 marks.
+    (re.compile(r"[A-Za-z0-9_-]{16,}(?:\.[0-9a-f]{64}){3}"), MASK),
     # OAuth parameters of a URL or a form body.
     (re.compile(rf"([?&](?:{_OAUTH_NAMES})=)[^&\s\"'<>#]+"), rf"\1{MASK}"),
     (re.compile(rf"(\b(?:{_OAUTH_NAMES})=)[A-Za-z0-9._~%+/-]{{16,}}"), rf"\1{MASK}"),

@@ -13,7 +13,11 @@ ELEVEN = "0123456789abcdef0123456789abcdef0123456789abcdef"
 JWT = "eyJhbGciOiJIUzI1NiJ9.eyJmYWtlIjoxfQ.c2lnbmF0dXJlLWZha2U"
 CODE = "kq3fakeOauthCode_abcdefghijklmnopqrstuvwxyz"
 
+# Payload and three sha256 marks, the form of a token of a portal preview.
+CONFIRM = ".".join(["cGF5bG9hZC1wYXlsb2FkLXBheWxvYWQ", *["0f" * 32] * 3])
+
 CASES = {
+    "confirm_token": (f"confirm {CONFIRM} rejected", CONFIRM),
     "telegram": (f"https://api.telegram.org/bot7123456789:{BOT}/sendMessage", BOT),
     "anthropic": (f"key sk-ant-{ANTHROPIC} rejected", ANTHROPIC),
     "elevenlabs": (f"key sk_{ELEVEN} rejected", ELEVEN),
