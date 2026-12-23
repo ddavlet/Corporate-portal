@@ -24,7 +24,7 @@ _PERIOD = {
 _QUERY = {"type": "string", "description": "Words to look for, in any form; empty with dates: everything of the period"}
 
 
-def _tool(name: str, description: str, required: list[str], **properties: dict[str, Any]) -> dict[str, Any]:
+def _tool(name: str, description: str, required: list[str], /, **properties: dict[str, Any]) -> dict[str, Any]:
     schema = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
     return {"name": name, "description": description, "input_schema": schema}
 
