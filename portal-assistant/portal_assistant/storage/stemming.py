@@ -21,3 +21,16 @@ def stem_text(text: str) -> str:
 def fts_query(text: str) -> str:
     """FTS5 query: all words of `text`, each quoted so that user input is never query syntax."""
     return " ".join(f'"{stem}"' for stem in _stems(text))
+
+
+def excerpt(text: str, query: str, limit: int) -> str:
+    """At most `limit` characters of `text` around the first word of `query` in it."""
+    if len(text) <= limit:
+        return text
+    wanted = set(_stems(query))
+    found = (match.start() for match in _WORD_RE.finditer(text) if wanted.intersection(_stems(match[0])))
+    position = next(found, 0) if wanted else 0
+    size = limit - 2
+    start = max(0, min(position - limit // 3, len(text) - size))
+    end = start + size
+    return f"{'…' if start else ''}{text[start:end]}{'…' if end < len(text) else ''}"

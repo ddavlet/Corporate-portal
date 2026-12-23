@@ -10,12 +10,15 @@ import json
 import logging
 from collections.abc import Callable, Coroutine
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ..actions.callbacks import CardButtons
 from ..actions.cards import CALLBACK
 from ..actions.catalog import title_of
 from ..agent.budget import Budget, dollars
-from ..agent.queue import TurnQueue
+from ..agent.queue import DIGEST_NOW, TurnQueue
+from ..config import TIMEZONE
+from ..digest.scheduler import HOURS, DigestSettings
 from ..portal.oauth import LoginError, PortalAuth
 from ..storage.db import Database
 from ..storage.stemming import stem_text
@@ -23,13 +26,14 @@ from .api import TelegramApi, TelegramError
 from .outbox import Outbox
 from .poller import LoginReturns, find_login_return
 from .render import Button, Outgoing, note
-from .topics import Topics
+from .topics import DIGESTS, Topics
 
 logger = logging.getLogger(__name__)
 
 MENU = {
     "news": "Что нового",
     "decisions": "На решение",
+    "digest": "Сводка сейчас",
     "settings": "Настройки",
     "stop": "Стоп",
     "login": "Войти в портал",
@@ -73,6 +77,7 @@ class Dispatcher:
         auth: PortalAuth,
         login_returns: LoginReturns,
         cards: CardButtons,
+        digest_settings: DigestSettings,
     ) -> None:
         self._db = db
         self._api = api
@@ -84,12 +89,15 @@ class Dispatcher:
         self._auth = auth
         self._login_returns = login_returns
         self._cards = cards
+        self._digest_settings = digest_settings
+        self._zone = ZoneInfo(TIMEZONE)
         self._wake = asyncio.Event()
         self._tasks: set[asyncio.Task[None]] = set()
         self._commands: dict[str, Callable[[int, int | None], list[After]]] = {
             "start": self._on_start,
             "news": self._on_news,
             "decisions": self._on_decisions,
+            "digest": self._on_digest,
             "settings": self._on_settings,
             "stop": self._on_stop,
             "login": self._on_login,
@@ -209,6 +217,8 @@ class Dispatcher:
             answer = self._raise_budget(argument)
         elif action == "login":
             after.extend(self._on_login(update_id, topic_id))
+        elif action == "digest":
+            answer = self._on_digest_button(update_id, query, topic_id, argument)
         elif action == CALLBACK:
             answer, job = self._cards.handle(query, argument)
             if job is not None:
@@ -256,7 +266,9 @@ class Dispatcher:
             "unknown": "итог неизвестен",
         }
         lines = [f"**Что нового**\nПунктов на решение: {len(self._open_decisions())}."]
-        waiting = self._db.one("SELECT count(*) AS n FROM turns WHERE state IN ('queued', 'running', 'paused')")
+        waiting = self._db.one(
+            "SELECT count(*) AS n FROM turns WHERE kind = 'dialog' AND state IN ('queued', 'running', 'paused')"
+        )
         if waiting and waiting["n"]:
             lines.append(f"Вопросов без ответа: {waiting['n']}.")
         if actions:
@@ -287,13 +299,23 @@ class Dispatcher:
         return [f"{row['company']}: {row['title'] or title_of(row['tool'])}" for row in rows]
 
     def _on_settings(self, update_id: int, topic_id: int | None) -> list[After]:
+        self._reply(update_id, topic_id, self._settings_view())
+        return []
+
+    def _settings_view(self) -> Outgoing:
         spending = self._budget.spending()
         text = (
-            f"**Настройки**\nРасход сегодня: {dollars(spending.total)} из {dollars(spending.limit + spending.extra)} $ "
+            f"**Настройки**\nСводка: {self._digest_settings.describe()}\nРасход сегодня: {dollars(spending.total)} из {dollars(spending.limit + spending.extra)} $ "
             f"({dollars(spending.reserve)} — резерв на сводку)\nВход в портал: {self._login_state()}"
         )
-        self._reply(update_id, topic_id, note(text, [[LOGIN_BUTTON]]))
-        return []
+        # The value to set and the revision of the settings: a button of an old message does nothing.
+        revision = self._digest_settings.revision
+        mode = (
+            Button("Включить с завтра", data=f"digest:on:{revision}")
+            if self._digest_settings.auto_from is None
+            else Button("Приостановить", data=f"digest:off:{revision}")
+        )
+        return note(text, [[DIGEST_NOW, mode], [Button("Время сводки", data="digest:times"), LOGIN_BUTTON]])
 
     def _login_state(self) -> str:
         expires_at = self._auth.expires_at
@@ -302,6 +324,65 @@ class Dispatcher:
         days = (expires_at - self._db.now()).days
         state = f"действует ещё {_days(days)}" if days else "действует меньше дня"
         return state if self._auth.is_saved else f"{state}, но не сохранён на диск"
+
+    # -- Digest --
+
+    def _on_digest(self, update_id: int, topic_id: int | None) -> list[After]:
+        is_started = self._start_digest()
+        digests = self._topics.id_of(DIGESTS)
+        if not is_started:
+            self._reply(update_id, topic_id, note("Уже готовлю."))
+        elif topic_id != digests:
+            self._reply(update_id, topic_id, note("Готовлю сводку, она придёт в тему «Сводки»."))
+        return []
+
+    def _start_digest(self) -> bool:
+        return self._queue.add_digest(self._db.now().astimezone(self._zone).date())
+
+    def _on_digest_button(self, update_id: int, query: dict[str, Any], topic_id: int | None, argument: str) -> str:
+        """`now`, `settings`, `times`, `on:<revision>`, `off:<revision>`, `time:<hour>:<revision>`."""
+        action, *values = argument.split(":")
+        numbers = [int(value) for value in values if value.isdigit()]
+        if action == "now":
+            return "Готовлю сводку" if self._start_digest() else "Уже готовлю"
+        if action == "times":
+            self._show(update_id, query, topic_id, self._hours_view())
+            return ""
+        if action == "settings":
+            is_changed = None
+        elif action in ("on", "off") and len(numbers) == 1:
+            is_changed = self._digest_settings.set_auto(action == "on", numbers[0])
+        elif action == "time" and len(numbers) == 2:
+            is_changed = self._digest_settings.set_hour(*numbers)
+        else:
+            return "Кнопка устарела"
+        self._show(update_id, query, topic_id, self._settings_view())
+        if is_changed is None:
+            return ""
+        return "Сохранено" if is_changed else "Кнопка устарела, настройки не изменились"
+
+    def _hours_view(self) -> Outgoing:
+        revision, current = self._digest_settings.revision, self._digest_settings.hour
+        buttons = [
+            Button(f"{hour}:00", data=f"digest:time:{hour}:{revision}", style="primary" if hour == current else None)
+            for hour in HOURS
+        ]
+        rows = [buttons[start : start + 3] for start in range(0, len(buttons), 3)]
+        text = f"Во сколько присылать автоматическую сводку? Сейчас {current}:00 по Ташкенту."
+        return note(text, [*rows, [Button("Назад", data="digest:settings")]])
+
+    def _show(self, update_id: int, query: dict[str, Any], topic_id: int | None, message: Outgoing) -> None:
+        """Change the message with the pressed button; a new one if it is not known any more."""
+        row = self._db.one(
+            "SELECT dedupe_key, topic_id FROM outbox WHERE tg_message_id = ? ORDER BY id LIMIT 1",
+            ((query.get("message") or {}).get("message_id"),),
+        )
+        self._outbox.put(
+            f"update:{update_id}",
+            message,
+            topic_id=row["topic_id"] if row else topic_id,
+            edit_key=row["dedupe_key"] if row else None,
+        )
 
     def _on_stop(self, update_id: int, topic_id: int | None) -> list[After]:
         if not self._queue.request_stop():

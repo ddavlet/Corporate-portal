@@ -21,6 +21,9 @@ import httpx2
 
 from ..actions.service import Actions
 from ..config import TIMEZONE
+from ..digest.format import problems_of
+from ..digest.runner import MAX_CALLS as MAX_DIGEST_STEPS
+from ..digest.runner import Digests
 from ..log_redaction import redact
 from ..portal.tool_registry import REFUSED, ToolRegistry
 from ..storage.db import Database
@@ -28,7 +31,7 @@ from ..telegram.topics import Topics
 from .budget import Budget
 from .epochs import Epochs, cache_control
 from .pricing import tokens_of
-from .prompts import action_results, forwarded, user_content
+from .prompts import WRAP_UP, action_results, digest_task, format_request, forwarded, service_note, user_content
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +61,8 @@ OnText = Callable[[str], None]
 
 @dataclass(frozen=True)
 class Outcome:
-    """How a turn ended. `reason` explains a pause or a failure: budget, api, steps, rejected, key, ..."""
+    """How a turn ended. `reason` explains a pause or a failure: budget, api, steps, rejected, key, ...
+    A digest pauses only for `api`."""
 
     kind: Literal["answer", "refused", "paused", "failed"]
     text: str = ""
@@ -89,6 +93,7 @@ class AgentLoop:
         budget: Budget,
         topics: Topics,
         actions: Actions,
+        digests: Digests,
         *,
         effort: str,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
@@ -100,12 +105,22 @@ class AgentLoop:
         self._budget = budget
         self._topics = topics
         self._actions = actions
+        self._digests = digests
         self._effort = effort
         self._sleep = sleep
         self._zone = ZoneInfo(TIMEZONE)
 
     async def run(self, turn_id: int, on_text: OnText = lambda text: None) -> Outcome:
         """Carry the turn to an answer, a pause or a failure. Safe to call again after a restart."""
+        outcome = await self._carry(turn_id, on_text)
+        if outcome.kind != "answer":
+            # The correction of a digest did not work out: what was written before it is better than nothing.
+            text = self._text_before_correction(turn_id)
+            if text:
+                return Outcome("answer", text)
+        return outcome
+
+    async def _carry(self, turn_id: int, on_text: OnText) -> Outcome:
         self._leave_refused_epoch(turn_id)
         turn = self._turn(turn_id)
         epoch = await self._epochs.for_turn(turn)
@@ -115,16 +130,18 @@ class AgentLoop:
             last = self._last_step(turn_id)
             if last["kind"] in ("assistant", "discarded"):
                 outcome = await self._after_answer(turn, epoch, last)
-                if outcome is not None:
+                if outcome is not None and not self._ask_correction(turn, epoch, outcome):
                     return outcome
-            if self._calls_made(turn_id) >= MAX_STEPS * turn["attempt"]:
-                return Outcome("paused", reason="steps")
-            if not self._budget.allows(turn["kind"]):
-                return Outcome("paused", reason="budget")
+            stop = self._limit_digest(turn, epoch) if turn["kind"] == "digest" else self._limit_dialog(turn)
+            if stop is not None:
+                return stop
             self._return_to_message(turn, epoch)
             try:
                 response = await self._ask(turn, epoch, on_text)
             except _Paused as pause:
+                if turn["kind"] == "digest" and pause.reason == "budget":
+                    # Broken answers have used up the limit: back to the check above.
+                    continue
                 return Outcome("paused", reason=pause.reason)
             except _ModelRejected as error:
                 # The next turn starts with a clean history instead of repeating the same refusal.
@@ -142,6 +159,54 @@ class AgentLoop:
                 if call["state"] in ("pending", "running"):
                     self._finish_call(call["id"], "cancelled", STOPPED)
             self._save_results(last)
+
+    # -- Limits --
+
+    def _limit_dialog(self, turn: sqlite3.Row) -> Outcome | None:
+        if self._calls_made(turn["id"]) >= MAX_STEPS * turn["attempt"]:
+            return Outcome("paused", reason="steps")
+        if not self._budget.allows("dialog"):
+            return Outcome("paused", reason="budget")
+        return None
+
+    def _limit_digest(self, turn: sqlite3.Row, epoch: sqlite3.Row) -> Outcome | None:
+        """A digest does not wait for the owner: near a limit the model is told once to finish."""
+        if self._digests.is_wrapping_up(turn["id"]):
+            return None if self._digests.may_call(turn["id"]) else Outcome("failed", reason="unfinished")
+        made = self._calls_made(turn["id"])
+        is_short = self._digests.is_short(turn["id"])
+        if not made:
+            return Outcome("failed", reason="budget") if is_short else None
+        if is_short or made >= MAX_DIGEST_STEPS:
+            with self._db.transaction():
+                self._add_step(turn["id"], epoch["id"], "user", [{"type": "text", "text": service_note(WRAP_UP)}])
+                self._digests.wrap_up(turn["id"])
+        return None
+
+    def _ask_correction(self, turn: sqlite3.Row, epoch: sqlite3.Row, outcome: Outcome) -> bool:
+        """A digest in a wrong form goes back to the model, once. True: the model has to be asked again."""
+        if turn["kind"] != "digest" or outcome.kind != "answer":
+            return False
+        if self._digests.run_of(turn["id"])["format_seq"] is not None:
+            return False
+        if self._digests.is_wrapping_up(turn["id"]) and not self._digests.may_call(turn["id"]):
+            return False
+        problems = problems_of(outcome.text)
+        if not problems:
+            return False
+        logger.info("turn %s: the digest is corrected: %s", turn["id"], "; ".join(problems))
+        with self._db.transaction():
+            self._add_step(turn["id"], epoch["id"], "user", [{"type": "text", "text": format_request(problems)}])
+            self._digests.ask_format(turn["id"], self._last_step(turn["id"])["seq"])
+        return True
+
+    def _text_before_correction(self, turn_id: int) -> str:
+        step = self._db.one(
+            "SELECT s.content FROM digest_runs r JOIN steps s ON s.turn_id = r.turn_id AND s.seq < r.format_seq "
+            "WHERE r.turn_id = ? AND s.kind = 'assistant' ORDER BY s.seq DESC LIMIT 1",
+            (turn_id,),
+        )
+        return _text_of(step["content"]) if step else ""
 
     # -- Steps --
 
@@ -191,6 +256,14 @@ class AgentLoop:
 
     def _begin(self, turn: sqlite3.Row, epoch: sqlite3.Row) -> None:
         if turn["epoch_id"] is not None:
+            return
+        if turn["kind"] == "digest":
+            now = self._db.now().astimezone(self._zone)
+            text = digest_task(self._digests.day_of(turn["id"]), now)
+            with self._db.transaction():
+                self._db.execute("UPDATE turns SET epoch_id = ? WHERE id = ?", (epoch["id"], turn["id"]))
+                self._add_step(turn["id"], epoch["id"], "user", [{"type": "text", "text": text}])
+                self._touch(epoch["id"])
             return
         message = self._db.one("SELECT * FROM messages WHERE id = ?", (turn["message_id"],))
         assert message is not None
@@ -282,9 +355,7 @@ class AgentLoop:
             return None
         if stop_reason == "model_context_window_exceeded":
             self._epochs.close(epoch["id"], "overflow")
-        text = "\n\n".join(
-            block["text"].strip() for block in json.loads(step["content"]) if block["type"] == "text" and block["text"].strip()
-        )
+        text = _text_of(step["content"])
         if not text:
             logger.warning("turn %s: no text, stop_reason=%s", turn["id"], stop_reason)
             return Outcome("failed", reason="empty")
@@ -307,18 +378,27 @@ class AgentLoop:
 
     async def _run_call(self, call: sqlite3.Row, offered: set[str]) -> None:
         is_action = self._registry.is_action(call["name"], offered)
+        is_local = self._registry.is_local(call["name"], offered)
         # An action is safe to repeat: the call only makes a card, and the card is found by the call's id.
-        if call["state"] == "running" and not call["read_only"] and not is_action:
+        # So is the memory: what a call has written is found the same way.
+        if call["state"] == "running" and not call["read_only"] and not is_action and not is_local:
             self._finish_call(call["id"], "unknown", UNKNOWN)
             return
+        if not is_local and self._digests.is_wrapping_up(call["turn_id"]):
+            self._finish_call(call["id"], "rejected", WRAP_UP)
+            return
         arguments = json.loads(call["arguments"])
-        if not (is_action or self._registry.is_allowed(call["name"], offered)) or not isinstance(arguments, dict):
+        if not (is_action or is_local or self._registry.is_allowed(call["name"], offered)) or not isinstance(arguments, dict):
             logger.warning("tool call refused: %s", call["name"])
             self._finish_call(call["id"], "rejected", REFUSED)
             return
         self._db.execute("UPDATE tool_calls SET state = 'running' WHERE id = ?", (call["id"],))
         try:
-            if is_action:
+            if is_local:
+                result = self._registry.call_local(
+                    call["name"], arguments, key=call["tool_use_id"], turn_id=call["turn_id"]
+                )
+            elif is_action:
                 result = await self._actions.prepare(
                     turn_id=call["turn_id"], key=call["tool_use_id"], tool=call["name"], arguments=arguments
                 )
@@ -351,7 +431,7 @@ class AgentLoop:
 
     # -- Model --
 
-    def _request(self, epoch: sqlite3.Row) -> dict[str, Any]:
+    def _request(self, turn: sqlite3.Row, epoch: sqlite3.Row) -> dict[str, Any]:
         cache = cache_control(epoch["kind"])
         request: dict[str, Any] = {
             "model": epoch["model"],
@@ -366,14 +446,18 @@ class AgentLoop:
         tools = json.loads(epoch["tools"])
         if tools:
             request["tools"] = tools
+            if self._digests.is_wrapping_up(turn["id"]) and self._digests.final_calls_left(turn["id"]) == 1:
+                # Nothing would read the results any more: this answer has to be the digest. The change of
+                # tool_choice makes the API write the history into the cache again: the price of that guarantee.
+                request["tool_choice"] = {"type": "none"}
         return request
 
     async def _ask(self, turn: sqlite3.Row, epoch: sqlite3.Row, on_text: OnText) -> Any:
-        request = self._request(epoch)
         give_up_at = self._db.now() + RETRY_PERIOD
         attempt = broken = 0
         while True:
             retry_after: float | None = None
+            request = self._request(turn, epoch)
             try:
                 async with asyncio.timeout(_CALL_SECONDS):
                     return await self._stream(turn, epoch, request, on_text)
@@ -399,7 +483,7 @@ class AgentLoop:
                 raise _Paused("api")
             logger.warning("turn %s: %s, retry in %ss", turn["id"], problem, delay)
             await self._sleep(delay)
-            if not self._budget.allows(turn["kind"]):
+            if not (self._digests.may_call(turn["id"]) if turn["kind"] == "digest" else self._budget.allows("dialog")):
                 # Broken streams cost money too.
                 raise _Paused("budget")
 
@@ -433,6 +517,12 @@ class AgentLoop:
         self._budget.record(
             kind=turn["kind"], model=message.model, tokens=tokens, turn_id=turn["id"], epoch_id=epoch["id"]
         )
+
+
+def _text_of(content: str) -> str:
+    """The text of a saved answer."""
+    blocks = [block["text"].strip() for block in json.loads(content) if block["type"] == "text"]
+    return "\n\n".join(text for text in blocks if text)
 
 
 def _retry_after(error: anthropic.APIStatusError) -> float | None:

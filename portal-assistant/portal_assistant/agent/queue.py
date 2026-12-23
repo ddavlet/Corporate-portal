@@ -8,13 +8,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+from datetime import date
 
+from ..digest.format import day_title, render_digest
+from ..digest.runner import AUTO, MANUAL, Digests
 from ..storage.db import Database
 from ..storage.stemming import stem_text
 from ..telegram.api import TelegramApi, TelegramError
 from ..telegram.outbox import Outbox
 from ..telegram.render import Button, Outgoing, draft_text, note, render_answer
-from ..telegram.topics import ASSISTANT, Topics
+from ..telegram.topics import ASSISTANT, DIGESTS, Topics
 from .budget import DIALOG_WARNING, Budget, dollars
 from .loop import AgentLoop, Outcome
 
@@ -29,6 +32,18 @@ _FAILURES = {
     "empty": "Модель не дала ответа. Спросите ещё раз, лучше другими словами.",
     "internal": "Внутренняя ошибка, ответа не будет. Отправьте вопрос ещё раз.",
 }
+_DIGEST_FAILURES = {
+    "key": "Сводки не будет: модель не приняла ключ доступа. Проверьте PORTAL_ASSISTANT_ANTHROPIC_API_KEY на сервере.",
+    "rejected": "Сводки не будет: модель отклонила запрос.",
+    "refused": "Сводки не будет: модель отказалась её составлять.",
+    "empty": "Сводки не будет: модель не дала ответа.",
+    "unfinished": "Сводки не будет: проверки упёрлись в лимит, и модель не успела подвести итог.",
+    "outage": "Сводки не будет: модель не отвечала три часа.",
+    "internal": "Сводки не будет: внутренняя ошибка.",
+}
+_DIGEST_OVER_LIMIT = "Сегодня сводка больше не помещается в лимит."
+
+DIGEST_NOW = Button("Сводка сейчас", data="digest:now")
 
 
 def stop_button(turn_id: int) -> Button:
@@ -82,13 +97,22 @@ class Draft:
 
 class TurnQueue:
     def __init__(
-        self, db: Database, loop: AgentLoop, outbox: Outbox, topics: Topics, budget: Budget, api: TelegramApi, chat_id: int
+        self,
+        db: Database,
+        loop: AgentLoop,
+        outbox: Outbox,
+        topics: Topics,
+        budget: Budget,
+        digests: Digests,
+        api: TelegramApi,
+        chat_id: int,
     ) -> None:
         self._db = db
         self._loop = loop
         self._outbox = outbox
         self._topics = topics
         self._budget = budget
+        self._digests = digests
         self._api = api
         self._chat_id = chat_id
         self._wake = asyncio.Event()
@@ -103,6 +127,19 @@ class TurnQueue:
         )
         self._wake.set()
         return turn_id
+
+    def add_digest(self, day: date, trigger: str = MANUAL) -> bool:
+        """False: a digest is already waiting or being made, a second one on request is not needed."""
+        if trigger == MANUAL and self._digests.is_busy():
+            return False
+        topic_id = self._topics.id_of(DIGESTS)
+        turn_id = self._digests.add(day, trigger, topic_id)
+        if trigger == MANUAL:
+            turn = self._db.one("SELECT * FROM turns WHERE id = ?", (turn_id,))
+            assert turn is not None
+            self._put_placeholder(turn)
+        self._wake.set()
+        return True
 
     def request_stop(self, turn_id: int | None = None) -> bool:
         """Stop the given turn or the current one. Call apply_stop() after the commit."""
@@ -155,7 +192,9 @@ class TurnQueue:
         self._start(turn)
         draft = Draft(self._api, self._chat_id, self._topics.thread_of(turn["topic_id"]), turn["id"])
         self._running_id = turn["id"]
-        self._task = asyncio.create_task(self._loop.run(turn["id"], draft.update))
+        # The owner does not wait at the screen for a digest: it has no preview.
+        on_text = draft.update if turn["kind"] == "dialog" else lambda text: None
+        self._task = asyncio.create_task(self._loop.run(turn["id"], on_text))
         try:
             outcome = await self._task
         except asyncio.CancelledError:
@@ -192,17 +231,28 @@ class TurnQueue:
                 "UPDATE turns SET state = 'running', started_at = COALESCE(started_at, ?) WHERE id = ?",
                 (self._db.now_iso(), turn["id"]),
             )
-            self._outbox.put(
-                self._key(turn),
-                note("Смотрю…", [[stop_button(turn["id"])]]),
-                topic_id=turn["topic_id"],
-                # A resumed turn goes on in the message that announced the pause.
-                edit_key=self._key(turn, turn["attempt"] - 1) if turn["attempt"] > 1 else None,
-                # If it is unknown whether the placeholder arrived, the answer comes as a new message.
-                resend_ambiguous=False,
-            )
+            if turn["attempt"] > 1 or not self._is_automatic(turn):
+                self._put_placeholder(turn)
+
+    def _is_automatic(self, turn: sqlite3.Row) -> bool:
+        """A digest nobody asked for: nothing is shown until it is ready, or the sound would announce a placeholder."""
+        return turn["kind"] == "digest" and self._digests.run_of(turn["id"])["trigger"] == AUTO
+
+    def _put_placeholder(self, turn: sqlite3.Row) -> None:
+        self._outbox.put(
+            self._key(turn),
+            note("Готовлю сводку…" if turn["kind"] == "digest" else "Смотрю…", [[stop_button(turn["id"])]]),
+            topic_id=turn["topic_id"],
+            # A resumed turn goes on in the message that announced the pause.
+            edit_key=self._key(turn, turn["attempt"] - 1) if turn["attempt"] > 1 else None,
+            # If it is unknown whether the placeholder arrived, the answer comes as a new message.
+            resend_ambiguous=False,
+        )
 
     def _finish(self, turn: sqlite3.Row, outcome: Outcome) -> None:
+        if turn["kind"] == "digest":
+            self._finish_digest(turn, outcome)
+            return
         with self._db.transaction():
             if outcome.kind == "paused":
                 self._db.execute(
@@ -222,14 +272,85 @@ class TurnQueue:
                 self._reply(turn, [note(_FAILURES.get(outcome.reason, _FAILURES["internal"]))])
             self._warn_about_spending()
 
+    # -- Digest --
+
+    def _finish_digest(self, turn: sqlite3.Row, outcome: Outcome) -> None:
+        with self._db.transaction():
+            if outcome.kind == "paused":
+                self._db.execute(
+                    "UPDATE turns SET state = 'paused', pause_reason = ? WHERE id = ?", (outcome.reason, turn["id"])
+                )
+                self._digests.retry_later(turn["id"])
+                self._show_digest_pause(turn)
+            elif outcome.kind == "answer":
+                self._save_message(turn, outcome.text)
+                self._close(turn, "done")
+                messages = render_digest(outcome.text, self._digests.details(turn["id"]))
+                self._digests.save(turn["id"], outcome.text)
+                self._reply(turn, messages, edit_key=self._announce_digest(turn))
+            else:
+                self._fail_digest(turn, "refused" if outcome.kind == "refused" else outcome.reason, "reply:0")
+
+    def _show_digest_pause(self, turn: sqlite3.Row) -> None:
+        message = note(
+            "Модель не отвечает уже 10 минут. Сводку продолжу сам, как только она ответит: пробую каждые 10 минут.",
+            [[Button("Продолжить", data=f"go:{turn['id']}", style="primary"), stop_button(turn["id"])]],
+        )
+        if self._has_message(self._key(turn)):
+            self._reply(turn, [message])
+        else:
+            # The first message of an automatic digest takes the place of its placeholder.
+            self._outbox.put(self._key(turn), message, topic_id=turn["topic_id"])
+
+    def _announce_digest(self, turn: sqlite3.Row) -> str:
+        """Key of the message the digest replaces. An automatic one begins with a new short line: it makes
+        the sound, and if its sending breaks off, only this line may come twice."""
+        if not self._is_automatic(turn):
+            return self._key(turn)
+        if self._has_message(self._key(turn)):
+            self._outbox.put(
+                f"{self._key(turn)}:resumed",
+                note("Модель снова отвечает, сводка ниже."),
+                topic_id=turn["topic_id"],
+                edit_key=self._key(turn),
+            )
+        key = f"{self._key(turn)}:title"
+        title = f"Сводка за {day_title(self._digests.day_of(turn['id']))}"
+        self._outbox.put(key, note(title), topic_id=turn["topic_id"])
+        return key
+
+    def _fail_digest(self, turn: sqlite3.Row, reason: str, key: str) -> None:
+        self._close(turn, "failed")
+        self._digests.close(turn["id"], "failed")
+        if reason == "budget":
+            message = note(_DIGEST_OVER_LIMIT)
+        else:
+            message = note(_DIGEST_FAILURES.get(reason, _DIGEST_FAILURES["internal"]), [[DIGEST_NOW]])
+        self._outbox.put(f"{self._key(turn)}:{key}", message, topic_id=turn["topic_id"], edit_key=self._key(turn))
+
+    def give_up(self, turn_id: int) -> None:
+        """A paused digest is not continued any more."""
+        turn = self._db.one("SELECT * FROM turns WHERE id = ? AND state = 'paused'", (turn_id,))
+        if turn is None:
+            return
+        with self._db.transaction():
+            self._loop.close_open_calls(turn_id)
+            # Its own key: the pause has already used the key of the reply.
+            self._fail_digest(turn, "outage", "failed")
+
+    def _has_message(self, key: str) -> bool:
+        return self._db.one("SELECT 1 FROM outbox WHERE dedupe_key = ?", (key,)) is not None
+
     def _finish_stopped(self, turn: sqlite3.Row) -> None:
         key = self._key(turn)
-        if turn["attempt"] > 1 and self._db.one("SELECT 1 FROM outbox WHERE dedupe_key = ?", (key,)) is None:
+        if turn["attempt"] > 1 and not self._has_message(key):
             # Resumed but not started yet: the message on the screen is that of the pause.
             key = self._key(turn, turn["attempt"] - 1)
         with self._db.transaction():
             self._loop.close_open_calls(turn["id"])
             self._close(turn, "stopped")
+            if turn["kind"] == "digest":
+                self._digests.close(turn["id"], "stopped")
             # Its own key: a paused turn has already used the key of the reply.
             self._outbox.put(
                 f"{self._key(turn)}:stopped", note("Остановлено."), topic_id=turn["topic_id"], edit_key=key
@@ -240,13 +361,13 @@ class TurnQueue:
             "UPDATE turns SET state = ?, finished_at = ? WHERE id = ?", (state, self._db.now_iso(), turn["id"])
         )
 
-    def _reply(self, turn: sqlite3.Row, messages: list[Outgoing]) -> None:
+    def _reply(self, turn: sqlite3.Row, messages: list[Outgoing], *, edit_key: str | None = None) -> None:
         for number, message in enumerate(messages):
             self._outbox.put(
                 f"{self._key(turn)}:reply:{number}",
                 message,
                 topic_id=turn["topic_id"],
-                edit_key=self._key(turn) if number == 0 else None,
+                edit_key=(edit_key or self._key(turn)) if number == 0 else None,
             )
 
     def _save_message(self, turn: sqlite3.Row, text: str) -> None:

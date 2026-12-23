@@ -41,9 +41,13 @@ class Spending:
 
     @property
     def digest_left(self) -> int:
-        """The reserve is always there, even if the last dialog call went over its share."""
+        return self.digest_left_after(self.digest)
+
+    def digest_left_after(self, spent: int) -> int:
+        """`spent`: what counts against the ceiling of the digest. The reserve is always there, even if the
+        last dialog call went over its share."""
         available = max(self.limit + self.extra - self.total, self.reserve - self.digest)
-        return min(available, DIGEST_MAX - self.digest)
+        return min(available, DIGEST_MAX - spent)
 
 
 def dollars(micros: int) -> str:

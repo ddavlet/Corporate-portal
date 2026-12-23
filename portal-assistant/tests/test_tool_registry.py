@@ -88,6 +88,33 @@ async def test_unreachable_server(db):
     assert snapshot.missing == ()
 
 
+async def test_local_tools_do_not_depend_on_the_servers(db):
+    calls = []
+
+    def call(name, arguments, *, key, turn_id):
+        calls.append((name, arguments, key, turn_id))
+        return ToolResult("saved")
+
+    local = SimpleNamespace(offers=[{"name": "save_note", "description": "local", "input_schema": {}}], call=call)
+    # A server that offers a tool with the same name does not get its calls.
+    portal = FakeTools(reading("save_note"), reading("list_requests"))
+    registry = ToolRegistry(db, portal, {}, local)
+    snapshot = await registry.snapshot()
+    assert [(tool["name"], tool["description"]) for tool in snapshot.tools] == [
+        ("list_requests", "reads"),
+        ("save_note", "local"),
+    ]
+    assert registry.is_local("save_note", {"save_note"})
+    assert not registry.is_local("save_note", {"list_requests"})
+    assert not registry.is_allowed("save_note", {"save_note"})
+    assert registry.call_local("save_note", {"text": "x"}, key="t1", turn_id=1).text == "saved"
+    assert calls == [("save_note", {"text": "x"}, "t1", 1)]
+    assert portal.calls == []
+
+    portal.is_down = True
+    assert names(await ToolRegistry(db, portal, {}, local).snapshot()) == ["list_requests", "save_note"]
+
+
 # -- MCP client --
 
 

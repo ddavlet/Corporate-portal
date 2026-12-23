@@ -9,7 +9,12 @@ from portal_assistant.agent.budget import Budget
 from portal_assistant.agent.epochs import Epochs
 from portal_assistant.agent.loop import AgentLoop
 from portal_assistant.agent.queue import TurnQueue
+from portal_assistant.digest.runner import Digests
+from portal_assistant.digest.scheduler import DigestSettings, Scheduler
 from portal_assistant.http_client import build_http_client
+from portal_assistant.memory.service import Memory
+from portal_assistant.memory.tools import MemoryTools
+from portal_assistant.memory.transfer import Transfers
 from portal_assistant.portal.oauth import PortalAuth
 from portal_assistant.portal.tool_registry import ToolRegistry
 from portal_assistant.telegram.commands import Dispatcher
@@ -18,6 +23,7 @@ from portal_assistant.telegram.poller import LoginReturns, Poller
 from portal_assistant.telegram.topics import Topics
 
 MODEL = "claude-opus-5-6"
+MEMORY_TOOLS = sorted(offer["name"] for offer in MemoryTools.offers)
 
 
 class FakePortal:
@@ -56,9 +62,12 @@ class Assistant:
         self.topics = Topics(db, api, OWNER)
         self.outbox = Outbox(db, api, OWNER, self.topics)
         self.budget = Budget(db)
-        self.registry = ToolRegistry(db, self.portal, sql or {})
+        self.memory = Memory(db)
+        self.memory_tools = MemoryTools(self.memory)
+        self.digests = Digests(db, self.budget, self.memory)
+        self.registry = ToolRegistry(db, self.portal, sql or {}, self.memory_tools)
         self.actions = Actions(db, self.registry, Cards(db, self.outbox))
-        self.epochs = Epochs(db, self.registry, self.topics, MODEL)
+        self.epochs = Epochs(db, self.registry, self.topics, self.memory, MODEL)
 
         async def sleep(seconds):
             clock.advance(seconds=seconds)
@@ -71,10 +80,14 @@ class Assistant:
             self.budget,
             self.topics,
             self.actions,
+            self.digests,
             effort="medium",
             sleep=sleep,
         )
-        self.queue = TurnQueue(db, self.loop, self.outbox, self.topics, self.budget, api, OWNER)
+        self.queue = TurnQueue(db, self.loop, self.outbox, self.topics, self.budget, self.digests, api, OWNER)
+        self.settings = DigestSettings(db)
+        self.scheduler = Scheduler(db, self.settings, self.digests, self.queue, self.outbox, self.topics)
+        self.transfers = Transfers(db, self.memory, auth_dir)
         returns = LoginReturns()
         self.dispatcher = Dispatcher(
             db,
@@ -87,6 +100,7 @@ class Assistant:
             auth=self.auth,
             login_returns=returns,
             cards=CardButtons(self.actions, OWNER),
+            digest_settings=self.settings,
         )
         self.poller = Poller(db, api, OWNER, returns, on_updates=self.dispatcher.wake)
 

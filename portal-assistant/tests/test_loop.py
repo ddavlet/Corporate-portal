@@ -5,7 +5,7 @@ import anthropic
 import httpx2
 import pytest
 
-from assistant import Assistant
+from assistant import MEMORY_TOOLS, Assistant
 from fakes import FakeModel, FakeTools, answer, button_update, message_update, reading, tool_use, writing
 from portal_assistant.agent.pricing import Tokens
 from portal_assistant.portal.mcp_client import ToolResult
@@ -45,7 +45,7 @@ async def test_answer_after_tools(make):
     assert first["thinking"] == {"type": "adaptive"}
     assert first["output_config"] == {"effort": "medium"}
     assert "tool_choice" not in first
-    assert [tool["name"] for tool in first["tools"]] == ["get_request", "list_requests"]
+    assert [tool["name"] for tool in first["tools"]] == sorted(["get_request", "list_requests", *MEMORY_TOOLS])
     # The history only grows, and all results come back in one message.
     assert second["messages"][: len(first["messages"])] == first["messages"]
     assert second["messages"][-1]["role"] == "user"
@@ -290,7 +290,8 @@ async def test_unavailable_mcp_does_not_stop_the_dialog(make):
     assistant = make(answer("Портал недоступен."), tools=tools)
     await assistant.talk(message_update(1, "вопрос"))
     assert assistant.telegram.shown[-1] == "Портал недоступен."
-    assert "tools" not in assistant.model.requests[0]
+    # The memory belongs to the service and is always there.
+    assert [tool["name"] for tool in assistant.model.requests[0]["tools"]] == MEMORY_TOOLS
 
 
 async def test_crashed_tool_is_an_error_result(make):

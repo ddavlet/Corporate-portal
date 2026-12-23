@@ -4,15 +4,17 @@ Reading tools run at once. Writing tools of the portal are offered only from the
 actions/catalog.py, and their calls go to actions/service.py, which prepares a card for the owner.
 A name the model was not offered, or a tool that has become a writing one since, is refused by code
 whatever the prompt says.
+
+Local tools, the memory, belong to the service itself: always offered, run at once, and safe to repeat.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from ..actions.catalog import CARD_NOTE, CATALOG, model_schema
 from ..storage.db import Database
@@ -37,13 +39,24 @@ class Snapshot:
     missing: tuple[str, ...] = ()
 
 
+class LocalTools(Protocol):
+    @property
+    def offers(self) -> Sequence[dict[str, Any]]: ...
+
+    def call(self, name: str, arguments: dict[str, Any], *, key: str, turn_id: int) -> ToolResult: ...
+
+
 class ToolRegistry:
     """`sql` tools get a prefix, so the same tool of three databases has three names."""
 
-    def __init__(self, db: Database, portal: ToolClient, sql: dict[str, ToolClient]) -> None:
+    def __init__(
+        self, db: Database, portal: ToolClient, sql: dict[str, ToolClient], local: LocalTools | None = None
+    ) -> None:
         self._db = db
         self._portal = portal
         self._sql = sql
+        self._local = local
+        self._local_offers = {offer["name"]: offer for offer in local.offers} if local else {}
         self._live: dict[str, ToolSpec] = {}
 
     async def snapshot(self, *, with_actions: bool = True) -> Snapshot:
@@ -52,12 +65,14 @@ class ToolRegistry:
         lists = await asyncio.gather(*(self._specs(name, client) for name, client in sources.items()))
         missing = tuple(name for name, specs in zip(sources, lists, strict=True) if specs is None)
         self._live = {spec.name: spec for specs in lists for spec in specs or []}
-        tools = [
-            _offer(spec)
-            for spec in sorted(self._live.values(), key=lambda spec: spec.name)
+        offers = {
+            spec.name: _offer(spec)
+            for spec in self._live.values()
             if (with_actions if spec.name in CATALOG else spec.read_only)
-        ]
-        return Snapshot(tools, missing)
+        }
+        # A tool of a server cannot take the name of a local one.
+        offers |= self._local_offers
+        return Snapshot([offers[name] for name in sorted(offers)], missing)
 
     async def _specs(self, source: str, client: ToolClient) -> list[ToolSpec] | None:
         cache_key = f"tools:{source}"
@@ -81,8 +96,13 @@ class ToolRegistry:
             read_only=spec.name in SQL_READ_TOOLS,
         )
 
+    def is_local(self, name: str, offered: Collection[str]) -> bool:
+        return name in offered and name in self._local_offers
+
     def is_allowed(self, name: str, offered: Collection[str]) -> bool:
-        """Whether the call may run at once. `offered`: names from the snapshot of the epoch."""
+        """Whether the call may go to its server at once. `offered`: names from the snapshot of the epoch."""
+        if name in self._local_offers:
+            return False
         spec = self._known(name)
         return name in offered and name not in CATALOG and spec is not None and spec.read_only
 
@@ -105,6 +125,10 @@ class ToolRegistry:
                 if item["name"] == name:
                     return ToolSpec(**item)
         return None
+
+    def call_local(self, name: str, arguments: dict[str, Any], *, key: str, turn_id: int) -> ToolResult:
+        assert self._local is not None
+        return self._local.call(name, arguments, key=key, turn_id=turn_id)
 
     async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         """Send a call to its server. The model gets here through is_allowed() or is_action() only."""

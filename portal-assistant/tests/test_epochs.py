@@ -1,6 +1,6 @@
 import pytest
 
-from assistant import Assistant
+from assistant import MEMORY_TOOLS, Assistant
 from fakes import FakeModel, FakeTools, answer, message_update, reading
 from portal_assistant.agent import epochs as epochs_module
 from portal_assistant.agent.epochs import TOKEN_LIMIT, cache_control
@@ -91,7 +91,7 @@ async def test_recovered_server_opens_a_new_epoch(db, assistant):
     assistant.portal.is_down = False
     await assistant.talk(message_update(3, "третий"))
     assert reasons(db) == ["tools", None]
-    assert [tool["name"] for tool in assistant.model.requests[-1]["tools"]] == ["list_requests"]
+    assert [tool["name"] for tool in assistant.model.requests[-1]["tools"]] == sorted(["list_requests", *MEMORY_TOOLS])
 
 
 async def test_main_topics_share_an_epoch_and_a_case_has_its_own(db, assistant):

@@ -9,7 +9,7 @@ from portal_assistant.storage.stemming import fts_query, stem_text
 TABLES = {
     "schema_migrations", "settings", "updates", "topics", "messages", "messages_fts", "epochs", "turns",
     "steps", "tool_calls", "actions", "cards", "decision_items", "outbox", "memory_docs", "memory_notes",
-    "digest_runs", "usage", "budget_days", "keyterms", "provider_cleanup", "seen_urls", "files",
+    "memory_notes_fts", "digest_runs", "usage", "budget_days", "keyterms", "provider_cleanup", "seen_urls", "files",
 }  # fmt: skip
 
 
@@ -100,6 +100,10 @@ UNIQUE_ROWS = {
     ),
     "auto_digest": (
         "INSERT INTO digest_runs (day, trigger, state, created_at) VALUES ('2026-03-12', 'auto', 'done', ?)",
+        (NOW,),
+    ),
+    "memory_call": (
+        "INSERT INTO memory_notes (note_date, text, source, call_key, created_at) VALUES ('2026-03-12', 'x', 'assistant', 'k', ?)",
         (NOW,),
     ),
     "memory_version": (
