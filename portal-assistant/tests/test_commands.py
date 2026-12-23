@@ -70,9 +70,10 @@ async def test_forwarded_text_is_not_the_words_of_the_owner(assistant):
     assert "<forwarded_message>" in assistant.model.requests[0]["system"][0]["text"]
 
 
-async def test_message_without_text_gets_an_honest_reply(assistant):
-    await assistant.receive(message_update(1, "", voice={"file_id": "f"}))
-    assert "только текст" in assistant.telegram.shown[0]
+@pytest.mark.parametrize("kind", ["audio", "video", "video_note"])
+async def test_message_without_text_gets_an_honest_reply(assistant, kind):
+    await assistant.receive(message_update(1, "", **{kind: {"file_id": "f"}}))
+    assert assistant.telegram.shown == ["Я понимаю текст и голосовые сообщения."]
     assert assistant.turns() == []
 
 

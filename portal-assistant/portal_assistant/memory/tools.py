@@ -128,6 +128,7 @@ class MemoryTools:
                     sent_at=self._local(row["created_at"]),
                     topic=row["title"],
                     is_forwarded=bool(row["is_forwarded"]),
+                    is_voice=row["kind"] == "voice",
                 )
                 for row in self._memory.search_messages(query, since, until)
             ]

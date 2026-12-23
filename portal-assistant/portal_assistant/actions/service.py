@@ -96,6 +96,8 @@ class Actions:
         except PreviewError as error:
             return ToolResult(f"No card was made, nothing was executed. {error.text}", True)
         with self._db.transaction():
+            if self._is_stopped(turn_id):
+                return ToolResult("No card was made: the owner has stopped this turn.", True)
             if self._pending_count() >= MAX_PENDING:
                 return ToolResult(_too_many(), True)
             undo_of = self._undone_action(arguments) if tool == "undo_assistant_action" else None
@@ -119,6 +121,9 @@ class Actions:
         if missing:
             return f"The call was not executed: {', '.join(missing)} is required."
         return _too_many() if self._pending_count() >= MAX_PENDING else None
+
+    def _is_stopped(self, turn_id: int) -> bool:
+        return self._db.one("SELECT 1 FROM turns WHERE id = ? AND stop_requested = 1", (turn_id,)) is not None
 
     def _pending_count(self) -> int:
         row = self._db.one("SELECT count(DISTINCT variant_group) AS n FROM actions WHERE state = 'pending'")
@@ -225,15 +230,44 @@ class Actions:
         return True
 
     def cancel(self, action: sqlite3.Row, *, to_change: bool = False) -> bool:
+        return self._close_card(action, "change" if to_change else None)
+
+    def withdraw(self, turn_id: int) -> tuple[int, list[sqlite3.Row]]:
+        """The owner corrects the message of the turn: close its cards that wait. Returns their number and
+        the actions that were pressed already: those stay. A card that undoes an action is the owner's own
+        wish and stays too."""
+        actions = self._db.all(
+            "SELECT * FROM actions WHERE turn_id = ? AND idempotency_key NOT LIKE 'undo:%' ORDER BY id", (turn_id,)
+        )
+        # The first variant closes the whole card.
+        closed = sum(self._close_card(action, "corrected") for action in actions if action["state"] == "pending")
+        return closed, [action for action in actions if action["state"] in ("executing", "done", "unknown")]
+
+    def _close_card(self, action: sqlite3.Row, outcome: str | None) -> bool:
         closed = self._db.execute(
             "UPDATE actions SET state = 'cancelled', outcome = ?, confirm_token = NULL, finished_at = ? "
             "WHERE variant_group = ? AND state = 'pending'",
-            ("change" if to_change else None, self._db.now_iso(), action["variant_group"]),
+            (outcome, self._db.now_iso(), action["variant_group"]),
         )
         if not closed.rowcount:
             return False
         self._cards.show(action["id"])
         return True
+
+    def _is_corrected(self, action: sqlite3.Row) -> bool:
+        """The owner has rejected the message of the card while the action was pressed, see withdraw()."""
+        rejected = self._db.one(
+            "SELECT 1 FROM turns t JOIN messages m ON m.id = t.message_id WHERE t.id = ? AND m.is_replaced = 1",
+            (action["turn_id"],),
+        )
+        return rejected is not None and not action["idempotency_key"].startswith("undo:")
+
+    def _show_reopened(self, action: sqlite3.Row, notice: str, *, can_refresh: bool = False) -> None:
+        """The card waits again, unless it must not wait any more."""
+        if self._is_corrected(action):
+            self._close_card(action, "corrected")
+        else:
+            self._cards.show(action["id"], notice=notice, can_refresh=can_refresh)
 
     # -- Execution --
 
@@ -300,7 +334,7 @@ class Actions:
             for other_id, other in others:
                 self._save_preview(other_id, other)
                 self._reopen(other_id)
-            self._cards.show(action["id"], notice="⚠️ Данные изменились, ничего не выполнено. Проверьте карточку ещё раз.")
+            self._show_reopened(action, "⚠️ Данные изменились, ничего не выполнено. Проверьте карточку ещё раз.")
         return False
 
     async def _fresh_others(self, action: sqlite3.Row) -> list[tuple[int, Preview]]:
@@ -337,7 +371,7 @@ class Actions:
             for row in self._cards.group_of(action["id"]):
                 if row["outcome"] == "other_variant":
                     self._reopen(row["id"])
-            self._cards.show(action["id"], notice=notice, can_refresh=True)
+            self._show_reopened(action, notice, can_refresh=True)
 
     async def _send(self, action_id: int, *, is_repeated: bool = False) -> bool:
         """The only place that changes the portal. True: the answer is lost, look the outcome up."""
@@ -588,6 +622,7 @@ _RESULTS = {
 }
 _OUTCOMES = {
     "change": "the owner closed the card because he wants to change it; nothing was changed",
+    "corrected": "closed because the owner corrected the voice message it came from; nothing was changed",
     "effects_pending": "executed, its consequences are still running",
     "effects_unknown": "executed, but it is unknown whether its consequences have finished",
     "effects_failed": "the consequences failed: check the state of the request before you say anything",

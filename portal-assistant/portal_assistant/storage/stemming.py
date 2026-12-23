@@ -7,11 +7,13 @@ import snowballstemmer
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _stemmer = snowballstemmer.stemmer("russian")
+# The stemmer keeps the vowel of the genitive plural: заявка gives "заявк", but заявок gives "заявок".
+_FLEETING_VOWEL_RE = re.compile(r"(?<=[бвгджзйклмнпрстфхцчшщь])[ое]к$")
 
 
 def _stems(text: str) -> list[str]:
     words = _WORD_RE.findall(text.lower().replace("ё", "е"))
-    return _stemmer.stemWords(words)
+    return [_FLEETING_VOWEL_RE.sub("к", stem) for stem in _stemmer.stemWords(words)]
 
 
 def stem_text(text: str) -> str:

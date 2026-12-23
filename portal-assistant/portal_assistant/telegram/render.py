@@ -17,6 +17,10 @@ from typing import Any
 MESSAGE_LIMIT = 4096
 CHUNK_LIMIT = 3900
 
+# Limits of the button that copies a text and of the hint in the input field.
+COPY_LIMIT = 256
+_PLACEHOLDER_LIMIT = 64
+
 FORM_RICH, FORM_HTML, FORM_PLAIN = 0, 1, 2
 
 _STYLE_ICONS = {"success": "✅ ", "danger": "✖️ "}
@@ -41,6 +45,8 @@ class Button:
     url: str | None = None
     style: str | None = None
     disabled: bool = False
+    # Text the button copies.
+    copy: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +79,8 @@ class Outgoing:
     plain: str
     rich: list[dict[str, Any]] | None = None
     buttons: list[list[Button]] = field(default_factory=list)
+    # Hint of the input field: the client opens a reply to this message. Telegram takes it instead of buttons.
+    ask: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -80,7 +88,7 @@ class Outgoing:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Outgoing:
         buttons = [[Button(**button) for button in row] for row in data["buttons"]]
-        return cls(html=data["html"], plain=data["plain"], rich=data["rich"], buttons=buttons)
+        return cls(html=data["html"], plain=data["plain"], rich=data["rich"], buttons=buttons, ask=data.get("ask"))
 
 
 def text_length(text: str) -> int:
@@ -317,6 +325,15 @@ def render_answer(text: str, buttons: Iterable[Iterable[Button]] = ()) -> list[O
     return [compose(chunk, buttons if index == last else ()) for index, chunk in enumerate(chunks)]
 
 
+def render_transcript(text: str, buttons: Iterable[Iterable[Button]] = ()) -> list[Outgoing]:
+    """What was recognized, whole and without markup, in as many messages as it takes. The cut does not
+    depend on the buttons, so the last message can be edited alone."""
+    literal = text.replace("**", "").replace("`", "'")
+    pieces = _pieces(Paragraph(f"🎙 Понял так: «{literal}»"), CHUNK_LIMIT)
+    last = len(pieces) - 1
+    return [compose([piece], buttons if index == last else ()) for index, piece in enumerate(pieces)]
+
+
 def draft_text(text: str) -> str:
     """The tail of an unfinished answer without markup."""
     return _cut(_plain_inline(text), MESSAGE_LIMIT)[-1] if text.strip() else ""
@@ -337,6 +354,8 @@ def _keyboard(buttons: list[list[Button]], *, simple: bool) -> dict[str, Any] | 
             item: dict[str, Any] = {"text": button.text}
             if button.url:
                 item["url"] = button.url
+            elif button.copy:
+                item["copy_text"] = {"text": button.copy}
             else:
                 item["callback_data"] = button.data
             if button.style:
@@ -355,6 +374,8 @@ def request_params(
 ) -> tuple[str, dict[str, Any]]:
     """Method and parameters without the address. `label` names the topic a message could not get into."""
     keyboard = _keyboard(message.buttons, simple=form == FORM_PLAIN)
+    if message.ask and not edit:
+        keyboard = {"force_reply": True, "input_field_placeholder": message.ask[:_PLACEHOLDER_LIMIT]}
     if form == FORM_RICH and message.rich:
         blocks = [{"type": "paragraph", "text": {"type": "bold", "text": label}}] if label else []
         # No entity detection: addresses in data must not turn into links.

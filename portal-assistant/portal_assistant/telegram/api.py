@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx2
 
@@ -17,6 +18,7 @@ Outcome = Literal["permanent", "temporary", "ambiguous"]
 
 POLL_SECONDS = 50
 _TIMEOUT = httpx2.Timeout(20.0, connect=10.0)
+_FILE_TIMEOUT = httpx2.Timeout(30.0, connect=10.0)
 _POLL_TIMEOUT = httpx2.Timeout(20.0, connect=10.0, read=POLL_SECONDS + 15.0)
 
 # A refused call of the background upkeep: repeated rarely, the reason may go away.
@@ -24,6 +26,10 @@ _REFUSED_SECONDS = 3600
 
 # The connection was never established, so the request did not leave the service.
 _CONNECT_ERRORS = (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout)
+
+
+class FileTooLarge(Exception):
+    """The file does not fit into the limit, whatever size was declared."""
 
 
 class TelegramError(Exception):
@@ -83,6 +89,7 @@ def _error_from_response(status: int, data: dict[str, Any]) -> TelegramError:
 class TelegramApi:
     def __init__(self, token: str, http: httpx2.AsyncClient) -> None:
         self._base = f"https://{TELEGRAM_HOST}/bot{token}"
+        self._files = f"https://{TELEGRAM_HOST}/file/bot{token}"
         # The public part of the token.
         self.bot_id = token.split(":", 1)[0]
         self._http = http
@@ -102,6 +109,30 @@ class TelegramApi:
         if isinstance(data, dict) and data.get("ok"):
             return data.get("result")
         raise _error_from_response(response.status_code, data if isinstance(data, dict) else {})
+
+    async def download(self, file_id: str, limit: int) -> bytes:
+        """A file in memory, at most `limit` bytes. Its address holds the token and does not leave this method."""
+        try:
+            file = await self.call("getFile", file_id=file_id)
+        except TelegramError as error:
+            if error.says("file is too big"):
+                raise FileTooLarge from None
+            raise
+        path = file.get("file_path") if isinstance(file, dict) else None
+        if not path:
+            raise TelegramError("temporary", "getFile gave no path")
+        content = bytearray()
+        try:
+            async with self._http.stream("GET", f"{self._files}/{quote(str(path))}", timeout=_FILE_TIMEOUT) as response:
+                if response.status_code != 200:
+                    raise _error_from_response(response.status_code, {})
+                async for chunk in response.aiter_bytes():
+                    if len(content) + len(chunk) > limit:
+                        raise FileTooLarge
+                    content += chunk
+        except httpx2.RequestError as error:
+            raise TelegramError("temporary", redact(f"{type(error).__name__}: {error}")) from None
+        return bytes(content)
 
     async def get_updates(self, offset: int | None) -> list[dict[str, Any]]:
         return await self.call(

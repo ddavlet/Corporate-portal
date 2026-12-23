@@ -23,6 +23,10 @@ SQL_MCP_URLS = {
 
 TELEGRAM_HOST = "api.telegram.org"
 ANTHROPIC_HOST = "api.anthropic.com"
+# Not in ALLOWED_HOSTS: only the client of speech recognition may talk to it.
+ELEVENLABS_HOST = "api.elevenlabs.io"
+
+ELEVENLABS_KEY = "PORTAL_ASSISTANT_ELEVENLABS_API_KEY"
 
 # The only hosts the brain may talk to.
 ALLOWED_HOSTS = frozenset(
@@ -42,6 +46,8 @@ class Config:
     anthropic_api_key: str = field(repr=False)
     sql_user: str = field(repr=False)
     sql_password: str = field(repr=False)
+    # Optional: without it the service works and voice messages are refused.
+    elevenlabs_api_key: str = field(default="", repr=False)
     model: str = DEFAULT_MODEL
     effort: str = DEFAULT_EFFORT
     data_dir: Path = Path("/data")
@@ -49,7 +55,7 @@ class Config:
 
     @property
     def secrets(self) -> tuple[str, ...]:
-        return (self.telegram_token, self.anthropic_api_key, self.sql_password)
+        return (self.telegram_token, self.anthropic_api_key, self.sql_password, self.elevenlabs_api_key)
 
 
 def load_config(env: Mapping[str, str] | None = None) -> Config:
@@ -84,6 +90,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         anthropic_api_key=read(required["anthropic_api_key"]),
         sql_user=read(required["sql_user"]),
         sql_password=read(required["sql_password"]),
+        elevenlabs_api_key=read(ELEVENLABS_KEY),
         model=read("PORTAL_ASSISTANT_MODEL") or DEFAULT_MODEL,
         effort=effort,
         data_dir=Path(read("PORTAL_ASSISTANT_DATA_DIR") or "/data"),

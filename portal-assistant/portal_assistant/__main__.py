@@ -18,7 +18,16 @@ from .agent.budget import Budget
 from .agent.epochs import Epochs
 from .agent.loop import AgentLoop
 from .agent.queue import TurnQueue
-from .config import ALLOWED_HOSTS, ANTHROPIC_HOST, PORTAL_MCP_URL, SQL_MCP_URLS, Config, ConfigError, load_config
+from .config import (
+    ALLOWED_HOSTS,
+    ANTHROPIC_HOST,
+    ELEVENLABS_HOST,
+    PORTAL_MCP_URL,
+    SQL_MCP_URLS,
+    Config,
+    ConfigError,
+    load_config,
+)
 from .digest.runner import Digests
 from .digest.scheduler import DigestSettings, Scheduler
 from .http_client import build_http_client
@@ -38,6 +47,9 @@ from .telegram.poller import LoginReturns, Poller
 from .telegram.profile import DecisionCounter, apply_profile
 from .telegram.render import note
 from .telegram.topics import ASSISTANT, Topics
+from .voice.elevenlabs import ElevenLabs
+from .voice.keyterms import Keyterms
+from .voice.service import Cleanup, Voice
 
 logger = logging.getLogger("portal_assistant")
 
@@ -59,7 +71,14 @@ async def supervise(name: str, run: Callable[[], Awaitable[None]]) -> None:
 
 
 class Service:
-    def __init__(self, config: Config, db: Database, http: httpx2.AsyncClient, model_http: httpx2.AsyncClient) -> None:
+    def __init__(
+        self,
+        config: Config,
+        db: Database,
+        http: httpx2.AsyncClient,
+        model_http: httpx2.AsyncClient,
+        speech_http: httpx2.AsyncClient,
+    ) -> None:
         self._db = db
         self._owner_id = config.owner_id
         self._api = TelegramApi(config.telegram_token, http)
@@ -103,6 +122,20 @@ class Service:
         digest_settings = DigestSettings(db)
         self._scheduler = Scheduler(db, digest_settings, digests, self._queue, self._outbox, self._topics)
         self._transfers = Transfers(db, memory, config.data_dir)
+        speech = ElevenLabs(config.elevenlabs_api_key, speech_http) if config.elevenlabs_api_key else None
+        self._cleanup = Cleanup(db, speech)
+        self._keyterms = Keyterms(db, registry, is_ready=lambda: speech is not None and self._auth.is_logged_in)
+        self._voice = Voice(
+            db,
+            self._api,
+            speech,
+            queue=self._queue,
+            outbox=self._outbox,
+            actions=self._actions,
+            memory=memory,
+            cleanup=self._cleanup,
+            keyterms=self._keyterms.current,
+        )
         login_returns = LoginReturns()
         self._dispatcher = Dispatcher(
             db,
@@ -116,6 +149,7 @@ class Service:
             login_returns=login_returns,
             cards=CardButtons(self._actions, config.owner_id),
             digest_settings=digest_settings,
+            voice=self._voice,
         )
         self._poller = Poller(
             db,
@@ -132,6 +166,9 @@ class Service:
                 "upkeep": self._upkeep,
                 "outbox": self._outbox.run,
                 "queue": self._queue.run,
+                "voice": self._voice.run,
+                "voice cleanup": self._cleanup.run,
+                "keyterms": self._keyterms.run,
                 "actions": self._actions.run,
                 "digests": self._scheduler.run,
                 "transfers": self._transfers.run,
@@ -175,8 +212,12 @@ class Service:
 async def serve(config: Config) -> None:
     db = Database(config.data_dir / "assistant.db")
     try:
-        async with build_http_client(ALLOWED_HOSTS) as http, build_http_client({ANTHROPIC_HOST}) as model_http:
-            service = asyncio.create_task(Service(config, db, http, model_http).run())
+        async with (
+            build_http_client(ALLOWED_HOSTS) as http,
+            build_http_client({ANTHROPIC_HOST}) as model_http,
+            build_http_client({ELEVENLABS_HOST}) as speech_http,
+        ):
+            service = asyncio.create_task(Service(config, db, http, model_http, speech_http).run())
             loop = asyncio.get_running_loop()
             for name in (signal.SIGTERM, signal.SIGINT):
                 loop.add_signal_handler(name, service.cancel)

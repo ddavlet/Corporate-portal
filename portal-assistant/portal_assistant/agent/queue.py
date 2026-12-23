@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+from collections.abc import Callable
 from datetime import date
 
 from ..digest.format import day_title, render_digest
@@ -118,6 +119,8 @@ class TurnQueue:
         self._wake = asyncio.Event()
         self._task: asyncio.Task[Outcome] | None = None
         self._running_id: int | None = None
+        # Voice messages are recognized elsewhere: told that some turn was stopped.
+        self.on_stop: Callable[[], None] = lambda: None
 
     # -- Called by the dispatcher inside its transaction --
 
@@ -155,6 +158,7 @@ class TurnQueue:
         return changed == 1
 
     def apply_stop(self) -> None:
+        self.on_stop()
         if self._task and self._running_id is not None and self._stop_requested(self._running_id):
             self._task.cancel()
 
@@ -173,6 +177,16 @@ class TurnQueue:
         self._wake.set()
         return changed
 
+    def drop(self, turn_id: int) -> None:
+        """A turn that has not begun and never will: its voice message is not recognized."""
+        self._db.execute(
+            "UPDATE turns SET state = 'failed', finished_at = ? WHERE id = ? AND state = 'queued'",
+            (self._db.now_iso(), turn_id),
+        )
+
+    def wake(self) -> None:
+        self._wake.set()
+
     # -- Worker --
 
     async def run(self) -> None:
@@ -189,6 +203,9 @@ class TurnQueue:
         if turn["stop_requested"]:
             self._finish_stopped(turn)
             return True
+        if self._is_unheard(turn["id"]):
+            # Nobody overtakes a voice message. wake() follows its recognition or its failure.
+            return False
         self._start(turn)
         draft = Draft(self._api, self._chat_id, self._topics.thread_of(turn["topic_id"]), turn["id"])
         self._running_id = turn["id"]
@@ -214,6 +231,9 @@ class TurnQueue:
             self._running_id = None
         await draft.close()
         return True
+
+    def _is_unheard(self, turn_id: int) -> bool:
+        return self._db.one("SELECT 1 FROM voice_jobs WHERE turn_id = ? AND state = 'queued'", (turn_id,)) is not None
 
     def _stop_requested(self, turn_id: int) -> bool:
         row = self._db.one("SELECT stop_requested FROM turns WHERE id = ?", (turn_id,))

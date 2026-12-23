@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from collections.abc import Callable, Coroutine
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -22,6 +23,8 @@ from ..digest.scheduler import HOURS, DigestSettings
 from ..portal.oauth import LoginError, PortalAuth
 from ..storage.db import Database
 from ..storage.stemming import stem_text
+from ..voice.service import CALLBACK as VOICE_CALLBACK
+from ..voice.service import VOICE, Voice
 from .api import TelegramApi, TelegramError
 from .outbox import Outbox
 from .poller import LoginReturns, find_login_return
@@ -63,6 +66,10 @@ def _days(count: int) -> str:
     return f"{count} дней"
 
 
+def _replied_id(message: dict[str, Any]) -> int | None:
+    return (message.get("reply_to_message") or {}).get("message_id")
+
+
 class Dispatcher:
     def __init__(
         self,
@@ -78,6 +85,7 @@ class Dispatcher:
         login_returns: LoginReturns,
         cards: CardButtons,
         digest_settings: DigestSettings,
+        voice: Voice,
     ) -> None:
         self._db = db
         self._api = api
@@ -90,6 +98,7 @@ class Dispatcher:
         self._login_returns = login_returns
         self._cards = cards
         self._digest_settings = digest_settings
+        self._voice = voice
         self._zone = ZoneInfo(TIMEZONE)
         self._wake = asyncio.Event()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -175,25 +184,48 @@ class Dispatcher:
                 return handler(update_id, topic_id)
             self._reply(update_id, topic_id, note("Такой команды нет. Список команд — в меню слева от поля ввода."))
             return []
-        if not text:
-            self._reply(update_id, topic_id, note("Я понимаю только текст. Напишите вопрос сообщением."))
+        voice = message.get("voice")
+        if not text and not voice:
+            self._reply(update_id, topic_id, note("Я понимаю текст и голосовые сообщения."))
             return []
-        self._queue.add(self._save_message(update_id, message, topic_id, text), topic_id)
+        refusal = self._voice.refusal(voice) if voice else None
+        if refusal:
+            self._reply(update_id, topic_id, note(refusal))
+            return []
+        # Somebody else's words do not correct the owner's.
+        corrected = None if "forward_origin" in message else self._voice.take_correction(topic_id, _replied_id(message))
+        if corrected is not None:
+            topic_id = corrected["topic_id"]
+        message_id = self._save_message(update_id, message, topic_id, text, corrected)
+        turn_id = self._queue.add(message_id, topic_id)
+        if voice:
+            self._voice.add(message_id, turn_id)
         return []
 
-    def _save_message(self, update_id: int, message: dict[str, Any], topic_id: int | None, text: str) -> int:
+    def _save_message(
+        self, update_id: int, message: dict[str, Any], topic_id: int | None, text: str, corrected: sqlite3.Row | None
+    ) -> int:
+        """`corrected`: the voice message whose transcription this one replaces."""
         quote = (message.get("quote") or {}).get("text") or (message.get("reply_to_message") or {}).get("text") or ""
+        is_forwarded = "forward_origin" in message
+        if corrected is not None:
+            # A reply to the request of the service quotes nothing; and the words stay whose they were.
+            quote, is_forwarded = corrected["quote"], corrected["is_forwarded"]
+        voice = message.get("voice")
         return self._db.insert(
-            "INSERT INTO messages (direction, topic_id, update_id, tg_message_id, text, text_stem, quote, is_forwarded, "
-            "created_at) VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO messages (direction, kind, file_id, replaces_id, topic_id, update_id, tg_message_id, text, "
+            "text_stem, quote, is_forwarded, created_at) VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
+                VOICE if voice else "text",
+                voice["file_id"] if voice else None,
+                corrected["id"] if corrected is not None else None,
                 topic_id,
                 update_id,
                 message["message_id"],
                 text,
                 stem_text(text),
                 str(quote)[:_QUOTE_CHARS],
-                int("forward_origin" in message),
+                int(is_forwarded),
                 self._db.now_iso(),
             ),
         )
@@ -219,6 +251,9 @@ class Dispatcher:
             after.extend(self._on_login(update_id, topic_id))
         elif action == "digest":
             answer = self._on_digest_button(update_id, query, topic_id, argument)
+        elif action == VOICE_CALLBACK:
+            answer, following = self._voice.press(update_id, argument)
+            after.extend(following)
         elif action == CALLBACK:
             answer, job = self._cards.handle(query, argument)
             if job is not None:

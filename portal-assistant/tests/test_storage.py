@@ -10,6 +10,7 @@ TABLES = {
     "schema_migrations", "settings", "updates", "topics", "messages", "messages_fts", "epochs", "turns",
     "steps", "tool_calls", "actions", "cards", "decision_items", "outbox", "memory_docs", "memory_notes",
     "memory_notes_fts", "digest_runs", "usage", "budget_days", "keyterms", "provider_cleanup", "seen_urls", "files",
+    "voice_jobs", "voice_corrections",
 }  # fmt: skip
 
 
@@ -32,6 +33,13 @@ def search(db, query):
             (fts_query(query),),
         )
     ]
+
+
+def test_fleeting_vowel_is_the_same_word(db):
+    ids = [add_message(db, text) for text in ("Сколько заявок", "Одна заявка", "Пять карточек", "Срок оплаты")]
+    assert search(db, "заявка") == search(db, "заявок") == ids[:2]
+    assert search(db, "карточка") == [ids[2]]
+    assert search(db, "сроки") == [ids[3]]
 
 
 def test_migrations_from_scratch(db):
