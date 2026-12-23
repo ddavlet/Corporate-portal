@@ -25,7 +25,7 @@ async def test_stranger_is_refused(card, stranger):
     """The poller drops such updates; the handler does not rely on it."""
     query = button_update(1, card.buttons()["Выполнить"], **stranger)["callback_query"]
     argument = query["data"].partition(":")[2]
-    assert CardButtons(card.assistant.actions, 1000).handle(query, argument) == (FOREIGN, None)
+    assert CardButtons(card.assistant.actions, card.assistant.pages, 1000).handle(query, argument) == (FOREIGN, None)
     assert card.states() == ["pending"]
 
 

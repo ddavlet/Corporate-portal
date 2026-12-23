@@ -13,6 +13,7 @@ import httpx2
 from . import healthcheck
 from .actions.callbacks import CardButtons
 from .actions.cards import Cards
+from .actions.pages import PageCards
 from .actions.service import Actions
 from .agent.budget import Budget
 from .agent.epochs import Epochs
@@ -39,9 +40,11 @@ from .portal.mcp_client import portal_tools
 from .portal.oauth import LoginRequired, PortalAuth, PortalUnreachable
 from .portal.sql_client import sql_tools
 from .portal.tool_registry import ToolRegistry
+from .sandbox.fetch_client import FetchClient
 from .sandbox.files import Files
 from .sandbox.shell_client import ShellClient
 from .sandbox.tools import SandboxTools
+from .sandbox.url_policy import UrlPolicy
 from .storage.db import Database, StorageError
 from .telegram.api import TelegramApi
 from .telegram.commands import LOGIN_BUTTON, Dispatcher
@@ -91,7 +94,10 @@ class Service:
         self._outbox = Outbox(db, self._api, config.owner_id, self._topics, files)
         self._counter = DecisionCounter(db, self._api, self._outbox, self._topics, config.owner_id)
         memory = Memory(db)
-        sandbox = SandboxTools(db, ShellClient(), files, self._outbox)
+        cards = Cards(db, self._outbox)
+        urls = UrlPolicy(db)
+        pages = PageCards(db, cards, urls)
+        sandbox = SandboxTools(db, ShellClient(), files, self._outbox, fetch=FetchClient(), urls=urls, pages=pages)
         registry = ToolRegistry(
             db,
             portal_tools(PORTAL_MCP_URL, self._auth, ALLOWED_HOSTS),
@@ -112,7 +118,7 @@ class Service:
             # The loop repeats by itself: it saves the cost and tells the owner.
             max_retries=0,
         )
-        self._actions = Actions(db, registry, Cards(db, self._outbox))
+        self._actions = Actions(db, registry, cards)
         loop = AgentLoop(
             db,
             client,
@@ -123,6 +129,7 @@ class Service:
             self._actions,
             digests,
             sandbox,
+            urls,
             effort=config.effort,
         )
         self._queue = TurnQueue(db, loop, self._outbox, self._topics, budget, digests, self._api, config.owner_id)
@@ -154,7 +161,7 @@ class Service:
             budget=budget,
             auth=self._auth,
             login_returns=login_returns,
-            cards=CardButtons(self._actions, config.owner_id),
+            cards=CardButtons(self._actions, pages, config.owner_id),
             digest_settings=digest_settings,
             voice=self._voice,
         )

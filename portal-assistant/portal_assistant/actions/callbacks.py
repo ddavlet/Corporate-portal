@@ -8,6 +8,8 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 from .cards import CANCEL, CHANGE, CHECK, EXECUTE, REFRESH, UNDO, can_undo
+from .catalog import OPEN_PAGE
+from .pages import PageCards
 from .service import Actions
 
 logger = logging.getLogger(__name__)
@@ -20,8 +22,9 @@ Job = Callable[[], Coroutine[Any, Any, None]]
 
 
 class CardButtons:
-    def __init__(self, actions: Actions, owner_id: int) -> None:
+    def __init__(self, actions: Actions, pages: PageCards, owner_id: int) -> None:
         self._actions = actions
+        self._pages = pages
         self._owner_id = owner_id
 
     def handle(self, query: dict[str, Any], argument: str) -> tuple[str, Job | None]:
@@ -36,6 +39,11 @@ class CardButtons:
         action = self._actions.find(int(number), nonce) if number.isdecimal() and len(number) < 19 else None
         if action is None:
             return STALE, None
+        if action["tool"] == OPEN_PAGE:
+            # Nothing runs after the press: the model opens the page when the conversation goes on.
+            if verb == EXECUTE and self._pages.allow(action):
+                return "Адрес разрешён", None
+            return "Не открываю" if verb == CANCEL and self._pages.refuse(action) else STALE, None
         action_id, state = action["id"], action["state"]
         if verb == EXECUTE:
             return ("Выполняю", lambda: self._actions.execute(action_id)) if self._actions.press(action) else (STALE, None)

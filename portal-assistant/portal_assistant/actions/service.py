@@ -25,7 +25,7 @@ from ..portal.mcp_client import ToolResult, cut
 from ..portal.tool_registry import ToolRegistry
 from ..storage.db import Database, from_iso, to_iso
 from .cards import NOT_CHOSEN, Cards, can_undo, new_nonce
-from .catalog import CATALOG, COMPANY, request_id_of
+from .catalog import CATALOG, COMPANY, OPEN_PAGE, request_id_of
 from .previews import PAYMENT_WITHOUT_EXPENSE, Body, Preview, PreviewError, Previews, blocked_reason
 from .reconcile import Finding, PortalUnreadable, Reconciler
 from .texts import refusal
@@ -99,7 +99,7 @@ class Actions:
             if self._is_stopped(turn_id):
                 return ToolResult("No card was made: the owner has stopped this turn.", True)
             if self._pending_count() >= MAX_PENDING:
-                return ToolResult(_too_many(), True)
+                return ToolResult(too_many(), True)
             undo_of = self._undone_action(arguments) if tool == "undo_assistant_action" else None
             action_id = self._insert(turn_id, key, tool, variants, undo_of=undo_of)
             self._cards.open(action_id, turn["topic_id"])
@@ -120,7 +120,7 @@ class Actions:
         missing = [name for name in self._registry.required(tool) if name in known and name not in arguments]
         if missing:
             return f"The call was not executed: {', '.join(missing)} is required."
-        return _too_many() if self._pending_count() >= MAX_PENDING else None
+        return too_many() if self._pending_count() >= MAX_PENDING else None
 
     def _is_stopped(self, turn_id: int) -> bool:
         return self._db.one("SELECT 1 FROM turns WHERE id = ? AND stop_requested = 1", (turn_id,)) is not None
@@ -241,7 +241,10 @@ class Actions:
         )
         # The first variant closes the whole card.
         closed = sum(self._close_card(action, "corrected") for action in actions if action["state"] == "pending")
-        return closed, [action for action in actions if action["state"] in ("executing", "done", "unknown")]
+        # An allowed web address has changed nothing.
+        return closed, [
+            action for action in actions if action["state"] in ("executing", "done", "unknown") and action["tool"] != OPEN_PAGE
+        ]
 
     def _close_card(self, action: sqlite3.Row, outcome: str | None) -> bool:
         closed = self._db.execute(
@@ -627,16 +630,19 @@ _OUTCOMES = {
     "effects_unknown": "executed, but it is unknown whether its consequences have finished",
     "effects_failed": "the consequences failed: check the state of the request before you say anything",
     "queued": "accepted, the message will be delivered later",
+    "page_allowed": "the owner allowed this address, the page is not opened yet: call open_page with exactly this address",
+    "page_refused": "the owner refused to open this address: do not ask for it again unless he wants it",
 }
 
 
 def _report(row: sqlite3.Row, number: int) -> Report:
-    subject = request_id_of(json.loads(row["arguments"]))
+    arguments = json.loads(row["arguments"])
     result = _OUTCOMES.get(row["outcome"] or "", _RESULTS[row["state"]])
-    return Report(number, row["company"], row["tool"], str(subject or ""), result, row["result"] or "")
+    text = arguments["url"] if row["tool"] == OPEN_PAGE else row["result"] or ""
+    return Report(number, row["company"], row["tool"], str(request_id_of(arguments) or ""), result, text)
 
 
-def _too_many() -> str:
+def too_many() -> str:
     return (
         f"No card was made: {MAX_PENDING} cards already wait for the owner. Ask him to press or to cancel the old ones "
         "(/decisions shows them)."

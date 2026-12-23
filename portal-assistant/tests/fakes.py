@@ -8,6 +8,7 @@ from anthropic.types import Message
 
 from portal_assistant.http_client import build_http_client
 from portal_assistant.portal.mcp_client import ToolResult, ToolSpec, ToolsUnavailable
+from portal_assistant.sandbox.fetch_client import FetchUnavailable, Page
 from portal_assistant.sandbox.shell_client import CommandResult, ShellError, ShellUnavailable
 from portal_assistant.telegram.api import TelegramApi
 from portal_assistant.voice.elevenlabs import ElevenLabs
@@ -216,6 +217,9 @@ class _Stream:
         for block in self._outcome.content:
             if block.type == "text":
                 yield SimpleNamespace(type="text", text=block.text)
+        # As in the SDK: the passes of the model are in the event and not in the final message.
+        passes = (self._outcome.usage.model_extra or {}).pop("iterations", None)
+        yield SimpleNamespace(type="message_delta", usage=SimpleNamespace(iterations=passes))
 
     async def get_final_message(self):
         return self._outcome
@@ -265,6 +269,32 @@ class FakeShell:
     def _check(self):
         if self.is_down:
             raise ShellUnavailable
+
+
+# -- Page loader --
+
+
+def web_page(url, text="Текст страницы", **fields):
+    page = {"status": 200, "is_text": True, "content_type": "text/html", "name": "", "title": "", "data": text.encode()}
+    return Page(url=url, **{**page, **fields})
+
+
+class FakeFetch:
+    """`pages`: address -> page or exception; without one the page is a short text."""
+
+    def __init__(self, **pages):
+        self.pages = pages
+        self.opened = []
+        self.is_down = False
+
+    async def open(self, url):
+        if self.is_down:
+            raise FetchUnavailable
+        self.opened.append(url)
+        page = self.pages.get(url, web_page(url))
+        if isinstance(page, Exception):
+            raise page
+        return page
 
 
 # -- MCP --

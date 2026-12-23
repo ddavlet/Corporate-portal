@@ -66,6 +66,11 @@ def _days(count: int) -> str:
     return f"{count} дней"
 
 
+def _action_title(company: str, tool: str) -> str:
+    """A web page belongs to no company."""
+    return f"{company}: {title_of(tool)}" if company else title_of(tool)
+
+
 def _replied_id(message: dict[str, Any]) -> int | None:
     return (message.get("reply_to_message") or {}).get("message_id")
 
@@ -308,7 +313,7 @@ class Dispatcher:
             lines.append(f"Вопросов без ответа: {waiting['n']}.")
         if actions:
             lines.append("Последние действия:")
-            lines += [f"• {row['company']}: {title_of(row['tool'])}, {states.get(row['state'], 'ждёт решения')}" for row in actions]
+            lines += [f"• {_action_title(row['company'], row['tool'])}, {states.get(row['state'], 'ждёт решения')}" for row in actions]
         else:
             lines.append("Действий в портале ещё не было.")
         self._reply(update_id, topic_id, note("\n".join(lines)))
@@ -331,7 +336,9 @@ class Dispatcher:
             "UNION ALL SELECT a.company, NULL, a.tool FROM cards c JOIN actions a ON a.id = c.action_id "
             "WHERE c.closed_at IS NULL"
         )
-        return [f"{row['company']}: {row['title'] or title_of(row['tool'])}" for row in rows]
+        return [
+            f"{row['company']}: {row['title']}" if row["title"] else _action_title(row["company"], row["tool"]) for row in rows
+        ]
 
     def _on_settings(self, update_id: int, topic_id: int | None) -> list[After]:
         self._reply(update_id, topic_id, self._settings_view())

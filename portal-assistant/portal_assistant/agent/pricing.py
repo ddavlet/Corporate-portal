@@ -5,11 +5,14 @@ import logging
 import re
 from dataclasses import dataclass, fields
 from decimal import ROUND_CEILING, Decimal
+from types import SimpleNamespace
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 MICROS = 1_000_000
+# 10 USD per 1000 searches of the web, whatever the model. Failed ones are not billed.
+SEARCH_MICROS = 10_000
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,8 @@ class Tokens:
     cache_read: int = 0
     cache_write_5m: int = 0
     cache_write_1h: int = 0
+    # Not tokens, but billed with the same call.
+    web_searches: int = 0
 
     @property
     def context(self) -> int:
@@ -70,7 +75,15 @@ def tokens_of(usage: Any) -> Tokens:
         cache_read=count(usage, "cache_read_input_tokens"),
         cache_write_5m=written - long,
         cache_write_1h=long,
+        web_searches=count(getattr(usage, "server_tool_use", None), "web_search_requests"),
     )
+
+
+def last_pass_of(usage: Any) -> Tokens | None:
+    """A search makes the model read the conversation several times in one call, and `usage` is the sum of it.
+    The last pass alone shows the size of the conversation. None: the API did not tell the passes."""
+    passes = [item for item in getattr(usage, "iterations", None) or [] if item["type"] == "message"]
+    return tokens_of(SimpleNamespace(**passes[-1])) if passes else None
 
 
 def price_of(model: str) -> Price:
@@ -84,4 +97,4 @@ def price_of(model: str) -> Price:
 def cost_micros(model: str, tokens: Tokens) -> int:
     price = price_of(model)
     total = sum(getattr(tokens, item.name) * getattr(price, item.name) for item in fields(Price))
-    return int(Decimal(total).to_integral_value(rounding=ROUND_CEILING))
+    return int(Decimal(total).to_integral_value(rounding=ROUND_CEILING)) + tokens.web_searches * SEARCH_MICROS

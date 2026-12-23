@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs portal-apply-env postgres-mcp-apply-auth rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards retry-failed-invest-cards reconcile-telegram-deliveries backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local assistant-deploy assistant-refresh-code assistant-logs assistant-status assistant-stop assistant-rollback assistant-memory-import assistant-memory-export
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs portal-apply-env postgres-mcp-apply-auth rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards retry-failed-invest-cards reconcile-telegram-deliveries backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local assistant-deploy assistant-refresh-code assistant-logs assistant-status assistant-stop assistant-rollback assistant-check assistant-memory-import assistant-memory-export
 
 help:
 	@echo ""
@@ -91,6 +91,7 @@ help:
 	@echo "  make assistant-status — выпуск, состояние и память помощника"
 	@echo "  make assistant-stop  — остановить помощника (данные и вход в портал остаются)"
 	@echo "  make assistant-rollback — вернуть помощника на предыдущий выпуск"
+	@echo "  make assistant-check — проверить изоляцию контейнеров помощника (сеть, фаервол, права, лимиты)"
 	@echo "  make assistant-memory-import — перенести журнал, сводки и справочники в помощника (из основной папки проекта; повторять безопасно)"
 	@echo "  make assistant-memory-export — выгрузить журнал и сводки помощника в docs/superpowers/assistant/export-<дата-время>/"
 	@echo ""
@@ -794,6 +795,9 @@ assistant-stop:
 
 assistant-rollback:
 	ssh $(SERVER) "$(ASSISTANT_RELEASE) rollback"
+
+assistant-check:
+	@ssh $(SERVER) "$(ASSISTANT_RELEASE) check"
 
 ASSISTANT_JOURNAL_DIR := docs/superpowers/assistant
 ASSISTANT_MEMORY_FILES := CLAUDE.md $(ASSISTANT_JOURNAL_DIR)/journal.md docs/superpowers/specs/2026-12-14-reconciliation-agent-findings.md
