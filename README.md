@@ -241,6 +241,8 @@ Do not create new worktrees manually — use the existing slots only.
 | `make assistant-deploy` | Release `portal-assistant/` from `origin/main` (the portal is not touched) |
 | `make assistant-logs` / `assistant-status` / `assistant-stop` | Logs, state, stop of the assistant |
 | `make assistant-rollback` | Return the assistant to its previous release |
+| `make assistant-memory-import` | Copy the journal, digests and reference files into the assistant's memory (run from the main project folder) |
+| `make assistant-memory-export` | Export the journal and digests to a new folder in `docs/superpowers/assistant/` |
 
 The assistant is described in [docs/PORTAL_ASSISTANT.md](docs/PORTAL_ASSISTANT.md) (Russian). It has not been released yet.
 

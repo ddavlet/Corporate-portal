@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -51,6 +52,13 @@ elif args[0] == "build":
     image = "sha256:" + (release / "image").read_text()
     (state / "images" / image).write_text("uz.kolberg.service=portal-assistant")
     (state / "tags" / args[2]).write_text(image)
+elif args[0] == "inspect":
+    if not (state / "running").exists():
+        sys.exit(1)
+    print("true")
+elif args[0] == "exec":
+    (state / "stdin").write_bytes(sys.stdin.buffer.read())
+    print("from the container")
 elif args[0] == "compose" and "up" in args:
     compose_file = Path(args[args.index("-f") + 1])
     if (compose_file.parent.parent / "start-fails").exists():
@@ -90,7 +98,7 @@ class Server:
             (release / flag).touch()
         os.utime(release, (mtime, mtime))
 
-    def run(self, sha, *command):
+    def run(self, sha, *command, stdin=""):
         env = {
             "HOME": str(self.home),
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
@@ -99,7 +107,7 @@ class Server:
         }
         script = self.base / "releases" / sha / "portal-assistant" / "release.sh"
         return subprocess.run(
-            ["bash", str(script), *command], env=env, capture_output=True, text=True, timeout=60, check=False
+            ["bash", str(script), *command], env=env, input=stdin, capture_output=True, text=True, timeout=60, check=False
         )
 
     def deploy(self, sha):
@@ -248,6 +256,104 @@ def test_old_code_is_removed_but_not_the_rollback_one(server):
     succeeded(server.deploy(B))
     # Three latest by time, plus the previous release although it is the oldest.
     assert server.releases() == {A, B, newer, newest}
+
+
+@pytest.mark.parametrize("command", ["import", "export"])
+def test_memory_goes_through_the_running_container(server, command):
+    server.upload(A, "one")
+    result = server.run(A, f"memory-{command}", stdin="archive")
+    assert result.returncode != 0
+    assert "не запущен" in result.stderr
+
+    (server.docker / "running").touch()
+    result = server.run(A, f"memory-{command}", stdin="archive")
+    succeeded(result)
+    # Nothing but the output of the command: at an export it is the archive.
+    assert result.stdout == "from the container\n"
+    assert (server.docker / "stdin").read_text() == "archive"
+    last = (server.docker / "calls").read_text().splitlines()[-1]
+    assert last == f"exec -i portal_assistant python -m portal_assistant.memory.transfer {command}"
+
+
+# -- Make targets of the memory, with ssh replaced --
+
+JOURNAL_DIR = "docs/superpowers/assistant"
+CAUSES = "docs/superpowers/specs/2026-12-14-reconciliation-agent-findings.md"
+
+
+class Mac:
+    """The main folder of the project. `ssh` keeps its stdin or gives the prepared output."""
+
+    def __init__(self, root):
+        self.root = root / "project"
+        self.received = root / "received.tar"
+        self.output = root / "output.tar"
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        for path in ("CLAUDE.md", CAUSES, f"{JOURNAL_DIR}/journal.md", f"{JOURNAL_DIR}/digests/2026-03-12.md"):
+            self.write(path)
+        ssh = self.bin / "ssh"
+        ssh.write_text(
+            '#!/bin/sh\ncase "$2" in\n'
+            f'*memory-import) cat > "{self.received}" ;;\n'
+            f'*memory-export) [ -f "{self.output}" ] || exit 1; cat "{self.output}" ;;\nesac\n'
+        )
+        ssh.chmod(0o755)
+
+    def write(self, path):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("text")
+
+    def make(self, target):
+        return subprocess.run(
+            ["make", "-f", str(SCRIPT.parents[1] / "Makefile"), target],
+            cwd=self.root,
+            env={**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    def exports(self):
+        return list((self.root / JOURNAL_DIR).glob("export-*"))
+
+
+@pytest.fixture
+def mac(tmp_path):
+    return Mac(tmp_path)
+
+
+def test_import_sends_only_the_expected_files(mac):
+    mac.write(f"{JOURNAL_DIR}/letters/letter.md")
+    mac.write(f"{JOURNAL_DIR}/digests/draft.md")
+    succeeded(mac.make("assistant-memory-import"))
+    with tarfile.open(mac.received) as archive:
+        assert sorted(archive.getnames()) == sorted(
+            ["CLAUDE.md", CAUSES, f"{JOURNAL_DIR}/journal.md", f"{JOURNAL_DIR}/digests/2026-03-12.md"]
+        )
+
+
+@pytest.mark.parametrize("path", ["CLAUDE.md", CAUSES, f"{JOURNAL_DIR}/journal.md"])
+def test_import_names_the_missing_file(mac, path):
+    (mac.root / path).unlink()
+    result = mac.make("assistant-memory-import")
+    assert result.returncode != 0
+    assert f"Нет файла {path}" in result.stderr
+    assert not mac.received.exists()
+
+
+def test_export_makes_a_new_folder(mac):
+    with tarfile.open(mac.output, "w") as archive:
+        archive.add(mac.root / "CLAUDE.md", "journal.md")
+    succeeded(mac.make("assistant-memory-export"))
+    assert [path.name for path in mac.exports()[0].iterdir()] == ["journal.md"]
+
+
+def test_failed_export_leaves_no_folder(mac):
+    assert mac.make("assistant-memory-export").returncode != 0
+    assert mac.exports() == []
 
 
 def test_nothing_is_built_without_the_env_file(server):

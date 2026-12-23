@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs on the server from ~/portal-assistant/releases/<sha>/portal-assistant, called by make assistant-*.
-#   release.sh deploy <sha> | rollback | status | logs [lines] | stop
+#   release.sh deploy <sha> | rollback | status | logs [lines] | stop | memory-import | memory-export
 # Touches only ~/portal-assistant and images portal-assistant:*. The portal directory is only a source
 # of --env-file. Volumes are never removed.
 set -euo pipefail
@@ -139,6 +139,13 @@ own_sha() {
     basename "$(dirname "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")"
 }
 
+# The archive goes through stdin and stdout, nothing is written on the host.
+memory() {
+    [ "$(docker inspect --format '{{.State.Running}}' portal_assistant 2>/dev/null || true)" = true ] \
+        || fail "Помощник не запущен. Состояние: make assistant-status."
+    docker exec -i portal_assistant python -m portal_assistant.memory.transfer "$1"
+}
+
 case "${1:-}" in
     deploy) deploy "${2:-}" ;;
     rollback) rollback ;;
@@ -150,5 +157,7 @@ case "${1:-}" in
         ;;
     logs) compose "$(own_sha)" logs --tail="${2:-200}" ;;
     stop) compose "$(own_sha)" stop ;;
-    *) fail "Команды: deploy <sha>, rollback, status, logs [строк], stop" ;;
+    memory-import) memory import ;;
+    memory-export) memory export ;;
+    *) fail "Команды: deploy <sha>, rollback, status, logs [строк], stop, memory-import, memory-export" ;;
 esac

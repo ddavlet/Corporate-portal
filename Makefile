@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs portal-apply-env postgres-mcp-apply-auth rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards retry-failed-invest-cards reconcile-telegram-deliveries backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local assistant-deploy assistant-logs assistant-status assistant-stop assistant-rollback
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs portal-apply-env postgres-mcp-apply-auth rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards retry-failed-invest-cards reconcile-telegram-deliveries backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local assistant-deploy assistant-logs assistant-status assistant-stop assistant-rollback assistant-memory-import assistant-memory-export
 
 help:
 	@echo ""
@@ -90,6 +90,8 @@ help:
 	@echo "  make assistant-status — выпуск, состояние и память помощника"
 	@echo "  make assistant-stop  — остановить помощника (данные и вход в портал остаются)"
 	@echo "  make assistant-rollback — вернуть помощника на предыдущий выпуск"
+	@echo "  make assistant-memory-import — перенести журнал, сводки и справочники в помощника (из основной папки проекта; повторять безопасно)"
+	@echo "  make assistant-memory-export — выгрузить журнал и сводки помощника в docs/superpowers/assistant/export-<дата-время>/"
 	@echo ""
 
 # ── 1. Отправить ветку в GitHub ───────────────────────────────────────────────
@@ -748,7 +750,7 @@ test_local:
 ASSISTANT_DIR       := ~/portal-assistant
 ASSISTANT_LOGS_TAIL ?= 200
 # Команда последнего доставленного выпуска: он есть на сервере, даже если не запустился.
-ASSISTANT_RELEASE    = cd $(ASSISTANT_DIR)/releases 2>/dev/null || { echo '❌  Помощник ещё не выпущен.'; exit 1; }; \
+ASSISTANT_RELEASE    = cd $(ASSISTANT_DIR)/releases 2>/dev/null || { echo '❌  Помощник ещё не выпущен.' >&2; exit 1; }; \
 	bash \"\$$(ls -1td */ | head -1)portal-assistant/release.sh\"
 
 assistant-deploy:
@@ -770,3 +772,36 @@ assistant-stop:
 
 assistant-rollback:
 	ssh $(SERVER) "$(ASSISTANT_RELEASE) rollback"
+
+ASSISTANT_JOURNAL_DIR := docs/superpowers/assistant
+ASSISTANT_MEMORY_FILES := CLAUDE.md $(ASSISTANT_JOURNAL_DIR)/journal.md docs/superpowers/specs/2026-12-14-reconciliation-agent-findings.md
+
+# COPYFILE_DISABLE и ustar: без файлов «._*» и атрибутов macOS, помощник посторонние файлы не принимает.
+assistant-memory-import:
+	@set -- $(ASSISTANT_MEMORY_FILES); \
+	for file in $(ASSISTANT_JOURNAL_DIR)/digests/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md; do \
+		[ ! -e "$$file" ] || set -- "$$@" "$$file"; \
+	done; \
+	for file in "$$@"; do \
+		if [ ! -f "$$file" ] || [ ! -r "$$file" ]; then \
+			echo "❌  Нет файла $$file. Команда запускается из основной папки проекта, где лежит журнал." >&2; \
+			exit 1; \
+		fi; \
+	done; \
+	echo "Переношу файлов: $$#"; \
+	COPYFILE_DISABLE=1 tar --format=ustar -cf - "$$@" | ssh $(SERVER) "$(ASSISTANT_RELEASE) memory-import"
+
+# Сначала архив целиком, потом папка: при ошибке связи пустая папка не остаётся.
+assistant-memory-export:
+	@set -e; \
+	if [ ! -d "$(ASSISTANT_JOURNAL_DIR)" ]; then \
+		echo "❌  Нет папки $(ASSISTANT_JOURNAL_DIR). Команда запускается из основной папки проекта." >&2; \
+		exit 1; \
+	fi; \
+	archive=$$(mktemp); trap 'rm -f "$$archive"' EXIT; \
+	ssh $(SERVER) "$(ASSISTANT_RELEASE) memory-export" >"$$archive"; \
+	tar -tf "$$archive" >/dev/null; \
+	target="$(ASSISTANT_JOURNAL_DIR)/export-$$(date +%Y-%m-%d-%H%M%S)"; \
+	mkdir "$$target"; \
+	tar -xf "$$archive" -C "$$target"; \
+	echo "✅  Память помощника выгружена в $$target"

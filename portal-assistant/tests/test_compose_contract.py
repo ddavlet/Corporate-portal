@@ -23,7 +23,15 @@ LIMITS = {
     "portal_assistant_fetch": ("128m", 0.25, 64),
 }
 SECRET_RE = re.compile(r"TOKEN|KEY|PASSWORD|SECRET|USER|_ID$")
-TARGETS = ("assistant-deploy", "assistant-logs", "assistant-status", "assistant-stop", "assistant-rollback")
+TARGETS = (
+    "assistant-deploy",
+    "assistant-logs",
+    "assistant-status",
+    "assistant-stop",
+    "assistant-rollback",
+    "assistant-memory-import",
+    "assistant-memory-export",
+)
 
 every_service = pytest.mark.parametrize("name", SERVICES)
 

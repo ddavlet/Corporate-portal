@@ -13,6 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..config import TIMEZONE
+from ..memory.service import Memory
 from ..portal.tool_registry import Snapshot, ToolRegistry
 from ..storage.db import Database, from_iso, to_iso
 from ..telegram.topics import CASE, Topics
@@ -33,10 +34,11 @@ def cache_control(kind: str) -> dict[str, str]:
 
 
 class Epochs:
-    def __init__(self, db: Database, registry: ToolRegistry, topics: Topics, model: str) -> None:
+    def __init__(self, db: Database, registry: ToolRegistry, topics: Topics, memory: Memory, model: str) -> None:
         self._db = db
         self._registry = registry
         self._topics = topics
+        self._memory = memory
         self._model = model
         self._zone = ZoneInfo(TIMEZONE)
 
@@ -60,7 +62,9 @@ class Epochs:
         with self._db.transaction():
             if current:
                 self.close(current["id"], reason or "")
-            epoch_id = self._open(kind, topic_id, snapshot, self._recent_messages(turn))
+            # Later edits of the memory do not change it: the model has seen them as results of its calls.
+            context = [self._memory.context(with_digests=kind == "digest"), self._recent_messages(turn)]
+            epoch_id = self._open(kind, topic_id, snapshot, "\n".join(part for part in context if part))
         return self.get(epoch_id)
 
     def get(self, epoch_id: int) -> sqlite3.Row:
@@ -129,15 +133,17 @@ class Epochs:
         """The conversation of the last days before this turn, in all topics: the memory is shared.
 
         A question the model refused is left out, otherwise the new epoch would be refused as well.
+        So is one that still waits for its own turn: a digest may be ahead of it.
         """
         rows = self._db.all(
             "SELECT m.direction, m.text, m.is_forwarded, m.created_at, t.title FROM messages m LEFT JOIN topics t ON t.id = m.topic_id "
             "WHERE m.created_at >= ? AND m.text <> '' "
-            "AND ((m.direction = 'in' AND m.id < ?) OR (m.direction = 'out' AND m.turn_id < ?)) "
+            "AND ((m.direction = 'in' AND EXISTS (SELECT 1 FROM turns q WHERE q.message_id = m.id AND q.id < ?)) "
+            "OR (m.direction = 'out' AND m.turn_id < ?)) "
             "AND NOT EXISTS (SELECT 1 FROM turns r JOIN steps s ON s.turn_id = r.id "
             "WHERE r.message_id = m.id AND s.stop_reason = 'refusal') "
             "ORDER BY m.created_at DESC, m.id DESC",
-            (to_iso(self._db.now() - CONTEXT_PERIOD), turn["message_id"] or 0, turn["id"]),
+            (to_iso(self._db.now() - CONTEXT_PERIOD), turn["id"], turn["id"]),
         )
         lines: list[str] = []
         size = 0

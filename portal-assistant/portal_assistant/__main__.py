@@ -19,8 +19,13 @@ from .agent.epochs import Epochs
 from .agent.loop import AgentLoop
 from .agent.queue import TurnQueue
 from .config import ALLOWED_HOSTS, ANTHROPIC_HOST, PORTAL_MCP_URL, SQL_MCP_URLS, Config, ConfigError, load_config
+from .digest.runner import Digests
+from .digest.scheduler import DigestSettings, Scheduler
 from .http_client import build_http_client
 from .log_redaction import install_log_redaction
+from .memory.service import Memory
+from .memory.tools import MemoryTools
+from .memory.transfer import Transfers
 from .portal.mcp_client import portal_tools
 from .portal.oauth import LoginRequired, PortalAuth, PortalUnreachable
 from .portal.sql_client import sql_tools
@@ -62,6 +67,7 @@ class Service:
         self._topics = Topics(db, self._api, config.owner_id)
         self._outbox = Outbox(db, self._api, config.owner_id, self._topics)
         self._counter = DecisionCounter(db, self._api, self._outbox, self._topics, config.owner_id)
+        memory = Memory(db)
         registry = ToolRegistry(
             db,
             portal_tools(PORTAL_MCP_URL, self._auth, ALLOWED_HOSTS),
@@ -69,8 +75,10 @@ class Service:
                 name: sql_tools(name, url, config.sql_user, config.sql_password, ALLOWED_HOSTS)
                 for name, url in SQL_MCP_URLS.items()
             },
+            MemoryTools(memory),
         )
         budget = Budget(db)
+        digests = Digests(db, budget, memory)
         client = anthropic.AsyncAnthropic(
             api_key=config.anthropic_api_key,
             base_url=f"https://{ANTHROPIC_HOST}",
@@ -84,13 +92,17 @@ class Service:
             db,
             client,
             registry,
-            Epochs(db, registry, self._topics, config.model),
+            Epochs(db, registry, self._topics, memory, config.model),
             budget,
             self._topics,
             self._actions,
+            digests,
             effort=config.effort,
         )
-        self._queue = TurnQueue(db, loop, self._outbox, self._topics, budget, self._api, config.owner_id)
+        self._queue = TurnQueue(db, loop, self._outbox, self._topics, budget, digests, self._api, config.owner_id)
+        digest_settings = DigestSettings(db)
+        self._scheduler = Scheduler(db, digest_settings, digests, self._queue, self._outbox, self._topics)
+        self._transfers = Transfers(db, memory, config.data_dir)
         login_returns = LoginReturns()
         self._dispatcher = Dispatcher(
             db,
@@ -103,6 +115,7 @@ class Service:
             auth=self._auth,
             login_returns=login_returns,
             cards=CardButtons(self._actions, config.owner_id),
+            digest_settings=digest_settings,
         )
         self._poller = Poller(
             db,
@@ -120,6 +133,8 @@ class Service:
                 "outbox": self._outbox.run,
                 "queue": self._queue.run,
                 "actions": self._actions.run,
+                "digests": self._scheduler.run,
+                "transfers": self._transfers.run,
                 "dispatcher": self._dispatcher.run,
                 "poller": self._poller.run,
             }.items():
