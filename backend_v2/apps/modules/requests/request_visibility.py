@@ -1,10 +1,10 @@
-"""Which requests of a tenant a user may see. Shared by the requests API and the file endpoints."""
+"""Which requests of a tenant a user may see. Shared by the requests API, the file endpoints and MCP tools."""
 
 from __future__ import annotations
 
 from django.db.models import Q
 
-from apps.modules.requests.models import Request
+from apps.modules.requests.models import Approval, Request
 from apps.modules.requests.payment_type_families import cash_like_payment_types
 from apps.tenants.models import TenantUserRole
 
@@ -59,3 +59,18 @@ def filter_requests_visible_to_user(qs, *, tenant, user, action: str | None = No
             qs = qs.filter(requester=user)
 
     return qs
+
+
+def visible_requests(*, tenant, user):
+    """
+    Requests of `tenant` the user sees anywhere in the portal: those they can open as a card plus those
+    they are an approver of (`my-approvals` shows these whatever the role: any member can be assigned).
+
+    One row per request and no joins: `filter_requests_visible_to_user` joins approvals for some roles,
+    which would multiply rows in Sum/Count. Callers check access to the `requests` module themselves.
+    """
+    card = filter_requests_visible_to_user(Request.objects.filter(tenant=tenant), tenant=tenant, user=user)
+    assigned = Approval.objects.filter(request__tenant=tenant, approver_user=user)
+    return Request.objects.filter(
+        Q(pk__in=card.values("pk")) | Q(pk__in=assigned.values("request_id")), tenant=tenant
+    )

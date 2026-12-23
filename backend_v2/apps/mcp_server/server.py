@@ -423,6 +423,10 @@ def list_requests(
     currency, vendor, category, urgency, and a current status reflecting where
     it is in the approval workflow.
 
+    Only requests the user sees in the portal are returned: those their role
+    opens (admin and director - all, a requester - their own) or those the
+    user is an approver of.
+
     Status lifecycle:
       DRAFT     — saved but not yet submitted for approval
       1–5       — in approval (step number depends on tenant config)
@@ -496,6 +500,9 @@ def summarize_requests(
       groups             — [{key, currency, count, total}], largest total first
       groups_total       — number of groups before `limit`
       totals_by_currency — [{currency, count, total}] over all matching requests
+
+    Only requests the user sees in the portal are counted: for roles other
+    than admin and director the totals may cover a part of the company.
 
     For actual spending pass status="PAYED"; for spending plus what is about to
     be paid pass status="APPROVED,PAYED". Without status all non-deleted
@@ -1496,7 +1503,10 @@ def list_contracts(
 
 @tool(access=Access.module("contracts"), read_only=True)
 def get_contract(tenant_id: int, contract_id: int) -> dict:
-    """Get one contract with its terms (contract_terms) and every request linked to it.
+    """Get one contract with its terms (contract_terms) and its linked requests.
+
+    `requests` holds only the linked requests the user sees in the portal, so do
+    not reconcile paid_total against that list.
 
     Args:
         contract_id: Contract primary key (get from list_contracts).

@@ -13,7 +13,6 @@ from django.db.models import CharField, Q
 from django.db.models.functions import Cast
 from django.core.files.storage import default_storage
 from django.http import FileResponse, HttpResponse
-from django.shortcuts import get_object_or_404
 from django.utils import timezone
 import requests
 from rest_framework import viewsets
@@ -93,7 +92,7 @@ from apps.modules.requests.request_file_access import (
     visible_attachment_exists,
     visible_file_link_exists,
 )
-from apps.modules.requests.request_visibility import filter_requests_visible_to_user
+from apps.modules.requests.request_visibility import filter_requests_visible_to_user, visible_requests
 from apps.modules.requests.services import store_request_attachment, validate_request_attachment_uploads
 from apps.modules.requests.approval_workflow import (
     _recalculate_request_status,
@@ -350,7 +349,11 @@ class RequestApprovalsMixin:
         except (TypeError, ValueError) as exc:
             raise ValidationError({"message_id": "Must be an integer."}) from exc
 
-        data = lookup_approval_by_message_id(tenant=tenant, message_id=message_id)
+        data = lookup_approval_by_message_id(
+            tenant=tenant,
+            message_id=message_id,
+            requests=visible_requests(tenant=tenant, user=request.user),
+        )
         return Response(
             ApprovalFullContextSerializer(data, context={"request": request}).data,
             status=status.HTTP_200_OK,
@@ -834,7 +837,8 @@ class PortalRequestViewSet(
         tenant = getattr(request, "tenant", None)
         if not tenant:
             raise ValidationError({"detail": "Unknown tenant."})
-        source = get_object_or_404(Request, pk=pk, tenant=tenant)
+        # Same visibility rule as the request card.
+        source = self.get_object()
 
         payload = {
             "title": source.title,
