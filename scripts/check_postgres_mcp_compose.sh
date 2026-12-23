@@ -54,6 +54,8 @@ need "$DOC" 'kolberg-tg-gateway-postgres' "docs must name the server kolberg-tg-
 need "$DOC" 'kolberg-short-term-invest-postgres' "docs must name the server kolberg-short-term-invest-postgres"
 need "$DOC" 'COMMENT ON DATABASE' "docs must explain database descriptions (COMMENT ON DATABASE)"
 need "$DOC" 'inspect-postgres-mcp-extra-dbs' "docs must mention make inspect-postgres-mcp-extra-dbs"
+need "$DOC" 'make postgres-mcp-apply-auth' "docs must explain how a new login is applied"
+need "$ROOT/Makefile" 'up -d --no-deps --no-build postgres-mcp postgres-mcp-tg postgres-mcp-invest"' "postgres-mcp-apply-auth must recreate all three services"
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

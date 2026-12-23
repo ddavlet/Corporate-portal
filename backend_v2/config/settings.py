@@ -332,7 +332,7 @@ MCP_SHARED_REDIRECT_HOSTS = [
 
 # MCP assistant write tools (apps/mcp_server/assistant_actions.py). Daily windows are Asia/Tashkent days;
 # limits count every gateway attempt. Emergency stop: set MSG/RESEND/COMMENT/REJECT/LINK/EDIT *_PER_TENANT_DAY and
-# MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY to 0 and restart backend_v2.
+# MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY to 0 in .env and run make portal-apply-env (a restart does not reread .env).
 MCP_ASSISTANT_MSG_PER_REQUEST_RECIPIENT_DAY = int(os.getenv("MCP_ASSISTANT_MSG_PER_REQUEST_RECIPIENT_DAY", "3"))
 MCP_ASSISTANT_MSG_PER_RECIPIENT_DAY = int(os.getenv("MCP_ASSISTANT_MSG_PER_RECIPIENT_DAY", "20"))
 MCP_ASSISTANT_MSG_PER_TENANT_DAY = int(os.getenv("MCP_ASSISTANT_MSG_PER_TENANT_DAY", "100"))

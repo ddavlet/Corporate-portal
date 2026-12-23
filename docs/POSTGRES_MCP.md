@@ -50,6 +50,17 @@ An entry in `mcpServers` (`~/.claude.json`, Cursor, Claude Desktop) has **no `de
 4. User-triggered: `make deploy`.
 5. `make create-postgres-mcp-role` — the portal role script and `up -d` of `postgres-mcp`, then `make grant-postgres-mcp-extra-dbs`: checks that `tg_gateway` and `short_term_invest` exist, runs the extra-database script for each, then `up -d` of `postgres-mcp-tg`, `postgres-mcp-invest`. The portal part runs first, so a missing extra database does not block a password rotation of the role. Both targets are idempotent: run them a second time to check; `make grant-postgres-mcp-extra-dbs` can be run alone.
 
+## Several logins
+
+`POSTGRES_MCP_HTPASSWD` may hold several entries, comma-separated and without spaces. Each client gets its own login; the Postgres role behind them stays the same. The portal assistant uses its own login (`PORTAL_ASSISTANT_POSTGRES_MCP_USER` / `PORTAL_ASSISTANT_POSTGRES_MCP_PASSWORD`), so it can be changed without touching the other clients.
+
+1. `htpasswd -nB <login>` (asks for the password) and escape each `$` of the output as `$$`.
+2. Add it on the server `.env` after a comma: `POSTGRES_MCP_HTPASSWD=<first entry>,<second entry>`.
+3. `make postgres-mcp-apply-auth` recreates the three services. The logins live in Traefik labels and `make deploy` does not recreate these services, so without this step a new login does not work.
+4. Check both logins with the commands from [Verification](#verification).
+
+To remove a login, delete its entry and run the same target.
+
 ## DNS and TLS
 
 DNS records and the edge setup live in kolberg-infra (`~/infra/edge`), not in this repo.
@@ -153,7 +164,7 @@ From an MCP client: `list_schemas` / read-only `execute_sql` should work; writes
 
 | Symptom | Likely cause |
 |---------|----------------|
-| 401 | Wrong Basic Auth / bad `POSTGRES_MCP_HTPASSWD` escaping |
+| 401 | Wrong Basic Auth / bad `POSTGRES_MCP_HTPASSWD` escaping / a new login without `make postgres-mcp-apply-auth` |
 | Certificate error on a new subdomain | No DNS record for it — see [DNS and TLS](#dns-and-tls) |
 | SQL auth errors | Role not created or password mismatch — re-run `make create-postgres-mcp-role` |
 | `permission denied` on a new n8n table in `short_term_invest` | Table owner appeared after the last run — re-run `make grant-postgres-mcp-extra-dbs` |
