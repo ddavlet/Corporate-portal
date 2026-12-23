@@ -43,10 +43,10 @@ async def apply_profile(db: Database, api: TelegramApi, owner_id: int) -> None:
             },
         ),
     ]
-    # Method -> digest of its parameters and the time of the next attempt, null after a success.
+    # Method -> digest of its parameters and the bot, and the time of the next attempt, null after a success.
     saved = json.loads(db.get_setting(_PROFILE_KEY) or "{}")
     for method, params in calls:
-        digest = hashlib.sha256(json.dumps(params, ensure_ascii=False).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps([api.bot_id, params], ensure_ascii=False).encode()).hexdigest()
         previous = saved.get(method)
         if previous and previous["digest"] == digest:
             if previous["retry_at"] is None or db.now() < from_iso(previous["retry_at"]):

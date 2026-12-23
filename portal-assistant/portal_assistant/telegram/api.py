@@ -43,6 +43,9 @@ class TelegramError(Exception):
     @property
     def upkeep_delay(self) -> int:
         """Seconds before the background upkeep may repeat the call; 0: at its next pass."""
+        if self.code in (401, 404):
+            # The token is wrong or revoked: nothing to wait for once the owner has replaced it.
+            return 0
         return _REFUSED_SECONDS if self.outcome == "permanent" else self.retry_after or 0
 
     @property
@@ -80,6 +83,8 @@ def _error_from_response(status: int, data: dict[str, Any]) -> TelegramError:
 class TelegramApi:
     def __init__(self, token: str, http: httpx2.AsyncClient) -> None:
         self._base = f"https://{TELEGRAM_HOST}/bot{token}"
+        # The public part of the token.
+        self.bot_id = token.split(":", 1)[0]
         self._http = http
 
     async def call(self, method: str, *, _timeout: httpx2.Timeout = _TIMEOUT, **params: Any) -> Any:

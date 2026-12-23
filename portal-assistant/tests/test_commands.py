@@ -5,6 +5,7 @@ import pytest
 
 from fakes import OWNER, answer, button_update, message_update, refusal
 from portal_assistant.agent.pricing import MICROS
+from portal_assistant.telegram.api import TelegramApi
 from portal_assistant.telegram.profile import DecisionCounter, apply_profile
 
 
@@ -163,11 +164,30 @@ async def test_failed_profile_call_is_repeated_after_its_delay(db, assistant, cl
     assert len(telegram.of("setMyName")) == 2
 
 
-async def test_counter_is_one_pinned_message(db, assistant):
+async def test_profile_is_set_right_after_the_token_is_fixed(db, assistant):
+    telegram = assistant.telegram
+    methods = ("deleteWebhook", "setMySettings", "setMyName", "setMyShortDescription", "setMyDescription", "setMyCommands")
+    for method in methods:
+        telegram.answer(method, refusal(401, "Unauthorized"))
+    await apply_profile(db, telegram.api, OWNER)
+    await apply_profile(db, telegram.api, OWNER)
+    assert [len(telegram.of(method)) for method in methods] == [2] * len(methods)
+
+
+async def test_another_bot_gets_its_own_profile(db, assistant):
+    telegram = assistant.telegram
+    await apply_profile(db, telegram.api, OWNER)
+    count = len(telegram.calls)
+    await apply_profile(db, TelegramApi("987654321:" + "B" * 35, telegram.api._http), OWNER)
+    assert len(telegram.calls) == 2 * count
+
+
+async def test_counter_is_one_pinned_message(db, assistant, clock):
     counter = DecisionCounter(db, assistant.telegram.api, assistant.outbox, assistant.topics, OWNER)
     for _ in range(3):
         await counter.refresh()
         await assistant.outbox.flush()
+        clock.advance(seconds=60)
     assert assistant.telegram.shown == ["На решение: 0"]
     db.execute(
         "INSERT INTO decision_items (tag, step_key, company, title, created_at) VALUES ('t', '1', 'romashka', 'Счёт', '')"
@@ -175,6 +195,7 @@ async def test_counter_is_one_pinned_message(db, assistant):
     for _ in range(3):
         await counter.refresh()
         await assistant.outbox.flush()
+        clock.advance(seconds=60)
     assert assistant.telegram.shown == ["На решение: 0", "На решение: 1"]
     assert len(assistant.telegram.of("sendMessage")) == 1
     assert len(assistant.telegram.of("pinChatMessage")) == 1

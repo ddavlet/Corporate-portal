@@ -103,6 +103,7 @@ class AgentLoop:
 
     async def run(self, turn_id: int, on_text: OnText = lambda text: None) -> Outcome:
         """Carry the turn to an answer, a pause or a failure. Safe to call again after a restart."""
+        self._leave_refused_epoch(turn_id)
         turn = self._turn(turn_id)
         epoch = await self._epochs.for_turn(turn)
         self._begin(turn, epoch)
@@ -173,6 +174,16 @@ class AgentLoop:
                 stop_reason,
                 self._db.now_iso(),
             ),
+        )
+
+    def _leave_refused_epoch(self, turn_id: int) -> None:
+        """The epoch was closed by a refusal of another turn while this one was paused: its history would
+        be refused again. A turn without answers of its own starts in a new epoch."""
+        self._db.execute(
+            "UPDATE turns SET epoch_id = NULL WHERE id = ? "
+            "AND epoch_id IN (SELECT id FROM epochs WHERE state = 'closed' AND close_reason IN ('refusal', 'rejected')) "
+            "AND NOT EXISTS (SELECT 1 FROM steps WHERE turn_id = turns.id AND kind IN ('assistant', 'discarded'))",
+            (turn_id,),
         )
 
     def _begin(self, turn: sqlite3.Row, epoch: sqlite3.Row) -> None:

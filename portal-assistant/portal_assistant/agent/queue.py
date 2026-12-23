@@ -223,12 +223,16 @@ class TurnQueue:
             self._warn_about_spending()
 
     def _finish_stopped(self, turn: sqlite3.Row) -> None:
+        key = self._key(turn)
+        if turn["attempt"] > 1 and self._db.one("SELECT 1 FROM outbox WHERE dedupe_key = ?", (key,)) is None:
+            # Resumed but not started yet: the message on the screen is that of the pause.
+            key = self._key(turn, turn["attempt"] - 1)
         with self._db.transaction():
             self._loop.close_open_calls(turn["id"])
             self._close(turn, "stopped")
             # Its own key: a paused turn has already used the key of the reply.
             self._outbox.put(
-                f"{self._key(turn)}:stopped", note("Остановлено."), topic_id=turn["topic_id"], edit_key=self._key(turn)
+                f"{self._key(turn)}:stopped", note("Остановлено."), topic_id=turn["topic_id"], edit_key=key
             )
 
     def _close(self, turn: sqlite3.Row, state: str) -> None:

@@ -7,6 +7,7 @@ import pytest
 
 from assistant import Assistant
 from fakes import FakeModel, FakeTools, answer, button_update, message_update, reading, tool_use, writing
+from portal_assistant.agent.pricing import Tokens
 from portal_assistant.portal.mcp_client import ToolResult
 
 REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
@@ -185,6 +186,19 @@ async def test_stop_of_a_paused_question(make, resumes):
     assert assistant.buttons() == {}
 
 
+async def test_stop_of_a_resumed_question_that_still_waits(make):
+    assistant = make(*[api_error(529, "overloaded_error")] * 50)
+    await assistant.talk(message_update(1, "вопрос"))
+    buttons = assistant.buttons()
+    # Both buttons are pressed before the turn gets its place in the queue.
+    await assistant.receive(button_update(2, buttons["Продолжить"]), button_update(3, buttons["Стоп"]))
+    await assistant.work()
+    assert assistant.turns() == ["stopped"]
+    assert assistant.telegram.shown[-1] == "Остановлено."
+    assert len(assistant.telegram.of("sendMessage")) == 1
+    assert assistant.buttons() == {}
+
+
 async def test_continue_after_other_turns(make):
     assistant = make(*[api_error(529, "overloaded_error")] * 50)
     await assistant.talk(message_update(1, "первый вопрос"))
@@ -227,10 +241,34 @@ async def test_refusal_is_not_sent_back(make):
     assert "обычный вопрос" in history
 
 
+@pytest.mark.parametrize(
+    ("failure", "state"),
+    [(answer("часть", stop_reason="refusal"), "done"), (api_error(400, "invalid_request_error"), "failed")],
+)
+async def test_refused_question_does_not_spoil_the_next_paused_one(make, failure, state):
+    assistant = make(failure, answer("Второй ответ."))
+    # Ten dollars: the whole share of the dialog.
+    assistant.budget.record(
+        kind="dialog", model="claude-opus-5-6", tokens=Tokens(output=500_000), turn_id=None, epoch_id=None
+    )
+    await assistant.talk(message_update(1, "первый вопрос"), message_update(2, "второй вопрос"))
+    assert assistant.turns() == ["paused", "paused"]
+    await assistant.talk(button_update(3, f"raise:{assistant.budget.today()}:0"))
+    assert assistant.turns() == [state, "done"]
+    assert assistant.telegram.shown[-1] == "Второй ответ."
+    last = assistant.model.requests[-1]["messages"][-1]
+    assert "второй вопрос" in last["content"][0]["text"]
+    if state == "done":
+        assert "первый вопрос" not in json.dumps(assistant.model.requests[-1]["messages"], ensure_ascii=False)
+
+
 async def test_schema_failure_is_not_sent_back(make):
-    assistant = make(answer(stop_reason="schema_enforcement_failed"))
+    assistant = make(answer("негодный ответ", stop_reason="schema_enforcement_failed"), answer("Готово."))
     await assistant.talk(message_update(1, "вопрос"))
     assert assistant.turns() == ["failed"]
+    await assistant.talk(message_update(2, "ещё раз"))
+    assert assistant.telegram.shown[-1] == "Готово."
+    assert "негодный ответ" not in json.dumps(assistant.model.requests[-1]["messages"], ensure_ascii=False)
 
 
 async def test_cut_off_call_is_not_executed(make):
