@@ -10,6 +10,7 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from rest_framework.test import APITestCase
 
+from apps.mcp_server.tests_assistant import DEFAULT_DAILY_LIMITS
 from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
 User = get_user_model()
@@ -1170,7 +1171,7 @@ class SharedHostMcpAsgiTests(TestCase):
         self.assertEqual(_asgi(SHARED, "/api/portal/config/")[0], 200)
 
 
-@override_settings(**_SHARED_SETTINGS)
+@override_settings(**_SHARED_SETTINGS, **DEFAULT_DAILY_LIMITS)
 class SharedHostEndToEndOAuthFlowTests(TestCase):
     """register → authorize → /mcp/login/ (OTP) → token → tools/list → list_my_companies →
     calls with `company`, through config.asgi.application with the SDK lifespan running."""

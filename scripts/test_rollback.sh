@@ -269,6 +269,16 @@ setup "невыпущенный код в папке сервера: настр�
 commit B >/dev/null; deploy || fail "deploy"; commit C >/dev/null; git -C "$SERVER" pull -q --ff-only
 apply_env_refuses "новее выпущенного"
 
+setup "правки, новая миграция и невыпущенный образ: настройки не применяются"
+commit B >/dev/null; deploy || fail "deploy"
+echo x > "$SERVER/backend_v2/version"; apply_env_refuses "незакоммиченные правки"
+git -C "$SERVER" checkout -q -- backend_v2/version
+migrations="$SERVER/backend_v2/apps/modules/requests/migrations"
+mkdir -p "$migrations"; echo "#" > "$migrations/0099_new.py"; apply_env_refuses "новые миграции"
+rm "$migrations/0099_new.py"
+touch "$STATE/images/backend_v2-new"; echo backend_v2-new > "$STATE/tags/n8n-backend_v2@latest"
+apply_env_refuses "ещё не выпущен"
+
 # ── Имена из docker-compose.yml, на которые опирается release_state.sh ───────
 CASE="docker-compose.yml"; OUT="$TMP/none"
 grep -qx 'name: n8n' "$ROOT/docker-compose.yml" || fail "имя проекта не n8n"
