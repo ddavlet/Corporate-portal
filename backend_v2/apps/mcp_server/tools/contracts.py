@@ -114,11 +114,12 @@ def list_contracts(
 
 
 def get_contract(tenant_id: int, contract_id: int) -> dict[str, Any]:
-    """Return one contract with its terms and all requests linked to it."""
-    _, tenant = require_module_access(tenant_id, MODULE)
+    """Return one contract with its terms and the linked requests the user may see."""
+    user, tenant = require_module_access(tenant_id, MODULE)
 
     from apps.modules.contracts.models import Contract
-    from apps.modules.requests.models import Request
+    from apps.modules.requests.request_visibility import visible_requests
+    from apps.tenants.permissions import has_effective_module_access
 
     try:
         c = Contract.objects.select_related("vendor").get(id=contract_id, tenant=tenant)
@@ -127,9 +128,12 @@ def get_contract(tenant_id: int, contract_id: int) -> dict[str, Any]:
 
     data = _contract_to_dict(c, _paid_totals([c.id]).get(c.id, Decimal("0")))
     data["contract_terms"] = c.contract_terms
-    data["requests"] = list(
-        Request.objects.filter(tenant=tenant, contract_ref=c)
-        .order_by("-billing_date", "-id")
-        .values("id", "title", "status", "amount", "currency", "billing_date", "created_at")
-    )
+    data["requests"] = []
+    if has_effective_module_access(user=user, tenant=tenant, module_key="requests"):
+        data["requests"] = list(
+            visible_requests(tenant=tenant, user=user)
+            .filter(contract_ref=c)
+            .order_by("-billing_date", "-id")
+            .values("id", "title", "status", "amount", "currency", "billing_date", "created_at")
+        )
     return json_safe(data)

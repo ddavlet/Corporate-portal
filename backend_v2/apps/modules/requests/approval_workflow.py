@@ -223,9 +223,12 @@ def get_approval_full_context(*, request_obj: Request, trigger_approval: Approva
     }
 
 
-def lookup_approval_by_message_id(*, tenant, message_id: int) -> dict:
+def lookup_approval_by_message_id(*, tenant, message_id: int, requests) -> dict:
+    """`requests` is the queryset of requests the caller may see; anything else is not found."""
     approval = (
-        Approval.objects.filter(request__tenant=tenant, telegram_message__message_id=message_id)
+        Approval.objects.filter(
+            request__tenant=tenant, telegram_message__message_id=message_id, request__in=requests
+        )
         .select_related("approver_user", "request", "request__requester", "request__contract_ref", "request__vendor_ref")
         .first()
     )

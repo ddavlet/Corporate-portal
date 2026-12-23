@@ -59,10 +59,17 @@ class SearchSource:
     scope: Callable[[Any, Any, Any], Any] | None = None  # (queryset, user, tenant) -> queryset
 
 
-def _not_deleted_request(qs, user, tenant):
-    from apps.modules.requests.models import Request
+def _visible_requests(qs, user, tenant):
+    from apps.modules.requests.request_visibility import visible_requests
 
-    return qs.exclude(request__status=Request.STATUS_DELETED)
+    return qs.filter(pk__in=visible_requests(tenant=tenant, user=user).values("pk"))
+
+
+def _of_visible_requests(qs, user, tenant):
+    """Rows hanging off a request: hidden together with it (deleted requests are never visible)."""
+    from apps.modules.requests.request_visibility import visible_requests
+
+    return qs.filter(request__in=visible_requests(tenant=tenant, user=user))
 
 
 def _visible_tasks(qs, user, tenant):
@@ -85,18 +92,21 @@ _REQUEST_PARENT = ("request", "request_id")
 
 SOURCES: tuple[SearchSource, ...] = (
     # Request.title is always the tenant name (see Request.save), so it would match everything.
-    SearchSource("request", "apps.modules.requests.models.Request", "requests", exclude_fields=("title",)),
+    SearchSource(
+        "request", "apps.modules.requests.models.Request", "requests",
+        exclude_fields=("title",), scope=_visible_requests,
+    ),
     SearchSource(
         "request_comment", "apps.modules.requests.models.RequestComment", "requests",
-        tenant_lookup="request__tenant", parent=_REQUEST_PARENT, scope=_not_deleted_request,
+        tenant_lookup="request__tenant", parent=_REQUEST_PARENT, scope=_of_visible_requests,
     ),
     SearchSource(
         "request_approval", "apps.modules.requests.models.Approval", "requests",
-        tenant_lookup="request__tenant", parent=_REQUEST_PARENT, scope=_not_deleted_request,
+        tenant_lookup="request__tenant", parent=_REQUEST_PARENT, scope=_of_visible_requests,
     ),
     SearchSource(
         "request_attachment", "apps.modules.requests.models.RequestAttachment", "requests",
-        parent=_REQUEST_PARENT, scope=_not_deleted_request,
+        parent=_REQUEST_PARENT, scope=_of_visible_requests,
     ),
     SearchSource("request_category", "apps.modules.requests.models.RequestCategory", "requests"),
     SearchSource("cash_expense", "apps.modules.cashier.models.CashExpense", "cash"),

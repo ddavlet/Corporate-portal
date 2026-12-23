@@ -855,6 +855,8 @@ class RequestApprovalsTests(APITestCase):
         copier = User.objects.create_user(username="copy_actor", password="x")
         TenantMembership.objects.create(tenant=self.tenant, user=copier, is_active=True)
         TenantUserRole.objects.create(tenant=self.tenant, user=copier, role=TenantUserRole.ROLE_REQUESTER)
+        # A plain requester sees only own requests, so a copier of someone else's also needs a wider role.
+        TenantUserRole.objects.create(tenant=self.tenant, user=copier, role=TenantUserRole.ROLE_DIRECTOR)
         self.client.force_authenticate(copier)
         res = self.client.post(
             f"/api/requests/{source_id}/copy/",

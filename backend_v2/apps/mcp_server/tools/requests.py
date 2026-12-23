@@ -52,6 +52,7 @@ _GROUP_BY = ("category", "vendor", "month", "status", "payment_type", "currency"
 
 def _filtered_requests(
     tenant,
+    user,
     *,
     status: str = "",
     currency: str = "",
@@ -66,10 +67,10 @@ def _filtered_requests(
     billing_date_from: str = "",
     billing_date_to: str = "",
 ):
-    """Requests of `tenant` narrowed by the shared MCP filters (deleted ones are never included)."""
+    """Requests of `tenant` visible to `user`, narrowed by the shared MCP filters (never deleted ones)."""
     from django.db.models import Q
 
-    from apps.modules.requests.models import Request
+    from apps.modules.requests.request_visibility import visible_requests
 
     for value, name in (
         (date_from, "date_from"), (date_to, "date_to"),
@@ -77,7 +78,7 @@ def _filtered_requests(
     ):
         validate_date(value, name)
 
-    qs = Request.objects.filter(tenant=tenant)
+    qs = visible_requests(tenant=tenant, user=user)
 
     statuses = [s.strip() for s in (status or "").split(",") if s.strip()]
     if statuses:
@@ -141,10 +142,10 @@ def list_requests(
     - billing_date_from / billing_date_to: ISO date strings, filter on billing_date
     - limit: max records to return (default 50, max 200)
     """
-    _, tenant = require_module_access(tenant_id, MODULE)
+    user, tenant = require_module_access(tenant_id, MODULE)
 
     qs = _filtered_requests(
-        tenant, status=status, currency=currency, payment_type=payment_type, urgency=urgency,
+        tenant, user, status=status, currency=currency, payment_type=payment_type, urgency=urgency,
         category=category, vendor=vendor, contract_id=contract_id, search=search,
         date_from=date_from, date_to=date_to,
         billing_date_from=billing_date_from, billing_date_to=billing_date_to,
@@ -176,7 +177,7 @@ def summarize_requests(
     group_by: category | vendor | month (of billing_date) | status | payment_type | currency.
     Accepts the same filters as list_requests. Groups are sorted by total, largest first.
     """
-    _, tenant = require_module_access(tenant_id, MODULE)
+    user, tenant = require_module_access(tenant_id, MODULE)
 
     if group_by not in _GROUP_BY:
         raise ValueError(f"Invalid group_by {group_by!r}; allowed: {', '.join(_GROUP_BY)}")
@@ -185,7 +186,7 @@ def summarize_requests(
     from django.db.models.functions import Coalesce, NullIf, TruncMonth
 
     qs = _filtered_requests(
-        tenant, status=status, currency=currency, payment_type=payment_type, urgency=urgency,
+        tenant, user, status=status, currency=currency, payment_type=payment_type, urgency=urgency,
         category=category, vendor=vendor, contract_id=contract_id, search=search,
         date_from=date_from, date_to=date_to,
         billing_date_from=billing_date_from, billing_date_to=billing_date_to,
@@ -227,12 +228,13 @@ def summarize_requests(
 
 def get_request(tenant_id: int, request_id: int) -> dict[str, Any]:
     """Return a single request by ID, including its approval steps."""
-    _, tenant = require_module_access(tenant_id, MODULE)
+    user, tenant = require_module_access(tenant_id, MODULE)
 
-    from apps.modules.requests.models import Request, Approval
+    from apps.modules.requests.models import Approval, Request
+    from apps.modules.requests.request_visibility import visible_requests
 
     try:
-        r = Request.objects.get(id=request_id, tenant=tenant)
+        r = visible_requests(tenant=tenant, user=user).get(id=request_id)
     except Request.DoesNotExist:
         raise ValueError(f"Request {request_id} not found in this tenant")
 

@@ -151,7 +151,10 @@ def run_all():
     assert approved.count() >= 2
     _ok("find_approvals works without message_sent filter")
 
-    result = lookup_approval_by_message_id(tenant=tenant, message_id=step1.gateway_message_id)
+    result = lookup_approval_by_message_id(
+        tenant=tenant, message_id=step1.gateway_message_id,
+        requests=type(step1.request).objects.filter(tenant=tenant),
+    )
     assert result.get("trigger_approval").id == step1.id
     _ok("lookup_approval_by_message_id works via telegram_message FK")
 

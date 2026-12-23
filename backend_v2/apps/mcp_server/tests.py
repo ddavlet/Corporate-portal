@@ -729,10 +729,13 @@ class McpContractsToolsTests(TestCase):
         from apps.modules.contracts.models import Contract
         from apps.modules.requests.models import Request
         from apps.modules.vendors.models import Vendor
-        from apps.tenants.models import Tenant
+        from apps.tenants.models import Tenant, TenantMembership, TenantModuleConfig, TenantUserRole
 
-        user = get_user_model().objects.create_user(username="mcp_contracts", password="x")
+        user = self.user = get_user_model().objects.create_user(username="mcp_contracts", password="x")
         self.tenant = Tenant.objects.create(name="T", subdomain="mcpcontracts", is_active=True, mcp_enabled=True)
+        TenantModuleConfig.objects.create(tenant=self.tenant, module_key="requests", is_enabled=True)
+        TenantMembership.objects.create(user=user, tenant=self.tenant, is_active=True)
+        TenantUserRole.objects.create(tenant=self.tenant, user=user, role=TenantUserRole.ROLE_ADMIN)
         vendor = Vendor.objects.create(tenant=self.tenant, kind=Vendor.KIND_TRANSFER, name="ООО Офис", created_by=user)
         self.active = Contract.objects.create(
             tenant=self.tenant, vendor=vendor, contract_number="A-1", date_from=date(2026, 1, 1),
@@ -783,7 +786,7 @@ class McpContractsToolsTests(TestCase):
     def test_detail_has_terms_and_linked_requests(self, mock_access):
         from apps.mcp_server.tools import contracts as contract_tools
 
-        mock_access.return_value = (None, self.tenant)
+        mock_access.return_value = (self.user, self.tenant)
         data = contract_tools.get_contract(self.tenant.id, self.active.id)
         self.assertEqual(data["contract_terms"], "Оплата ежемесячно")
         self.assertEqual(len(data["requests"]), 3)

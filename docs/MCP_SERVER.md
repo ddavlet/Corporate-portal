@@ -92,7 +92,7 @@ A tool is listed and callable when its rule allows the user in this company. Mod
 | Rule | Tools |
 |---|---|
 | always (members) | `get_current_tenant`, `get_my_role`, `list_my_modules` |
-| module `requests` | `list_requests`, `get_request`, `list_request_categories` |
+| module `requests` | `list_requests`, `summarize_requests`, `get_request`, `list_request_categories` |
 | module `cash` | `list_cash_expenses`, `list_cash_revenues` |
 | module `bank` | `list_bank_expenses`, `list_bank_revenues` |
 | module `corporate_card` | `list_card_expenses`, `list_card_revenues` |
@@ -143,6 +143,8 @@ Lists payment requests with optional filters.
 | `urgency` | str | `Низко`, `Обычно`, `Срочно` |
 | `date_from` / `date_to` | str | Filters on `created_at` (date part) |
 | `limit` | int | Default 50, max 200 |
+
+Only requests the user sees in the portal are returned (`requests/request_visibility.py`): admin and director see all, a requester their own, accountant and cashier their payment types (only without the requester or approver role, which narrows them to their own), and anyone also sees the requests they are an approver of. The same rule applies to `get_request`, `summarize_requests`, the `requests` list of `get_contract` and the request groups of `search_everywhere`.
 
 Returns a list of request objects (see the field table in §8). Ordered newest-first by `created_at`.
 
