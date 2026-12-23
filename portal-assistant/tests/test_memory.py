@@ -18,7 +18,7 @@ async def talking(assistant):
     return assistant
 
 
-def call(assistant, name, key="t1", **arguments):
+def call(assistant, name, /, key="t1", **arguments):
     return assistant.memory_tools.call(name, arguments, key=key, turn_id=1)
 
 

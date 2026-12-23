@@ -98,7 +98,7 @@ def text_block(text):
     return {"type": "text", "text": text}
 
 
-def tool_use(call_id, name, **arguments):
+def tool_use(call_id, name, /, **arguments):
     return {"type": "tool_use", "id": call_id, "name": name, "input": arguments}
 
 
