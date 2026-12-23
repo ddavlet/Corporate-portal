@@ -94,6 +94,8 @@ kolberg/
 │
 ├── tg-gateway/              # FastAPI service for Telegram bot integration
 │
+├── portal-assistant/        # Owner's Telegram assistant, separate compose project (not released yet)
+│
 ├── n8n_dev/                 # n8n workflow development files
 │
 ├── docs/                    # Architecture and integration documentation
@@ -236,12 +238,17 @@ Do not create new worktrees manually — use the existing slots only.
 | `make local-up` | Start the local Docker Compose stack |
 | `make local-down` | Stop the local stack |
 | `make local-logs` | Tail logs from the local stack |
+| `make assistant-deploy` | Release `portal-assistant/` from `origin/main` (the portal is not touched) |
+| `make assistant-logs` / `assistant-status` / `assistant-stop` | Logs, state, stop of the assistant |
+| `make assistant-rollback` | Return the assistant to its previous release |
+
+The assistant is described in [docs/PORTAL_ASSISTANT.md](docs/PORTAL_ASSISTANT.md) (Russian). It has not been released yet.
 
 ---
 
 ## CI/CD Pipeline
 
-Two GitHub Actions workflows run on every PR to `main` and on every push to `dev/**` or `fix/**`:
+The backend and frontend GitHub Actions workflows run on every PR to `main` and on every push to `dev/**` or `fix/**`:
 
 ### Backend Tests
 
@@ -260,6 +267,14 @@ File: `.github/workflows/frontend-tests.yml`
 - Timeout: 15 minutes
 
 Both checks must pass before merging into `main`.
+
+### Portal Assistant Tests
+
+File: `.github/workflows/portal-assistant-tests.yml`
+
+- Runs on PRs to `main`, `dev/**` and `fix/**` that touch `portal-assistant/**` or the files its tests read, and manually
+- Environment: Ubuntu, Python 3.12
+- Command: `python -m pytest tests -v` in `portal-assistant/`
 
 ---
 
@@ -333,6 +348,8 @@ Copy `.env.example` to `.env` and configure:
 | `MCP_HTTP_ENABLED` | Kolberg MCP HTTP/OAuth (`true` in `docker-compose.yml`; see `docs/MCP_SERVER.md`) |
 | `MCP_SHARED_HOST_ENABLED` | MCP on the shared portal host `PORTAL_SHARED_HOST` (default `true`; `false` = 404 there) |
 | `DJANGO_LOG_LEVEL` | Level of `apps.*` loggers in `make logs` (default `INFO`); 500 tracebacks are always logged |
+
+The `PORTAL_ASSISTANT_*` variables are listed in [docs/PORTAL_ASSISTANT.md](docs/PORTAL_ASSISTANT.md).
 
 Additional secrets (database passwords, JWT secret, Telegram token, etc.) are configured directly in the server environment and are not committed to the repository.
 

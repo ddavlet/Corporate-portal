@@ -1,0 +1,419 @@
+"""The model loop of one turn. Every step is in the database before the next one starts.
+
+The loop has no state of its own: what to do next follows from the last saved step, so a restart
+continues from there. History only grows and is always closed: each tool_use gets its tool_result,
+also after a stop, a refusal of the call or a cut-off answer.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sqlite3
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
+
+import anthropic
+import httpx2
+
+from ..config import TIMEZONE
+from ..log_redaction import redact
+from ..portal.tool_registry import REFUSED, ToolRegistry
+from ..storage.db import Database
+from ..telegram.topics import Topics
+from .budget import Budget
+from .epochs import Epochs, cache_control
+from .pricing import tokens_of
+from .prompts import forwarded, user_content
+
+logger = logging.getLogger(__name__)
+
+MAX_TOKENS = 32_000
+MAX_STEPS = 40
+PARALLEL_CALLS = 5
+# The model does not answer: repeat for 10 minutes, then ask the owner.
+RETRY_PERIOD = timedelta(minutes=10)
+_RETRY_SECONDS = (2, 5, 10, 20, 40, 60)
+# One call including its thinking; keep-alive events of the stream hold the connection.
+_CALL_SECONDS = 900
+_MAX_BROKEN_ANSWERS = 2
+# An interrupted answer has no final count of output: faster than the model writes.
+_OUTPUT_TOKENS_PER_SECOND = 100
+_CHARS_PER_TOKEN = 2
+_REMINDER_CHARS = 2000
+
+# Answers that must not be sent back to the model.
+_DISCARDED = ("refusal", "schema_enforcement_failed")
+
+STOPPED = "Stopped by the owner before a result was received."
+CUT_OFF = "The answer was cut off by the output limit, the call was not executed. Repeat it with shorter arguments."
+UNKNOWN = "The service restarted during this call. It is unknown whether it was executed; it was not repeated."
+
+OnText = Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """How a turn ended. `reason` explains a pause or a failure: budget, api, steps, rejected, key, ..."""
+
+    kind: Literal["answer", "refused", "paused", "failed"]
+    text: str = ""
+    reason: str = ""
+
+
+class _Paused(Exception):
+    """No answer for now, the turn waits for the owner: api or budget."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _ModelRejected(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class AgentLoop:
+    def __init__(
+        self,
+        db: Database,
+        client: anthropic.AsyncAnthropic,
+        registry: ToolRegistry,
+        epochs: Epochs,
+        budget: Budget,
+        topics: Topics,
+        *,
+        effort: str,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    ) -> None:
+        self._db = db
+        self._client = client
+        self._registry = registry
+        self._epochs = epochs
+        self._budget = budget
+        self._topics = topics
+        self._effort = effort
+        self._sleep = sleep
+        self._zone = ZoneInfo(TIMEZONE)
+
+    async def run(self, turn_id: int, on_text: OnText = lambda text: None) -> Outcome:
+        """Carry the turn to an answer, a pause or a failure. Safe to call again after a restart."""
+        turn = self._turn(turn_id)
+        epoch = await self._epochs.for_turn(turn)
+        self._begin(turn, epoch)
+        turn = self._turn(turn_id)
+        while True:
+            last = self._last_step(turn_id)
+            if last["kind"] in ("assistant", "discarded"):
+                outcome = await self._after_answer(turn, epoch, last)
+                if outcome is not None:
+                    return outcome
+            if self._calls_made(turn_id) >= MAX_STEPS * turn["attempt"]:
+                return Outcome("paused", reason="steps")
+            if not self._budget.allows(turn["kind"]):
+                return Outcome("paused", reason="budget")
+            self._return_to_message(turn, epoch)
+            try:
+                response = await self._ask(turn, epoch, on_text)
+            except _Paused as pause:
+                return Outcome("paused", reason=pause.reason)
+            except _ModelRejected as error:
+                # The next turn starts with a clean history instead of repeating the same refusal.
+                self._epochs.close(epoch["id"], error.reason)
+                return Outcome("failed", reason=error.reason)
+            self._save_answer(turn, epoch, response)
+
+    def close_open_calls(self, turn_id: int) -> None:
+        """Before a turn ends early: give a result to every call that has none."""
+        last = self._db.one("SELECT * FROM steps WHERE turn_id = ? ORDER BY seq DESC LIMIT 1", (turn_id,))
+        if last is None or last["kind"] != "assistant" or not self._calls_of(last["id"]):
+            return
+        with self._db.transaction():
+            for call in self._calls_of(last["id"]):
+                if call["state"] in ("pending", "running"):
+                    self._finish_call(call["id"], "cancelled", STOPPED)
+            self._save_results(last)
+
+    # -- Steps --
+
+    def _turn(self, turn_id: int) -> sqlite3.Row:
+        turn = self._db.one("SELECT * FROM turns WHERE id = ?", (turn_id,))
+        assert turn is not None
+        return turn
+
+    def _last_step(self, turn_id: int) -> sqlite3.Row:
+        step = self._db.one("SELECT * FROM steps WHERE turn_id = ? ORDER BY seq DESC LIMIT 1", (turn_id,))
+        assert step is not None
+        return step
+
+    def _calls_made(self, turn_id: int) -> int:
+        row = self._db.one(
+            "SELECT count(*) AS n FROM steps WHERE turn_id = ? AND kind IN ('assistant', 'discarded')", (turn_id,)
+        )
+        return row["n"] if row else 0
+
+    def _calls_of(self, step_id: int) -> list[sqlite3.Row]:
+        return self._db.all("SELECT * FROM tool_calls WHERE step_id = ? ORDER BY id", (step_id,))
+
+    def _add_step(self, turn_id: int, epoch_id: int, kind: str, content: Any, stop_reason: str | None = None) -> int:
+        return self._db.insert(
+            "INSERT INTO steps (turn_id, epoch_id, seq, kind, content, stop_reason, created_at) "
+            "VALUES (?, ?, (SELECT COALESCE(MAX(seq) + 1, 0) FROM steps WHERE turn_id = ?), ?, ?, ?, ?)",
+            (
+                turn_id,
+                epoch_id,
+                turn_id,
+                kind,
+                json.dumps(content, ensure_ascii=False),
+                stop_reason,
+                self._db.now_iso(),
+            ),
+        )
+
+    def _begin(self, turn: sqlite3.Row, epoch: sqlite3.Row) -> None:
+        if turn["epoch_id"] is not None:
+            return
+        message = self._db.one("SELECT * FROM messages WHERE id = ?", (turn["message_id"],))
+        assert message is not None
+        content = user_content(
+            message["text"],
+            now=self._db.now().astimezone(self._zone),
+            topic=self._topics.title_of(turn["topic_id"]),
+            quote=message["quote"],
+            is_forwarded=bool(message["is_forwarded"]),
+        )
+        with self._db.transaction():
+            self._db.execute("UPDATE turns SET epoch_id = ? WHERE id = ?", (epoch["id"], turn["id"]))
+            self._add_step(turn["id"], epoch["id"], "user", content)
+            self._touch(epoch["id"])
+
+    def _return_to_message(self, turn: sqlite3.Row, epoch: sqlite3.Row) -> None:
+        """Other turns wrote to the history while this one was paused: it ends with an answer or a
+        question of another turn, and the model has to answer this one."""
+        last = self._db.one(
+            "SELECT turn_id FROM steps WHERE epoch_id = ? AND kind <> 'discarded' ORDER BY id DESC LIMIT 1", (epoch["id"],)
+        )
+        if last is None or last["turn_id"] == turn["id"]:
+            return
+        message = self._db.one("SELECT text, is_forwarded FROM messages WHERE id = ?", (turn["message_id"],))
+        reminder = message["text"][:_REMINDER_CHARS] if message else ""
+        if message and message["is_forwarded"]:
+            reminder = forwarded(reminder)
+        text = f"<service_note>Return to this earlier message, its answer was interrupted.</service_note>\n{reminder}"
+        self._add_step(turn["id"], epoch["id"], "user", [{"type": "text", "text": text}])
+
+    def _touch(self, epoch_id: int) -> None:
+        self._db.execute("UPDATE epochs SET last_used_at = ? WHERE id = ?", (self._db.now_iso(), epoch_id))
+
+    def _save_answer(self, turn: sqlite3.Row, epoch: sqlite3.Row, response: Any) -> None:
+        # Blocks go back to the model exactly as they came, empty thinking blocks included.
+        content = [block.to_dict(mode="json") for block in response.content]
+        kept = bool(content) and response.stop_reason not in _DISCARDED
+        tokens = tokens_of(response.usage)
+        offered = {tool["name"] for tool in json.loads(epoch["tools"])}
+        with self._db.transaction():
+            step_id = self._add_step(
+                turn["id"], epoch["id"], "assistant" if kept else "discarded", content, response.stop_reason
+            )
+            for block in content if kept else []:
+                if block["type"] == "tool_use":
+                    self._db.execute(
+                        "INSERT INTO tool_calls (turn_id, step_id, tool_use_id, name, arguments, read_only, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            turn["id"],
+                            step_id,
+                            block["id"],
+                            block["name"],
+                            json.dumps(block["input"], ensure_ascii=False),
+                            int(self._registry.is_allowed(block["name"], offered)),
+                            self._db.now_iso(),
+                        ),
+                    )
+            self._budget.record(
+                kind=turn["kind"], model=response.model, tokens=tokens, turn_id=turn["id"], epoch_id=epoch["id"]
+            )
+            self._db.execute("UPDATE epochs SET context_tokens = ? WHERE id = ?", (tokens.context, epoch["id"]))
+            self._touch(epoch["id"])
+        logger.info("turn %s: stop_reason=%s context=%s", turn["id"], response.stop_reason, tokens.context)
+
+    async def _after_answer(self, turn: sqlite3.Row, epoch: sqlite3.Row, step: sqlite3.Row) -> Outcome | None:
+        """What follows a saved answer. None: the model has to be asked again."""
+        stop_reason = step["stop_reason"]
+        if step["kind"] == "discarded":
+            if stop_reason != "refusal":
+                return Outcome("failed", reason="empty")
+            # What was refused would be refused again: the next turn starts without it.
+            self._epochs.close(epoch["id"], "refusal")
+            return Outcome("refused")
+        calls = self._calls_of(step["id"])
+        if calls:
+            if stop_reason == "tool_use":
+                await self._run_calls(epoch, calls)
+            else:
+                for call in calls:
+                    self._finish_call(call["id"], "rejected", CUT_OFF)
+            self._save_results(step)
+            if stop_reason in ("tool_use", "max_tokens"):
+                return None
+        if stop_reason == "pause_turn":
+            return None
+        if stop_reason == "model_context_window_exceeded":
+            self._epochs.close(epoch["id"], "overflow")
+        text = "\n\n".join(
+            block["text"].strip() for block in json.loads(step["content"]) if block["type"] == "text" and block["text"].strip()
+        )
+        if not text:
+            logger.warning("turn %s: no text, stop_reason=%s", turn["id"], stop_reason)
+            return Outcome("failed", reason="empty")
+        if stop_reason not in ("end_turn", "stop_sequence"):
+            logger.warning("turn %s: the answer is incomplete, stop_reason=%s", turn["id"], stop_reason)
+            text += "\n\nОтвет обрезан: он не поместился целиком."
+        return Outcome("answer", text)
+
+    # -- Tools --
+
+    async def _run_calls(self, epoch: sqlite3.Row, calls: list[sqlite3.Row]) -> None:
+        offered = {tool["name"] for tool in json.loads(epoch["tools"])}
+        slots = asyncio.Semaphore(PARALLEL_CALLS)
+
+        async def run(call: sqlite3.Row) -> None:
+            async with slots:
+                await self._run_call(call, offered)
+
+        await asyncio.gather(*(run(call) for call in calls if call["state"] in ("pending", "running")))
+
+    async def _run_call(self, call: sqlite3.Row, offered: set[str]) -> None:
+        if call["state"] == "running" and not call["read_only"]:
+            self._finish_call(call["id"], "unknown", UNKNOWN)
+            return
+        arguments = json.loads(call["arguments"])
+        if not self._registry.is_allowed(call["name"], offered) or not isinstance(arguments, dict):
+            logger.warning("tool call refused: %s", call["name"])
+            self._finish_call(call["id"], "rejected", REFUSED)
+            return
+        self._db.execute("UPDATE tool_calls SET state = 'running' WHERE id = ?", (call["id"],))
+        try:
+            result = await self._registry.call(call["name"], arguments)
+        except Exception as error:
+            logger.exception("tool call raised: %s", call["name"])
+            self._finish_call(call["id"], "failed", f"The call failed: {type(error).__name__}")
+            return
+        self._finish_call(call["id"], "failed" if result.is_error else "done", result.text)
+
+    def _finish_call(self, call_id: int, state: str, result: str) -> None:
+        self._db.execute(
+            "UPDATE tool_calls SET state = ?, result = ?, finished_at = ? WHERE id = ?",
+            (state, result, self._db.now_iso(), call_id),
+        )
+
+    def _save_results(self, step: sqlite3.Row) -> None:
+        """All results of one answer in one user message, nothing else in it."""
+        content = [
+            {
+                "type": "tool_result",
+                "tool_use_id": call["tool_use_id"],
+                "content": call["result"],
+                "is_error": call["state"] != "done",
+            }
+            for call in self._calls_of(step["id"])
+        ]
+        self._add_step(step["turn_id"], step["epoch_id"], "tool_results", content)
+
+    # -- Model --
+
+    def _request(self, epoch: sqlite3.Row) -> dict[str, Any]:
+        cache = cache_control(epoch["kind"])
+        request: dict[str, Any] = {
+            "model": epoch["model"],
+            "max_tokens": MAX_TOKENS,
+            "system": [{"type": "text", "text": epoch["system_prompt"], "cache_control": cache}],
+            "messages": self._epochs.messages(epoch),
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": self._effort},
+            # The breakpoint moves with the end of the conversation.
+            "cache_control": cache,
+        }
+        tools = json.loads(epoch["tools"])
+        if tools:
+            request["tools"] = tools
+        return request
+
+    async def _ask(self, turn: sqlite3.Row, epoch: sqlite3.Row, on_text: OnText) -> Any:
+        request = self._request(epoch)
+        give_up_at = self._db.now() + RETRY_PERIOD
+        attempt = broken = 0
+        while True:
+            retry_after: float | None = None
+            try:
+                async with asyncio.timeout(_CALL_SECONDS):
+                    return await self._stream(turn, epoch, request, on_text)
+            except anthropic.APIStatusError as error:
+                # 200 is an error event inside a started stream.
+                if error.status_code not in (200, 408, 409, 429) and error.status_code < 500:
+                    logger.error("the model rejected the request: %s %s", error.status_code, redact(str(error)))
+                    raise _ModelRejected("key" if error.status_code in (401, 403) else "rejected") from None
+                retry_after = _retry_after(error)
+                problem = f"HTTP {error.status_code} {error.type or ''}"
+            except (anthropic.APIConnectionError, httpx2.TransportError, TimeoutError) as error:
+                problem = type(error).__name__
+            except ValueError:
+                # Tool arguments the SDK could not parse: ask again, but not for ten minutes.
+                broken += 1
+                if broken >= _MAX_BROKEN_ANSWERS:
+                    raise _ModelRejected("rejected") from None
+                problem = "unreadable tool arguments"
+            delay = retry_after or _RETRY_SECONDS[min(attempt, len(_RETRY_SECONDS) - 1)]
+            attempt += 1
+            if self._db.now() + timedelta(seconds=delay) > give_up_at:
+                logger.error("the model does not answer: %s", problem)
+                raise _Paused("api")
+            logger.warning("turn %s: %s, retry in %ss", turn["id"], problem, delay)
+            await self._sleep(delay)
+            if not self._budget.allows(turn["kind"]):
+                # Broken streams cost money too.
+                raise _Paused("budget")
+
+    async def _stream(self, turn: sqlite3.Row, epoch: sqlite3.Row, request: dict[str, Any], on_text: OnText) -> Any:
+        async with self._client.messages.stream(**request) as stream:
+            started_at = self._db.now()
+            try:
+                text = ""
+                async for event in stream:
+                    if event.type == "text":
+                        text += event.text
+                        on_text(text)
+                return await stream.get_final_message()
+            except BaseException:
+                self._record_unfinished(turn, epoch, stream, started_at)
+                raise
+
+    def _record_unfinished(self, turn: sqlite3.Row, epoch: sqlite3.Row, stream: Any, started_at: datetime) -> None:
+        """An interrupted answer is billed. The output is reported only at the end of the stream, so
+        until then it is estimated from above: by the text and, as thinking may be hidden, by time."""
+        try:
+            message = stream.current_message_snapshot
+        except AssertionError:
+            return
+        tokens = tokens_of(message.usage)
+        if message.stop_reason is None:
+            written = json.dumps([block.to_dict(mode="json") for block in message.content], ensure_ascii=False)
+            seconds = (self._db.now() - started_at).total_seconds()
+            estimate = max(len(written) // _CHARS_PER_TOKEN, int(seconds * _OUTPUT_TOKENS_PER_SECOND))
+            tokens = replace(tokens, output=max(tokens.output, min(estimate, MAX_TOKENS)))
+        self._budget.record(
+            kind=turn["kind"], model=message.model, tokens=tokens, turn_id=turn["id"], epoch_id=epoch["id"]
+        )
+
+
+def _retry_after(error: anthropic.APIStatusError) -> float | None:
+    try:
+        seconds = float(error.response.headers.get("retry-after") or 0)
+    except ValueError:
+        return None
+    return seconds if seconds > 0 else None

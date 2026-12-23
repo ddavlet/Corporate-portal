@@ -1,0 +1,43 @@
+name: Portal Assistant Tests
+
+on:
+  pull_request:
+    branches:
+      - main
+      - "dev/**"
+      - "fix/**"
+    paths:
+      - "portal-assistant/**"
+      - ".github/workflows/portal-assistant-tests.yml"
+      # Read by the tests of the compose contract and of the portal action names.
+      - "Makefile"
+      - ".env.example"
+      - "backend_v2/apps/mcp_server/models.py"
+  workflow_dispatch:
+
+jobs:
+  pytest:
+    name: portal-assistant pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    defaults:
+      run:
+        working-directory: portal-assistant
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: portal-assistant/requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: python -m pytest tests -v

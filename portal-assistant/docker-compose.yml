@@ -1,0 +1,59 @@
+# Separate project: no networks, volumes or containers of the portal.
+# Values come from the server .env by --env-file, only the names listed here get into the container.
+name: portal-assistant
+
+services:
+  portal_assistant:
+    image: portal-assistant:latest
+    container_name: portal_assistant
+    restart: unless-stopped
+    init: true
+    environment:
+      PORTAL_ASSISTANT_TELEGRAM_BOT_TOKEN: ${PORTAL_ASSISTANT_TELEGRAM_BOT_TOKEN:?}
+      PORTAL_ASSISTANT_OWNER_TELEGRAM_ID: ${PORTAL_ASSISTANT_OWNER_TELEGRAM_ID:?}
+      PORTAL_ASSISTANT_ANTHROPIC_API_KEY: ${PORTAL_ASSISTANT_ANTHROPIC_API_KEY:?}
+      PORTAL_ASSISTANT_POSTGRES_MCP_USER: ${PORTAL_ASSISTANT_POSTGRES_MCP_USER:?}
+      PORTAL_ASSISTANT_POSTGRES_MCP_PASSWORD: ${PORTAL_ASSISTANT_POSTGRES_MCP_PASSWORD:?}
+      PORTAL_ASSISTANT_MODEL: ${PORTAL_ASSISTANT_MODEL:-}
+      PORTAL_ASSISTANT_EFFORT: ${PORTAL_ASSISTANT_EFFORT:-}
+    volumes:
+      - portal_assistant_data:/data
+      - portal_assistant_auth:/auth
+    networks:
+      - brain
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 384m
+    # Equal to mem_limit: no swap.
+    memswap_limit: 384m
+    cpus: 0.5
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-m", "portal_assistant.healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+networks:
+  brain:
+    ipam:
+      config:
+        - subnet: 10.213.10.0/28
+
+volumes:
+  portal_assistant_data:
+    name: portal_assistant_data
+  portal_assistant_auth:
+    name: portal_assistant_auth

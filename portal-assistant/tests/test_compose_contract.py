@@ -1,0 +1,153 @@
+"""Limits and prohibitions of the containers, and what the make targets may do on the server.
+
+The checks go over all services: shell and fetch are covered as soon as they appear.
+"""
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).parents[2]
+SERVICE_DIR = ROOT / "portal-assistant"
+COMPOSE = yaml.safe_load((SERVICE_DIR / "docker-compose.yml").read_text("utf-8"))
+SERVICES = COMPOSE["services"]
+MAKEFILE = (ROOT / "Makefile").read_text("utf-8")
+RELEASE = (SERVICE_DIR / "release.sh").read_text("utf-8")
+
+BRAIN = "portal_assistant"
+# Memory, CPU, pids of the plan; a new container has to be added here.
+LIMITS = {
+    BRAIN: ("384m", 0.5, 128),
+    "portal_assistant_shell": ("448m", 0.5, 128),
+    "portal_assistant_fetch": ("128m", 0.25, 64),
+}
+SECRET_RE = re.compile(r"TOKEN|KEY|PASSWORD|SECRET|USER|_ID$")
+TARGETS = ("assistant-deploy", "assistant-logs", "assistant-status", "assistant-stop", "assistant-rollback")
+
+every_service = pytest.mark.parametrize("name", SERVICES)
+
+
+def recipe(target):
+    match = re.search(rf"^{target}:.*\n((?:\t.*\n|\n)+)", MAKEFILE, re.MULTILINE)
+    assert match, target
+    return match.group(1)
+
+
+@every_service
+def test_nothing_of_the_host_is_shared(name):
+    service = SERVICES[name]
+    forbidden = {"ports", "expose", "env_file", "privileged", "cap_add", "devices", "pid", "ipc", "uts", "userns_mode"}
+    assert not forbidden & set(service)
+    assert service.get("network_mode") in (None, "none")
+    for volume in service.get("volumes", []):
+        source = volume["source"] if isinstance(volume, dict) else volume.split(":")[0]
+        # A name from the top-level section is a volume, anything else would be a path of the host.
+        assert source in COMPOSE["volumes"]
+
+
+def test_volumes_and_networks_are_own():
+    for volume in COMPOSE["volumes"].values():
+        options = (volume or {}).get("driver_opts", {})
+        assert not (volume or {}).get("external")
+        assert options.get("type", "tmpfs") == "tmpfs"
+    for network in COMPOSE["networks"].values():
+        assert not network.get("external")
+
+
+@every_service
+def test_container_is_hardened(name):
+    service = SERVICES[name]
+    user = str(service["user"]).split(":")[0]
+    assert user.isdigit()
+    assert int(user) > 0
+    assert service["read_only"] is True
+    assert service["cap_drop"] == ["ALL"]
+    assert service["security_opt"] == ["no-new-privileges:true"]
+
+
+@every_service
+def test_container_is_limited(name):
+    service = SERVICES[name]
+    memory, cpus, pids = LIMITS[name]
+    assert service["mem_limit"] == service["memswap_limit"] == memory
+    assert service["cpus"] == cpus
+    assert service["pids_limit"] == pids
+    assert service["logging"] == {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}}
+    assert all("size=" in mount for mount in service.get("tmpfs", []))
+
+
+@every_service
+def test_variables_are_passed_by_name(name):
+    environment = SERVICES[name].get("environment", {})
+    assert isinstance(environment, dict)
+    for variable, value in environment.items():
+        # A literal value would be a secret or a setting hidden in the repository.
+        assert re.fullmatch(rf"\$\{{{variable}(:\?|:-)\}}", str(value)), variable
+        if name != BRAIN:
+            assert not SECRET_RE.search(variable)
+
+
+def test_variables_are_documented():
+    example = (ROOT / ".env.example").read_text("utf-8")
+    for service in SERVICES.values():
+        for variable in service.get("environment", {}):
+            assert re.search(rf"^{variable}=", example, re.MULTILINE), variable
+
+
+def test_image_runs_without_root_and_copies_only_code():
+    dockerfile = (SERVICE_DIR / "Dockerfile").read_text("utf-8")
+    assert re.search(r"^USER 10001:10001$", dockerfile, re.MULTILINE)
+    assert (SERVICE_DIR / ".dockerignore").read_text("utf-8").splitlines()[0] == "*"
+
+
+def test_image_has_the_label_its_removal_looks_for():
+    label = re.search(r"^IMAGE_LABEL=(\S+)$", RELEASE, re.MULTILINE).group(1)
+    dockerfile = (SERVICE_DIR / "Dockerfile").read_text("utf-8")
+    assert re.search(rf"^LABEL {re.escape(label)}$", dockerfile, re.MULTILINE)
+
+
+def test_image_has_no_test_packages():
+    assert "requirements-dev" not in (SERVICE_DIR / "Dockerfile").read_text("utf-8")
+    assert not re.search(r"pytest|yaml", (SERVICE_DIR / "requirements.txt").read_text("utf-8"), re.IGNORECASE)
+
+
+def test_healthcheck_does_not_load_the_service():
+    assert SERVICES[BRAIN]["healthcheck"]["test"] == ["CMD", "python", "-m", "portal_assistant.healthcheck"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_target_is_listed(target):
+    assert target in MAKEFILE.split(".PHONY:", 1)[1].split("\n", 1)[0].split()
+    assert f"make {target}" in MAKEFILE
+
+
+@pytest.mark.parametrize("text", [*(recipe(target) for target in TARGETS), RELEASE], ids=[*TARGETS, "release.sh"])
+def test_portal_and_data_are_not_touched(text):
+    commands = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    for forbidden in (r"git pull", r"\bdown\b", r"\bprune\b", r"volume rm", r"--volumes", r"docker-compose\.ya?ml.*n8n", r"deploy\.sh"):
+        assert not re.search(forbidden, commands), forbidden
+    # The portal directory is only the place of the .env file.
+    for match in re.finditer(r"corporate-portal\S*", commands):
+        assert match.group(0).strip("\"'") == "corporate-portal/.env"
+    assert "REMOTE_DIR" not in commands
+
+
+def test_only_main_is_released():
+    text = recipe("assistant-deploy")
+    assert "git archive" in text
+    assert "origin/main" in text
+
+
+def test_previous_image_is_made_and_checked_before_the_start():
+    deploy = RELEASE.split("\ndeploy() {", 1)[1].split("\n}", 1)[0]
+    order = [deploy.index(step) for step in ("check_space", "docker build", "save_previous", '"$IMAGE:latest"', "start ")]
+    assert order == sorted(order)
+    save = RELEASE.split("\nsave_previous() {", 1)[1].split("\n}", 1)[0]
+    assert 'docker tag "$current_id" "$IMAGE:previous"' in save
+    assert '[ "$(image_id "$IMAGE:previous")" = "$current_id" ] || fail' in save
+
+
+def test_rollback_refuses_without_the_previous_image():
+    rollback = RELEASE.split("\nrollback() {", 1)[1].split("\n}", 1)[0]
+    assert rollback.index("Откатываться некуда") < rollback.index("docker tag")

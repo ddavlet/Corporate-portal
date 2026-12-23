@@ -1,0 +1,4 @@
+anthropic==2.25.0
+mcp==2.4.0
+httpx2==2.18.1
+snowballstemmer==3.2.1

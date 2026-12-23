@@ -1,0 +1,343 @@
+"""Dispatcher of saved updates: commands and buttons are handled here without the model, the rest is a turn.
+
+An update is handled in one transaction together with everything it causes in the database.
+Network calls come after the commit.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Callable, Coroutine
+from typing import Any
+
+from ..agent.budget import Budget, dollars
+from ..agent.queue import TurnQueue
+from ..portal.oauth import LoginError, PortalAuth
+from ..storage.db import Database
+from ..storage.stemming import stem_text
+from .api import TelegramApi, TelegramError
+from .outbox import Outbox
+from .poller import LoginReturns, find_login_return
+from .render import Button, Outgoing, note
+from .topics import Topics
+
+logger = logging.getLogger(__name__)
+
+MENU = {
+    "news": "Что нового",
+    "decisions": "На решение",
+    "settings": "Настройки",
+    "stop": "Стоп",
+    "login": "Войти в портал",
+}
+
+LOGIN_BUTTON = Button("Войти заново", data="login")
+_QUOTE_CHARS = 1000
+_LIST_LIMIT = 10
+# Messages Telegram creates itself: nothing to answer.
+_SERVICE_FIELDS = (
+    "forum_topic_created",
+    "forum_topic_edited",
+    "forum_topic_closed",
+    "forum_topic_reopened",
+    "pinned_message",
+    "message_auto_delete_timer_changed",
+)
+
+After = Callable[[], None]
+
+
+def _days(count: int) -> str:
+    if count % 10 == 1 and count % 100 != 11:
+        return f"{count} день"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return f"{count} дня"
+    return f"{count} дней"
+
+
+class Dispatcher:
+    def __init__(
+        self,
+        db: Database,
+        api: TelegramApi,
+        chat_id: int,
+        *,
+        outbox: Outbox,
+        topics: Topics,
+        queue: TurnQueue,
+        budget: Budget,
+        auth: PortalAuth,
+        login_returns: LoginReturns,
+    ) -> None:
+        self._db = db
+        self._api = api
+        self._chat_id = chat_id
+        self._outbox = outbox
+        self._topics = topics
+        self._queue = queue
+        self._budget = budget
+        self._auth = auth
+        self._login_returns = login_returns
+        self._wake = asyncio.Event()
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._commands: dict[str, Callable[[int, int | None], list[After]]] = {
+            "start": self._on_start,
+            "news": self._on_news,
+            "decisions": self._on_decisions,
+            "settings": self._on_settings,
+            "stop": self._on_stop,
+            "login": self._on_login,
+        }
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    async def run(self) -> None:
+        while True:
+            self._wake.clear()
+            self.process_new()
+            await self._wake.wait()
+
+    def process_new(self) -> None:
+        """Handle saved updates in order. After a restart it picks up what was saved but not handled."""
+        for row in self._db.all("SELECT update_id, payload FROM updates WHERE state = 'new' ORDER BY update_id"):
+            update_id = row["update_id"]
+            try:
+                with self._db.transaction():
+                    after = self._handle(update_id, json.loads(row["payload"]))
+                    self._mark(update_id, "done")
+            except Exception as error:
+                logger.exception("update %s failed", update_id)
+                with self._db.transaction():
+                    self._mark(update_id, "failed", type(error).__name__)
+                    self._outbox.put(
+                        f"update-failed:{update_id}", note("Не смог обработать последнее сообщение. Отправьте его ещё раз.")
+                    )
+                continue
+            for action in after:
+                action()
+
+    async def wait_background(self) -> None:
+        """Finish the network calls started so far."""
+        while self._tasks:
+            await asyncio.gather(*self._tasks)
+
+    def _mark(self, update_id: int, state: str, error: str | None = None) -> None:
+        self._db.execute(
+            "UPDATE updates SET state = ?, error = ?, processed_at = ? WHERE update_id = ?",
+            (state, error, self._db.now_iso(), update_id),
+        )
+
+    def _spawn(self, coroutine: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    # -- Routing --
+
+    def _handle(self, update_id: int, update: dict[str, Any]) -> list[After]:
+        if "message" in update:
+            return self._on_message(update_id, update["message"])
+        if "callback_query" in update:
+            return self._on_button(update_id, update["callback_query"])
+        if "stopped_message_generation" in update:
+            # The draft has the id of its turn.
+            self._queue.request_stop(int(update["stopped_message_generation"]["draft_id"]))
+            return [self._queue.apply_stop]
+        return []
+
+    def _on_message(self, update_id: int, message: dict[str, Any]) -> list[After]:
+        topic_id = self._topics.resolve_incoming(message)
+        if any(field in message for field in _SERVICE_FIELDS):
+            return []
+        text = str(message.get("text") or "").strip()
+        if find_login_return(text):
+            returned_url = self._login_returns.take(update_id)
+            return [lambda: self._spawn(self._complete_login(update_id, message["message_id"], topic_id, returned_url))]
+        if text.startswith("/"):
+            command = text[1:].split(maxsplit=1)[0].split("@")[0].lower() if len(text) > 1 else ""
+            handler = self._commands.get(command)
+            if handler:
+                return handler(update_id, topic_id)
+            self._reply(update_id, topic_id, note("Такой команды нет. Список команд — в меню слева от поля ввода."))
+            return []
+        if not text:
+            self._reply(update_id, topic_id, note("Я понимаю только текст. Напишите вопрос сообщением."))
+            return []
+        self._queue.add(self._save_message(update_id, message, topic_id, text), topic_id)
+        return []
+
+    def _save_message(self, update_id: int, message: dict[str, Any], topic_id: int | None, text: str) -> int:
+        quote = (message.get("quote") or {}).get("text") or (message.get("reply_to_message") or {}).get("text") or ""
+        return self._db.insert(
+            "INSERT INTO messages (direction, topic_id, update_id, tg_message_id, text, text_stem, quote, is_forwarded, "
+            "created_at) VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                topic_id,
+                update_id,
+                message["message_id"],
+                text,
+                stem_text(text),
+                str(quote)[:_QUOTE_CHARS],
+                int("forward_origin" in message),
+                self._db.now_iso(),
+            ),
+        )
+
+    def _reply(self, update_id: int, topic_id: int | None, message: Outgoing) -> None:
+        self._outbox.put(f"update:{update_id}", message, topic_id=topic_id)
+
+    # -- Buttons --
+
+    def _on_button(self, update_id: int, query: dict[str, Any]) -> list[After]:
+        topic_id = self._topics.resolve_incoming(query.get("message") or {})
+        action, _, argument = str(query.get("data") or "").partition(":")
+        after: list[After] = []
+        answer = ""
+        if action == "stop" and argument.isdigit():
+            answer = "Останавливаю" if self._queue.request_stop(int(argument)) else "Уже закончено"
+            after.append(self._queue.apply_stop)
+        elif action == "go" and argument.isdigit():
+            answer = "Продолжаю" if self._queue.resume(int(argument)) else "Уже продолжено или закончено"
+        elif action == "raise":
+            answer = self._raise_budget(argument)
+        elif action == "login":
+            after.extend(self._on_login(update_id, topic_id))
+        else:
+            answer = "Кнопка устарела"
+        after.append(lambda: self._spawn(self._answer_button(str(query["id"]), answer)))
+        return after
+
+    def _raise_budget(self, argument: str) -> str:
+        day, _, number = argument.partition(":")
+        raised = number.isdigit() and self._budget.raise_once(day, int(number))
+        if self._budget.allows("dialog"):
+            # Also after midnight: the new day has its own limit and nothing has to be added.
+            self._queue.resume_after_budget()
+        return "Добавлено 3 $ на сегодня" if raised else "Лимит уже обновлён"
+
+    async def _answer_button(self, query_id: str, text: str) -> None:
+        try:
+            await self._api.call("answerCallbackQuery", callback_query_id=query_id, text=text or None)
+        except TelegramError as error:
+            # Only the hint at the top of the screen is lost.
+            logger.info("button is not answered: %s", error)
+
+    # -- Commands --
+
+    def _on_start(self, update_id: int, topic_id: int | None) -> list[After]:
+        text = "Я отвечаю на вопросы по данным портала. Просто напишите вопрос."
+        if not self._auth.is_logged_in:
+            text += " Сначала нужно войти в портал: /login."
+        self._reply(update_id, topic_id, note(text))
+        return []
+
+    def _on_news(self, update_id: int, topic_id: int | None) -> list[After]:
+        actions = self._db.all("SELECT company, tool, state FROM actions ORDER BY id DESC LIMIT 5")
+        states = {"done": "выполнено", "failed": "не выполнено", "cancelled": "отменено", "unknown": "итог неизвестен"}
+        lines = [f"**Что нового**\nПунктов на решение: {len(self._open_decisions())}."]
+        waiting = self._db.one("SELECT count(*) AS n FROM turns WHERE state IN ('queued', 'running', 'paused')")
+        if waiting and waiting["n"]:
+            lines.append(f"Вопросов без ответа: {waiting['n']}.")
+        if actions:
+            lines.append("Последние действия:")
+            lines += [f"• {row['company']}: {row['tool']}, {states.get(row['state'], 'ждёт решения')}" for row in actions]
+        else:
+            lines.append("Действий в портале ещё не было.")
+        self._reply(update_id, topic_id, note("\n".join(lines)))
+        return []
+
+    def _on_decisions(self, update_id: int, topic_id: int | None) -> list[After]:
+        titles = self._open_decisions()
+        if titles:
+            shown = [f"• {title}" for title in titles[:_LIST_LIMIT]]
+            hidden = len(titles) - len(shown)
+            text = "\n".join([f"**На решение: {len(titles)}**", *shown, *([f"и ещё {hidden}"] if hidden else [])])
+        else:
+            text = "Сейчас ничего не ждёт вашего решения."
+        self._reply(update_id, topic_id, note(text))
+        return []
+
+    def _open_decisions(self) -> list[str]:
+        rows = self._db.all(
+            "SELECT company || ': ' || title AS title FROM decision_items WHERE closed_at IS NULL "
+            "UNION ALL SELECT a.company || ': ' || a.tool FROM cards c JOIN actions a ON a.id = c.action_id "
+            "WHERE c.closed_at IS NULL"
+        )
+        return [row["title"] for row in rows]
+
+    def _on_settings(self, update_id: int, topic_id: int | None) -> list[After]:
+        spending = self._budget.spending()
+        text = (
+            f"**Настройки**\nРасход сегодня: {dollars(spending.total)} из {dollars(spending.limit + spending.extra)} $ "
+            f"({dollars(spending.reserve)} — резерв на сводку)\nВход в портал: {self._login_state()}"
+        )
+        self._reply(update_id, topic_id, note(text, [[LOGIN_BUTTON]]))
+        return []
+
+    def _login_state(self) -> str:
+        expires_at = self._auth.expires_at
+        if expires_at is None or not self._auth.is_logged_in:
+            return "нужен вход"
+        days = (expires_at - self._db.now()).days
+        state = f"действует ещё {_days(days)}" if days else "действует меньше дня"
+        return state if self._auth.is_saved else f"{state}, но не сохранён на диск"
+
+    def _on_stop(self, update_id: int, topic_id: int | None) -> list[After]:
+        if not self._queue.request_stop():
+            self._reply(update_id, topic_id, note("Сейчас ничего не выполняется."))
+        return [self._queue.apply_stop]
+
+    # -- Login --
+
+    def _on_login(self, update_id: int, topic_id: int | None) -> list[After]:
+        return [lambda: self._spawn(self._begin_login(update_id, topic_id))]
+
+    async def _begin_login(self, update_id: int, topic_id: int | None) -> None:
+        try:
+            url = await self._auth.begin()
+        except LoginError as error:
+            self._reply(update_id, topic_id, note(str(error)))
+            return
+        except Exception:
+            logger.exception("login is not started")
+            self._reply(update_id, topic_id, note("Не получилось начать вход. Попробуйте /login ещё раз."))
+            return
+        text = (
+            "**Вход в портал**\n"
+            "1. Откройте страницу кнопкой ниже, введите логин и код из бота портала.\n"
+            "2. В конце браузер покажет, что страница недоступна. Так и должно быть.\n"
+            "3. Скопируйте адрес этой страницы целиком и отправьте его сюда. Ссылка действует 10 минут."
+        )
+        self._reply(update_id, topic_id, note(text, [[Button("Открыть вход", url=url, style="primary")]]))
+
+    async def _complete_login(self, update_id: int, message_id: int, topic_id: int | None, url: str | None) -> None:
+        if url is None:
+            text = "Я перезапустился и потерял код входа. Нажмите /login ещё раз."
+        else:
+            try:
+                await self._auth.complete(url)
+                text = "Вход выполнен."
+                if not self._auth.is_saved:
+                    text += " Но записать его на диск не удалось: после перезапуска понадобится войти снова."
+            except LoginError as error:
+                text = str(error)
+            except Exception:
+                logger.exception("login is not completed")
+                text = "Не получилось войти. Нажмите /login ещё раз."
+        if not await self._delete_message(message_id):
+            text += " Удалите сообщение с адресом сами: в нём был код входа."
+        self._reply(update_id, topic_id, note(text))
+
+    async def _delete_message(self, message_id: int) -> bool:
+        for attempt in range(3):
+            try:
+                await self._api.call("deleteMessage", chat_id=self._chat_id, message_id=message_id)
+                return True
+            except TelegramError as error:
+                logger.warning("the message with the login code is not deleted: %s", error)
+                if error.outcome == "permanent":
+                    return error.says("message to delete not found")
+                await asyncio.sleep(attempt + 1)
+        return False
