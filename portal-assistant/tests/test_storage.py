@@ -35,6 +35,13 @@ def search(db, query):
     ]
 
 
+def test_fleeting_vowel_is_the_same_word(db):
+    ids = [add_message(db, text) for text in ("Сколько заявок", "Одна заявка", "Пять карточек", "Срок оплаты")]
+    assert search(db, "заявка") == search(db, "заявок") == ids[:2]
+    assert search(db, "карточка") == [ids[2]]
+    assert search(db, "сроки") == [ids[3]]
+
+
 def test_migrations_from_scratch(db):
     assert TABLES <= {row["name"] for row in db.all("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert db.one("PRAGMA journal_mode")[0] == "wal"
