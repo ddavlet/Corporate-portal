@@ -202,6 +202,12 @@ class N8nRequestUpsertStatusTests(APITestCase):
             expense_ref_target=Request.EXPENSE_REF_TARGET_CASH,
         )
         expense = self._cash_expense()
+        # An expense that is not loaded yet is remembered, the old link is not cleared.
+        res = self._post({"id": req.id, "expense_id": "NOT-YET"})
+        self.assertEqual(res.status_code, 200, res.content)
+        req.refresh_from_db()
+        self.assertEqual(req.expense_id, "NOT-YET")
+        self.assertEqual((req.expense_ref_id, req.expense_ref_target), (990077, Request.EXPENSE_REF_TARGET_CASH))
         res = self._post({"id": req.id, "expense_id": "EXP-1"})
         self.assertEqual(res.status_code, 200, res.content)
         req.refresh_from_db()
