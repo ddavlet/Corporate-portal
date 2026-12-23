@@ -68,10 +68,24 @@ def _today_start():
     return timezone.localtime().replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+# The run after a deploy sees the limits of the server .env: a changed limit must not fail it.
+DEFAULT_DAILY_LIMITS = {
+    "MCP_ASSISTANT_MSG_PER_TENANT_DAY": 100,
+    "MCP_ASSISTANT_RESEND_PER_TENANT_DAY": 50,
+    "MCP_ASSISTANT_COMMENT_PER_TENANT_DAY": 50,
+    "MCP_ASSISTANT_REJECT_PER_TENANT_DAY": 20,
+    "MCP_ASSISTANT_LINK_PER_TENANT_DAY": 50,
+    "MCP_ASSISTANT_EDIT_PER_TENANT_DAY": 30,
+    "MCP_ASSISTANT_DELETE_MERGE_PER_TENANT_DAY": 10,
+    "MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY": 10,
+}
+
+
 @override_settings(
     BASE_DOMAIN="example.com",
     MESSAGING_GATEWAY_SEND_URL="https://assistant.example.com/v1/messaging/send",
     ALLOWED_HOSTS=["*"],
+    **DEFAULT_DAILY_LIMITS,
 )
 class _AssistantTestBase(TestCase):
     def setUp(self):

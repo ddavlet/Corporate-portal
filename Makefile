@@ -10,7 +10,7 @@ BRANCH     := $(shell git rev-parse --abbrev-ref HEAD)
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards retry-failed-invest-cards reconcile-telegram-deliveries backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local assistant-deploy assistant-logs assistant-status assistant-stop assistant-rollback
+.PHONY: help push test deploy makemigrations showmigrations logs backup-db create-postgres-mcp-role grant-postgres-mcp-extra-dbs inspect-postgres-mcp-extra-dbs portal-apply-env postgres-mcp-apply-auth rollback refresh-approval-messages delete-telegram-messages reconcile-card-revenues reconcile-expense-links relink-unresolved-bank-doc-numbers fix-invest-returns collect-invest-requests fix-invest-funding-method align-payment-purposes clone-tenant-config sync-telegram-bots link-payroll-requests send-to-vacation return-from-vacation deactivate-user reassign-unmatched-bank-expenses bank-expense-classes-report backfill-bank-expense-requests backfill-cash-expense-requests backfill-card-expenses backfill-card-expense-auto-requests backfill-cbu-exchange-rate redispatch-unsent-approval-cards retry-failed-invest-cards reconcile-telegram-deliveries backfill-cash-withdrawals migrate-sftp-request-files migrate-sftp-request-files-report attach-sftp-request-files repair-id-sequences import-kapitalbank link-kapitalbank ignore-kapitalbank classify-kapitalbank kapitalbank-pause kapitalbank-resume kapitalbank-status sync-payroll-card local-up local-down local-logs test_local assistant-deploy assistant-logs assistant-status assistant-stop assistant-rollback
 
 help:
 	@echo ""
@@ -83,6 +83,8 @@ help:
 	@echo "  make test_local      — запустить комплексные тесты Telegram gateway локально"
 	@echo "  make rollback        — вернуть production на предыдущий релиз (код + образы; база не откатывается)"
 	@echo "  make rollback ALLOW_MIGRATIONS=1 — то же самое, даже если после него были миграции"
+	@echo "  make portal-apply-env — применить изменения .env к backend_v2 без деплоя (портал недоступен несколько секунд)"
+	@echo "  make postgres-mcp-apply-auth — применить список логинов POSTGRES_MCP_HTPASSWD к трём postgres-mcp"
 	@echo "  make assistant-deploy — выпустить помощника владельца (portal-assistant) из origin/main; портал не затрагивается"
 	@echo "  make assistant-logs [ASSISTANT_LOGS_TAIL=200] — логи помощника"
 	@echo "  make assistant-status — выпуск, состояние и память помощника"
@@ -711,6 +713,17 @@ rollback:
 		{ test -f rollback.sh || { echo '❌  На сервере ещё нет rollback.sh — он появится после make deploy, а точка отката — при следующем деплое с новым коммитом.' >&2; exit 1; }; } && \
 		ALLOW_MIGRATIONS=$(ALLOW_MIGRATIONS) bash rollback.sh"
 	@echo "✅  Откат выполнен."
+
+# ── 8a. Применить .env без деплоя ─────────────────────────────────────────────
+# Пересоздаёт только backend_v2. Отказывает во время деплоя и если код на сервере новее выпущенного.
+portal-apply-env:
+	@echo "⚠️  Если настройки изменились, портал будет недоступен несколько секунд."
+	ssh $(SERVER) "bash $(REMOTE_DIR)/scripts/apply_env.sh"
+
+# Логины лежат в метках Traefik, а make deploy эти сервисы не пересоздаёт.
+postgres-mcp-apply-auth:
+	ssh $(SERVER) "cd $(REMOTE_DIR) && \
+		docker compose --env-file ./.env up -d --no-deps --no-build postgres-mcp postgres-mcp-tg postgres-mcp-invest"
 
 # ── 9. Локальный docker compose (docker-compose.local.yml) ────────────────
 local-up:

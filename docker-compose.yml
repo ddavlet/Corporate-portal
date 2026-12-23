@@ -703,6 +703,16 @@ services:
       # MCP on the shared portal host (https://${PORTAL_SHARED_HOST}/mcp, all companies of the user).
       # "false" = /mcp and /.well-known/oauth-* there answer 404; tenant hosts are not affected.
       MCP_SHARED_HOST_ENABLED: "${MCP_SHARED_HOST_ENABLED:-true}"
+      # Daily limits of the MCP assistant tools, 0 = off (docs/MCP_SERVER.md §7.14); apply: make portal-apply-env.
+      # ":-" and not "-": an empty value in .env must not reach int() in settings.py.
+      MCP_ASSISTANT_MSG_PER_TENANT_DAY: ${MCP_ASSISTANT_MSG_PER_TENANT_DAY:-100}
+      MCP_ASSISTANT_RESEND_PER_TENANT_DAY: ${MCP_ASSISTANT_RESEND_PER_TENANT_DAY:-50}
+      MCP_ASSISTANT_COMMENT_PER_TENANT_DAY: ${MCP_ASSISTANT_COMMENT_PER_TENANT_DAY:-50}
+      MCP_ASSISTANT_REJECT_PER_TENANT_DAY: ${MCP_ASSISTANT_REJECT_PER_TENANT_DAY:-20}
+      MCP_ASSISTANT_LINK_PER_TENANT_DAY: ${MCP_ASSISTANT_LINK_PER_TENANT_DAY:-50}
+      MCP_ASSISTANT_EDIT_PER_TENANT_DAY: ${MCP_ASSISTANT_EDIT_PER_TENANT_DAY:-30}
+      MCP_ASSISTANT_DELETE_MERGE_PER_TENANT_DAY: ${MCP_ASSISTANT_DELETE_MERGE_PER_TENANT_DAY:-10}
+      MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY: ${MCP_ASSISTANT_NOTIFY_ME_PER_USER_DAY:-10}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       AI_ASSISTANT_MCP_URL: http://backend_v2:8001/mcp/
     volumes:

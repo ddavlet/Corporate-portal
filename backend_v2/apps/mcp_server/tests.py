@@ -1844,6 +1844,27 @@ class McpDeploymentConfigTests(TestCase):
                 self.assertIn(f"traefik.http.routers.{router}.tls.certresolver=mytlschallenge", text)
         self.assertIn('MCP_SHARED_HOST_ENABLED: "${MCP_SHARED_HOST_ENABLED:-true}"', text)
 
+    def test_compose_passes_the_daily_limits_with_the_defaults_of_settings(self):
+        import re
+        from pathlib import Path
+
+        backend = Path(__file__).resolve().parents[2]
+        compose = backend.parent / "docker-compose.yml"
+        if not compose.exists():
+            self.skipTest("docker-compose.yml not available (backend_v2-only checkout)")
+        # The sources are compared, not the values: the environment of the test run may override them.
+        defaults = dict(
+            re.findall(
+                r'^(MCP_ASSISTANT_\w+_PER_(?:TENANT|USER)_DAY) = int\(os\.getenv\("\1", "(\d+)"\)\)$',
+                (backend / "config" / "settings.py").read_text(),
+                re.MULTILINE,
+            )
+        )
+        self.assertEqual(len(defaults), 8)
+        # ":-" replaces an empty value too, int("") would stop the portal at start.
+        passed = dict(re.findall(r"^      (MCP_ASSISTANT_\w+): \$\{\1:-(\d+)\}$", compose.read_text(), re.MULTILINE))
+        self.assertEqual(passed, defaults)
+
     def test_shared_host_switch_is_on_by_default(self):
         from django.conf import settings
 

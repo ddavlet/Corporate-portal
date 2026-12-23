@@ -1,5 +1,5 @@
 #!/bin/bash
-# Проверка deploy.sh и rollback.sh: настоящий git во временных репозиториях, docker — заглушка.
+# Проверка deploy.sh, rollback.sh и scripts/apply_env.sh: настоящий git во временных репозиториях, docker — заглушка.
 # Настоящий docker, сеть и production не используются. Запускается в GitHub Actions (Deploy Scripts Tests).
 set -euo pipefail
 
@@ -92,6 +92,7 @@ commit() {  # commit <имя> [файл миграции]
   git -C "$DEV" rev-parse HEAD
 }
 deploy() { bash "$SERVER/deploy.sh" > "$OUT" 2>&1; }
+apply_env() { bash "$SERVER/scripts/apply_env.sh" > "$OUT" 2>&1; }
 rollback() { ALLOW_MIGRATIONS="${1:-}" bash "$SERVER/rollback.sh" > "$OUT" 2>&1; }
 
 setup() {  # чистый сервер: релиз A запущен старым deploy.sh, меток отката нет
@@ -101,7 +102,7 @@ setup() {  # чистый сервер: релиз A запущен старым
   git init -q --bare -b main "$dir/origin.git"
   git clone -q "$dir/origin.git" "$DEV" 2>/dev/null; git -C "$DEV" checkout -q -B main
   mkdir -p "$DEV/scripts" "$DEV/backend_v2"
-  cp "$ROOT/deploy.sh" "$ROOT/rollback.sh" "$DEV/"; cp "$ROOT/scripts/release_state.sh" "$DEV/scripts/"
+  cp "$ROOT/deploy.sh" "$ROOT/rollback.sh" "$DEV/"; cp "$ROOT/scripts/release_state.sh" "$ROOT/scripts/apply_env.sh" "$DEV/scripts/"
   A="$(commit A)"
   git clone -q "$dir/origin.git" "$SERVER"
   for pair in $CONTAINERS; do
@@ -245,6 +246,28 @@ setup "сбой записи точки отката не останавлива
 B="$(commit B)"; rm "$STATE/containers/backend_cron"; deploy || fail "deploy"
 eq "$(head_of)" "$B" "код"; eq "$(ref previous)" "" "точки отката нет"
 refuses "точка отката не сохранена"
+
+apply_env_refuses() {
+  local before; before="$(snapshot)"; : > "$STATE/log"
+  if apply_env; then fail "apply_env должен был отказать"; fi
+  said "Настройки не применены"; said "$1"
+  eq "$(snapshot)" "$before" "состояние после отказа"
+  if grep -q " up " "$STATE/log"; then fail "контейнер не должен пересоздаваться"; fi
+}
+setup "настройки применяются только к backend_v2 на выпущенном коде"
+apply_env_refuses "текущий релиз не записан"
+commit B >/dev/null; deploy || fail "deploy"; : > "$STATE/log"
+apply_env || fail "apply_env"; said "Настройки применены."
+eq "$(grep " up " "$STATE/log")" "compose --env-file ./.env up -d --no-deps --no-build backend_v2" "команда"
+( flock -n 9 || fail "замок не снят"; apply_env_refuses "сейчас идёт деплой" ) 9>"$SERVER/.git/deploy.lock"
+rollback || fail "rollback"; apply_env || fail "apply_env после отката"
+cat "$STATE/code_django_v2" > "$STATE/fail_start"
+if apply_env; then fail "apply_env должен был вернуть ошибку"; fi
+said "не отвечает"
+
+setup "невыпущенный код в папке сервера: настройки не применяются"
+commit B >/dev/null; deploy || fail "deploy"; commit C >/dev/null; git -C "$SERVER" pull -q --ff-only
+apply_env_refuses "новее выпущенного"
 
 # ── Имена из docker-compose.yml, на которые опирается release_state.sh ───────
 CASE="docker-compose.yml"; OUT="$TMP/none"

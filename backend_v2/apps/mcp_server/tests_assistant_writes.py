@@ -14,6 +14,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from apps.mcp_server.models import AssistantActionLog
+from apps.mcp_server.tests_assistant import DEFAULT_DAILY_LIMITS
 from apps.modules.bank_expenses.models import BankExpense
 from apps.modules.cashier.models import CashExpense
 from apps.modules.corporate_card.models import CardExpense
@@ -76,6 +77,7 @@ def _at_noon(d: date):
     BASE_DOMAIN="example.com",
     MESSAGING_GATEWAY_SEND_URL="https://assistant.example.com/v1/messaging/send",
     ALLOWED_HOSTS=["*"],
+    **DEFAULT_DAILY_LIMITS,
 )
 class _WritesTestBase(TestCase):
     MODULES = ("requests", "bank", "cash", "corporate_card")
