@@ -273,6 +273,8 @@ class AgentLoop:
             topic=self._topics.title_of(turn["topic_id"]),
             quote=message["quote"],
             is_forwarded=bool(message["is_forwarded"]),
+            is_voice=message["kind"] == "voice",
+            replaces=self._replaced_text(message["replaces_id"]),
         )
         with self._db.transaction():
             self._db.execute("UPDATE turns SET epoch_id = ? WHERE id = ?", (epoch["id"], turn["id"]))
@@ -281,6 +283,11 @@ class AgentLoop:
                 content.insert(0, {"type": "text", "text": action_results(reports)})
             self._add_step(turn["id"], epoch["id"], "user", content)
             self._touch(epoch["id"])
+
+    def _replaced_text(self, message_id: int | None) -> str:
+        """The wrong transcription the message corrects, if there is one."""
+        row = self._db.one("SELECT text FROM messages WHERE id = ?", (message_id,))
+        return row["text"] if row else ""
 
     def _return_to_message(self, turn: sqlite3.Row, epoch: sqlite3.Row) -> None:
         """Other turns wrote to the history while this one was paused: it ends with an answer or a

@@ -136,8 +136,8 @@ class Epochs:
         So is one that still waits for its own turn: a digest may be ahead of it.
         """
         rows = self._db.all(
-            "SELECT m.direction, m.text, m.is_forwarded, m.created_at, t.title FROM messages m LEFT JOIN topics t ON t.id = m.topic_id "
-            "WHERE m.created_at >= ? AND m.text <> '' "
+            "SELECT m.direction, m.kind, m.text, m.is_forwarded, m.created_at, t.title FROM messages m LEFT JOIN topics t ON t.id = m.topic_id "
+            "WHERE m.created_at >= ? AND m.text <> '' AND m.is_replaced = 0 "
             "AND ((m.direction = 'in' AND EXISTS (SELECT 1 FROM turns q WHERE q.message_id = m.id AND q.id < ?)) "
             "OR (m.direction = 'out' AND m.turn_id < ?)) "
             "AND NOT EXISTS (SELECT 1 FROM turns r JOIN steps s ON s.turn_id = r.id "
@@ -154,6 +154,7 @@ class Epochs:
                 sent_at=from_iso(row["created_at"]).astimezone(self._zone),
                 topic=row["title"],
                 is_forwarded=bool(row["is_forwarded"]),
+                is_voice=row["kind"] == "voice",
             )
             size += len(line)
             if size > CONTEXT_CHARS:

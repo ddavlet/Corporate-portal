@@ -16,6 +16,7 @@ from portal_assistant.telegram.render import (
     note,
     parse_blocks,
     render_answer,
+    render_transcript,
     request_params,
     text_length,
 )
@@ -76,6 +77,34 @@ def test_addresses_in_the_text_are_not_links(text, html):
         assert address not in draft_text(text)
     # Only invisible characters are added.
     assert message.plain.replace("\u200b", "") == text.replace("**", "").replace("`", "")
+
+
+def test_copy_button_and_forced_reply():
+    buttons = [[Button("Скопировать", copy="текст")]]
+    [row] = request_params(note("текст", buttons), FORM_HTML)[1]["reply_markup"]["inline_keyboard"]
+    assert row == [{"text": "Скопировать", "copy_text": {"text": "текст"}}]
+    asking = Outgoing.from_dict({**note("Пришлите").to_dict(), "ask": "Текст"})
+    assert request_params(asking, FORM_HTML)[1]["reply_markup"] == {"force_reply": True, "input_field_placeholder": "Текст"}
+    # Only a new message can ask for a reply.
+    assert request_params(asking, FORM_HTML, edit=True)[1]["reply_markup"] is None
+
+
+def test_message_saved_by_an_older_version_is_read():
+    saved = note("текст", [[Button("Да", data="yes")]]).to_dict()
+    del saved["ask"]
+    del saved["buttons"][0][0]["copy"]
+    assert Outgoing.from_dict(saved) == note("текст", [[Button("Да", data="yes")]])
+
+
+@pytest.mark.parametrize("text", ["коротко", "слово " * 3000, "**а** `б` " * 900])
+def test_transcript_is_shown_whole(text):
+    messages = render_transcript(text, [[Button("Исправить", data="x")]])
+    assert all(text_length(message.plain) <= CHUNK_LIMIT for message in messages)
+    joined = "".join("".join(message.plain for message in messages).split())
+    assert "".join(text.replace("**", "").replace("`", "'").split()) in joined
+    assert [bool(message.buttons) for message in messages] == [False] * (len(messages) - 1) + [True]
+    # The buttons of the last part change without the others.
+    assert [message.plain for message in render_transcript(text)] == [message.plain for message in messages]
 
 
 def test_button_keeps_its_address():

@@ -1,7 +1,7 @@
 """The whole service on fakes: real database, dispatcher, queue, loop and outbox."""
 import httpx2
 
-from fakes import OWNER, FakeModel, FakeTelegram, FakeTools
+from fakes import OWNER, FakeModel, FakeSpeech, FakeTelegram, FakeTools
 from portal_assistant.actions.callbacks import CardButtons
 from portal_assistant.actions.cards import Cards
 from portal_assistant.actions.service import Actions
@@ -21,6 +21,8 @@ from portal_assistant.telegram.commands import Dispatcher
 from portal_assistant.telegram.outbox import Outbox
 from portal_assistant.telegram.poller import LoginReturns, Poller
 from portal_assistant.telegram.topics import Topics
+from portal_assistant.voice.keyterms import Keyterms
+from portal_assistant.voice.service import Cleanup, Voice
 
 MODEL = "claude-opus-5-6"
 MEMORY_TOOLS = sorted(offer["name"] for offer in MemoryTools.offers)
@@ -50,12 +52,13 @@ class FakePortal:
 class Assistant:
     """Creating a second one over the same database is a restart of the service."""
 
-    def __init__(self, db, clock, auth_dir, *, model=None, portal=None, sql=None, telegram=None):
+    def __init__(self, db, clock, auth_dir, *, model=None, portal=None, sql=None, telegram=None, speech=None, has_speech=True):
         self.db = db
         self.clock = clock
         self.model = model or FakeModel()
         self.portal = portal or FakeTools()
         self.telegram = telegram or FakeTelegram()
+        self.speech = speech or FakeSpeech()
         self.oauth = FakePortal()
         self.auth = PortalAuth("https://app.kolberg.uz/mcp", self.oauth.client(), auth_dir, now=clock)
         api = self.telegram.api
@@ -88,6 +91,21 @@ class Assistant:
         self.settings = DigestSettings(db)
         self.scheduler = Scheduler(db, self.settings, self.digests, self.queue, self.outbox, self.topics)
         self.transfers = Transfers(db, self.memory, auth_dir)
+        speech_client = self.speech.client if has_speech else None
+        self.cleanup = Cleanup(db, speech_client)
+        self.keyterms = Keyterms(db, self.registry, is_ready=lambda: True)
+        self.voice = Voice(
+            db,
+            api,
+            speech_client,
+            queue=self.queue,
+            outbox=self.outbox,
+            actions=self.actions,
+            memory=self.memory,
+            cleanup=self.cleanup,
+            keyterms=self.keyterms.current,
+            sleep=sleep,
+        )
         returns = LoginReturns()
         self.dispatcher = Dispatcher(
             db,
@@ -101,6 +119,7 @@ class Assistant:
             login_returns=returns,
             cards=CardButtons(self.actions, OWNER),
             digest_settings=self.settings,
+            voice=self.voice,
         )
         self.poller = Poller(db, api, OWNER, returns, on_updates=self.dispatcher.wake)
 
@@ -114,6 +133,18 @@ class Assistant:
     async def work(self):
         while await self.queue.run_next():
             await self.outbox.flush()
+
+    async def listen(self):
+        """Recognize everything that waits, without running the model."""
+        while await self.voice.run_next():
+            pass
+        await self.outbox.flush()
+
+    async def say(self, *updates):
+        """Voice messages up to their answers."""
+        await self.receive(*updates)
+        await self.listen()
+        await self.work()
 
     async def talk(self, *updates):
         await self.receive(*updates)

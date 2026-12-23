@@ -13,7 +13,7 @@ import httpx2
 import pytest
 
 from assistant import FakePortal
-from fakes import OWNER, TOKEN, message_update
+from fakes import OWNER, TOKEN, message_update, voice_update
 from portal_actions import UPDATE, category
 from portal_assistant import __main__ as main_module
 from portal_assistant import healthcheck
@@ -30,19 +30,21 @@ def heartbeat(tmp_path, monkeypatch):
     return path
 
 
-def service_of(db, tmp_path, handler):
+def service_of(db, tmp_path, handler, *, speech_key=""):
     config = Config(
         telegram_token=TOKEN,
         owner_id=OWNER,
         anthropic_api_key="test-key",
         sql_user="reader",
         sql_password="test-password",
+        elevenlabs_api_key=speech_key,
         data_dir=tmp_path,
         auth_dir=tmp_path,
     )
     http = build_http_client({"api.telegram.org"}, transport=httpx2.MockTransport(handler))
     model_http = build_http_client({"api.anthropic.com"}, transport=httpx2.MockTransport(handler))
-    return main_module.Service(config, db, http, model_http)
+    speech_http = build_http_client({"api.elevenlabs.io"}, transport=httpx2.MockTransport(handler))
+    return main_module.Service(config, db, http, model_http, speech_http)
 
 
 async def test_command_goes_through_the_running_service(db, tmp_path, heartbeat):
@@ -69,6 +71,76 @@ async def test_command_goes_through_the_running_service(db, tmp_path, heartbeat)
         with suppress(asyncio.CancelledError):
             await task
     assert heartbeat.exists()
+
+
+async def test_voice_goes_through_the_running_service(db, tmp_path, heartbeat):
+    """Recognition and the clean-up at the provider are among the parts that run."""
+    heard, deleted = asyncio.Event(), asyncio.Event()
+    ids = count(1)
+    updates = [[voice_update(1)]]
+
+    async def handler(request):
+        if request.url.host == "api.elevenlabs.io":
+            if request.method == "DELETE":
+                deleted.set()
+                return httpx2.Response(200, json={})
+            return httpx2.Response(200, json={"text": "Сколько заявок", "transcription_id": "tr1"})
+        if request.url.host != "api.telegram.org":
+            return httpx2.Response(400, json={})
+        if request.url.path.startswith("/file/"):
+            return httpx2.Response(200, content=b"recording")
+        method = request.url.path.rsplit("/", 1)[1]
+        if method == "getUpdates":
+            if not updates:
+                await asyncio.Event().wait()
+            return httpx2.Response(200, json={"ok": True, "result": updates.pop()})
+        if "Понял так" in json.dumps(json.loads(request.content), ensure_ascii=False):
+            heard.set()
+        number = next(ids)
+        result = {"message_id": number, "message_thread_id": number, "file_path": "voice/file_1.oga"}
+        return httpx2.Response(200, json={"ok": True, "result": result})
+
+    task = asyncio.create_task(service_of(db, tmp_path, handler, speech_key="test-speech-key").run())
+    try:
+        async with asyncio.timeout(5):
+            await heard.wait()
+            await deleted.wait()
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_each_client_has_its_own_hosts(tmp_path, monkeypatch):
+    """The host of speech recognition belongs to the last client only, which the service gets as such."""
+    built, given = [], []
+
+    def build(hosts):
+        built.append((set(hosts), build_http_client(hosts)))
+        return built[-1][1]
+
+    class Fake:
+        def __init__(self, config, db, *clients):
+            given.extend(clients)
+
+        async def run(self):
+            pass
+
+    monkeypatch.setattr(main_module, "build_http_client", build)
+    monkeypatch.setattr(main_module, "Service", Fake)
+    config = Config(
+        telegram_token=TOKEN,
+        owner_id=OWNER,
+        anthropic_api_key="test-key",
+        sql_user="reader",
+        sql_password="test-password",
+        data_dir=tmp_path,
+        auth_dir=tmp_path,
+    )
+    await main_module.serve(config)
+    assert given == [client for _, client in built]
+    assert [hosts for hosts, _ in built[1:]] == [{"api.anthropic.com"}, {"api.elevenlabs.io"}]
+    assert "api.elevenlabs.io" not in built[0][0]
 
 
 async def test_running_service_returns_a_card_left_by_a_restart(db, desk, tmp_path, heartbeat):

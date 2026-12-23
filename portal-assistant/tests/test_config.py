@@ -39,9 +39,16 @@ def test_defaults_and_overrides():
 
 
 def test_repr_hides_secrets():
-    text = repr(load_config(ENV))
-    for value in ENV.values():
+    env = {**ENV, "PORTAL_ASSISTANT_ELEVENLABS_API_KEY": "fake-speech-key"}
+    text = repr(load_config(env))
+    for value in env.values():
         assert value not in text
+
+
+def test_key_of_speech_recognition_is_optional_and_secret():
+    assert load_config(ENV).elevenlabs_api_key == ""
+    config = load_config({**ENV, "PORTAL_ASSISTANT_ELEVENLABS_API_KEY": "fake-speech-key"})
+    assert "fake-speech-key" in config.secrets
 
 
 def test_allowed_hosts_are_exact():

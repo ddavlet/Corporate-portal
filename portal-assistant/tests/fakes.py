@@ -8,6 +8,7 @@ from anthropic.types import Message
 from portal_assistant.http_client import build_http_client
 from portal_assistant.portal.mcp_client import ToolResult, ToolSpec, ToolsUnavailable
 from portal_assistant.telegram.api import TelegramApi
+from portal_assistant.voice.elevenlabs import ElevenLabs
 
 OWNER = 1000
 TOKEN = "123456789:" + "A" * 35
@@ -28,6 +29,7 @@ class FakeTelegram:
         self.calls = []
         self.answers = {}
         self.deleted_threads = set()
+        self.recording = b"recording"
         self._next_id = 100
         self.api = TelegramApi(TOKEN, build_http_client({"api.telegram.org"}, transport=httpx2.MockTransport(self._handle)))
 
@@ -35,8 +37,9 @@ class FakeTelegram:
         self.answers.setdefault(method, []).extend(outcomes)
 
     def _handle(self, request):
-        method = request.url.path.rsplit("/", 1)[1]
-        params = json.loads(request.content)
+        is_file = request.url.path.startswith("/file/")
+        method = "download" if is_file else request.url.path.rsplit("/", 1)[1]
+        params = {} if is_file else json.loads(request.content)
         self.calls.append((method, params))
         prepared = self.answers.get(method)
         if prepared:
@@ -46,6 +49,8 @@ class FakeTelegram:
             if isinstance(outcome, httpx2.Response):
                 return outcome
             return httpx2.Response(200, json={"ok": True, "result": outcome})
+        if is_file:
+            return httpx2.Response(200, content=self.recording)
         if params.get("message_thread_id") in self.deleted_threads:
             return refusal(400, "Bad Request: message thread not found")
         self._next_id += 1
@@ -54,6 +59,7 @@ class FakeTelegram:
             "sendRichMessage": {"message_id": self._next_id},
             "createForumTopic": {"message_thread_id": self._next_id},
             "getUpdates": [],
+            "getFile": {"file_path": "voice/file_1.oga"},
         }
         return httpx2.Response(200, json={"ok": True, "result": results.get(method, True)})
 
@@ -79,6 +85,13 @@ def message_update(update_id, text, *, thread_id=None, chat=OWNER, sender=OWNER,
     return {"update_id": update_id, "message": message}
 
 
+def voice_update(update_id, *, seconds=5, **fields):
+    """A voice message of the owner."""
+    update = message_update(update_id, "", voice={"file_id": f"file{update_id}", "duration": seconds}, **fields)
+    del update["message"]["text"]
+    return update
+
+
 def button_update(update_id, data, *, sender=OWNER, chat=OWNER):
     return {
         "update_id": update_id,
@@ -89,6 +102,38 @@ def button_update(update_id, data, *, sender=OWNER, chat=OWNER):
             "message": {"message_id": 1, "chat": {"id": chat, "type": "private"}},
         },
     }
+
+
+class FakeSpeech:
+    """ElevenLabs. `answers` and `deletions` are queues of texts, responses, exceptions or async functions;
+    without one the text is «Сколько заявок» and a deletion succeeds."""
+
+    KEY = "test-speech-key"
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.deletions = []
+        self.requests = []
+        self.deleted = []
+        self.client = ElevenLabs(
+            self.KEY, build_http_client({"api.elevenlabs.io"}, transport=httpx2.MockTransport(self._handle))
+        )
+
+    async def _handle(self, request):
+        if request.method == "DELETE":
+            self.deleted.append(request.url.path.rsplit("/", 1)[1])
+            outcome = self.deletions.pop(0) if self.deletions else httpx2.Response(200, json={})
+        else:
+            self.requests.append(request)
+            outcome = self.answers.pop(0) if self.answers else "Сколько заявок"
+        if callable(outcome):
+            outcome = await outcome()
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, str):
+            body = {"text": outcome, "language_code": "rus", "transcription_id": f"tr{len(self.requests)}"}
+            return httpx2.Response(200, json=body)
+        return outcome
 
 
 # -- Model --

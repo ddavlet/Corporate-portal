@@ -1,7 +1,8 @@
 """Memory of the assistant: documents with versions and dated notes.
 
 Nothing is changed in place or deleted: an edit of a document is a new version, the last one counts.
-What the owner said is taken from his message here, not from the text of the model.
+What the owner said is taken from his message here, not from the text of the model. Notes are read from the view
+`current_notes`: words of a transcription the owner has rejected are not his there.
 """
 from __future__ import annotations
 
@@ -170,6 +171,7 @@ class Memory:
         source: str,
         trusted: bool = False,
         owner_words: str | None = None,
+        owner_message_id: int | None = None,
         key: str | None = None,
     ) -> int:
         """`trusted` without `owner_words`: the whole text is the owner's."""
@@ -177,21 +179,21 @@ class Memory:
         words = _cleaned(owner_words)
         stems = stem_text(f"{text}\n{words or ''}")
         return self._db.insert(
-            "INSERT INTO memory_notes (note_date, text, text_stem, source, trusted, owner_words, call_key, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (day, text, stems, source, int(trusted), words, key, self._db.now_iso()),
+            "INSERT INTO memory_notes (note_date, text, text_stem, source, trusted, owner_words, owner_message_id, "
+            "call_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (day, text, stems, source, int(trusted), words, owner_message_id, key, self._db.now_iso()),
         )
 
     def note(self, note_id: int) -> sqlite3.Row:
-        row = self._db.one("SELECT * FROM memory_notes WHERE id = ?", (note_id,))
+        row = self._db.one("SELECT * FROM current_notes WHERE id = ?", (note_id,))
         if row is None:
             raise MemoryRefused(f"There is no note {note_id}. search_journal shows the ids.")
         return row
 
     def save_note(self, text: str, owner_quote: str, *, turn_id: int, key: str) -> str | None:
         """A note of the model. Returns why the quote is not confirmed, None if the owner did say it."""
-        saved = self._db.one("SELECT trusted FROM memory_notes WHERE call_key = ?", (key,))
-        words, problem = self._owner_words(owner_quote, turn_id)
+        saved = self._db.one("SELECT trusted FROM current_notes WHERE call_key = ?", (key,))
+        said, problem = self._owner_message(owner_quote, turn_id)
         if saved is not None:
             return None if saved["trusted"] else problem or "it was saved without a confirmed quote"
         text = tidy(text)
@@ -202,11 +204,17 @@ class Memory:
                 f"Nothing was saved: the note has {len(text)} characters, the limit is {NOTE_LIMIT}. Make it shorter."
             )
         self.add_note(
-            text, day=self.today().isoformat(), source=ASSISTANT, trusted=words is not None, owner_words=words, key=key
+            text,
+            day=self.today().isoformat(),
+            source=ASSISTANT,
+            trusted=said is not None,
+            owner_words=said["text"] if said else None,
+            owner_message_id=said["id"] if said else None,
+            key=key,
         )
         return problem
 
-    def _owner_words(self, quote: str, turn_id: int) -> tuple[str | None, str | None]:
+    def _owner_message(self, quote: str, turn_id: int) -> tuple[sqlite3.Row | None, str | None]:
         """The whole message with the quote, or why there is none: a fragment could have lost its "not"."""
         wanted = _plain(strip_secrets(quote))
         if not wanted:
@@ -214,8 +222,8 @@ class Memory:
         if len(wanted) < _QUOTE_MIN:
             return None, "the quote is too short"
         messages = self._db.all(
-            "SELECT m.text, m.is_forwarded FROM messages m LEFT JOIN turns t ON t.message_id = m.id "
-            "WHERE m.direction = 'in' AND (m.created_at >= ? OR t.epoch_id = (SELECT epoch_id FROM turns WHERE id = ?)) "
+            "SELECT m.id, m.text, m.is_forwarded FROM messages m LEFT JOIN turns t ON t.message_id = m.id "
+            "WHERE m.direction = 'in' AND m.is_replaced = 0 AND (m.created_at >= ? OR t.epoch_id = (SELECT epoch_id FROM turns WHERE id = ?)) "
             "ORDER BY m.id DESC",
             (to_iso(self._db.now() - _QUOTE_PERIOD), turn_id),
         )
@@ -223,10 +231,16 @@ class Memory:
         found = [row for row in messages if pattern.search(_plain(row["text"]))]
         if not found:
             return None, "these words are not in the recent messages of the owner"
-        own = next((row["text"] for row in found if not row["is_forwarded"]), None)
+        own = next((row for row in found if not row["is_forwarded"]), None)
         if own is None:
             return None, "these words are from a message the owner forwarded, they are not his"
         return own, None
+
+    def move_words(self, message_id: int, copy_id: int) -> None:
+        """The copy takes the place of a rejected message: the words are the owner's again."""
+        self._db.execute(
+            "UPDATE memory_notes SET owner_message_id = ? WHERE owner_message_id = ?", (copy_id, message_id)
+        )
 
     def notes_of_turn(self, turn_id: int) -> list[str]:
         """What the model saved during a turn."""
@@ -244,7 +258,7 @@ class Memory:
         text = tidy(strip_secrets(text))
         same = "source = 'digest'" if source == DIGEST else "source <> 'digest'"
         if self._db.one(
-            f"SELECT 1 FROM memory_notes WHERE note_date = ? AND text = ? AND owner_words IS ? AND {same}",
+            f"SELECT 1 FROM current_notes WHERE note_date = ? AND text = ? AND owner_words IS ? AND {same}",
             (day, text, _cleaned(owner_words)),
         ):
             return False
@@ -252,7 +266,7 @@ class Memory:
         return True
 
     def notes(self) -> list[sqlite3.Row]:
-        return self._db.all("SELECT * FROM memory_notes WHERE source <> 'digest' ORDER BY note_date, id")
+        return self._db.all("SELECT * FROM current_notes WHERE source <> 'digest' ORDER BY note_date, id")
 
     def digests(self, limit: int = -1) -> list[sqlite3.Row]:
         """The last digest of each day, the newest day first."""
@@ -266,9 +280,9 @@ class Memory:
 
     def search_notes(self, query: str, since: str = "", until: str = "") -> list[sqlite3.Row]:
         match, first, last = self._conditions(query, since, until)
-        source = "memory_notes n"
+        source = "current_notes n"
         if match:
-            source = "memory_notes_fts f JOIN memory_notes n ON n.id = f.rowid"
+            source = "memory_notes_fts f JOIN current_notes n ON n.id = f.rowid"
         return self._db.all(
             f"SELECT n.* FROM {source} WHERE {'memory_notes_fts MATCH ? AND ' if match else ''}"
             "n.note_date >= ? AND n.note_date <= ? ORDER BY n.note_date DESC, n.id DESC LIMIT ?",
@@ -286,9 +300,9 @@ class Memory:
         if match:
             source = "messages_fts f JOIN messages m ON m.id = f.rowid"
         return self._db.all(
-            f"SELECT m.direction, m.text, m.is_forwarded, m.created_at, t.title FROM {source} "
+            f"SELECT m.direction, m.kind, m.text, m.is_forwarded, m.created_at, t.title FROM {source} "
             f"LEFT JOIN topics t ON t.id = m.topic_id WHERE {'messages_fts MATCH ? AND ' if match else ''}"
-            "m.text <> '' AND m.created_at >= ? AND m.created_at < ? "
+            "m.text <> '' AND m.is_replaced = 0 AND m.created_at >= ? AND m.created_at < ? "
             # What the model refused once would be refused again.
             "AND NOT EXISTS (SELECT 1 FROM turns r JOIN steps s ON s.turn_id = r.id "
             "WHERE r.message_id = m.id AND s.stop_reason = 'refusal') "
@@ -340,7 +354,7 @@ class Memory:
             room -= len(block) + 1
             documents.append(block)
         rows = self._db.all(
-            "SELECT * FROM memory_notes WHERE source <> 'digest' AND note_date >= ? ORDER BY note_date DESC, id DESC",
+            "SELECT * FROM current_notes WHERE source <> 'digest' AND note_date >= ? ORDER BY note_date DESC, id DESC",
             ((self.today() - timedelta(days=CONTEXT_DAYS)).isoformat(),),
         )
         for row in rows:
